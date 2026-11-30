@@ -975,6 +975,7 @@ def test_distill_config_contact_defaults_and_roundtrip(tmp_path: Path) -> None:
     assert cfg.contact_head_lr == 1e-3
     assert cfg.contact_head_warmup_steps == 200
     assert cfg.contact_max_chunk_pairs == 2_000_000
+    assert cfg.contact_max_residues is None
 
     loaded = load_config(
         [
@@ -988,11 +989,13 @@ def test_distill_config_contact_defaults_and_roundtrip(tmp_path: Path) -> None:
             "distill.contact_head_lr=5e-4",
             "distill.contact_head_warmup_steps=50",
             "distill.contact_max_chunk_pairs=500000",
+            "distill.contact_max_residues=384",
         ]
     )
     assert loaded.distill is not None
     assert loaded.distill.contact_head == "pair"
     assert loaded.distill.contact_layers == 4
+    assert loaded.distill.contact_max_residues == 384
     dumped = tmp_path / "distill_2d.yaml"
     dumped.write_text(serialize_config(loaded))
     reloaded = load_config(["--config", str(dumped)])
@@ -1027,6 +1030,12 @@ def test_distill_config_contact_defaults_and_roundtrip(tmp_path: Path) -> None:
         {"contact_head_warmup_steps": True},
         {"contact_max_chunk_pairs": 1000},
         {"contact_max_chunk_pairs": True},
+        {"contact_max_residues": 0},
+        {"contact_max_residues": -10},
+        {"contact_max_residues": 6},
+        {"contact_max_residues": 10, "contact_min_sep": 10},
+        {"contact_max_residues": True},
+        {"contact_max_residues": 384.0},
     ],
 )
 def test_distill_config_contact_validation_errors(kwargs: dict[str, Any]) -> None:

@@ -279,6 +279,7 @@ class MLMCollator:
         load_teacher_logits: bool = False,
         load_teacher_contacts: bool = False,
         contact_min_sep: int = 6,
+        contact_max_residues: int | None = None,
     ) -> None:
         _validate_probs(mask_prob, mask_token_prob, random_token_prob)
         if pack_rows is not None and (not pack_sequences or pack_rows < 1):
@@ -287,6 +288,15 @@ class MLMCollator:
             )
         if isinstance(contact_min_sep, bool) or contact_min_sep < 1:
             raise ValueError(f"contact_min_sep must be an int >= 1, got {contact_min_sep!r}")
+        if contact_max_residues is not None and (
+            isinstance(contact_max_residues, bool)
+            or not isinstance(contact_max_residues, int)
+            or contact_max_residues <= contact_min_sep
+        ):
+            raise ValueError(
+                f"contact_max_residues must be an int > contact_min_sep ({contact_min_sep}) "
+                f"or None, got {contact_max_residues!r}"
+            )
         self._tokenizer = tokenizer
         self._max_length = max_length
         self._mask_prob = mask_prob
@@ -302,6 +312,7 @@ class MLMCollator:
         self._load_teacher_logits = load_teacher_logits
         self._load_teacher_contacts = load_teacher_contacts
         self._contact_min_sep = contact_min_sep
+        self._contact_max_residues = contact_max_residues
 
         # Derived id constants (computed once from the tokenizer, never hardcoded).
         self._mask_token_id = mask_token_id(tokenizer)
@@ -353,13 +364,18 @@ class MLMCollator:
             teacher_logits, teacher_mask = _collect_teacher_logits(
                 batch, input_ids, labels, self._canonical_ids, self._mask_token_id, raw_lengths
             )
-        # Per-input-row contact entries: row_idx -> (seg_res_len, contact_len, uint8_1d)
-        row_contacts: dict[int, tuple[int, int, np.ndarray]] | None = None
+        # Per-input-row contact entries: row_idx -> (seg_res_len, contact_len, uint8_1d, orig_idx)
+        row_contacts: dict[int, tuple[int, int, np.ndarray, np.ndarray | None]] | None = None
         if self._load_teacher_contacts:
             assert raw_lengths is not None
             seq_tok_lens = attention_mask.sum(1).tolist()
             row_contacts = _collect_teacher_contacts(
-                batch, raw_lengths, seq_tok_lens, self._contact_min_sep
+                batch,
+                raw_lengths,
+                seq_tok_lens,
+                self._contact_min_sep,
+                contact_max_residues=self._contact_max_residues,
+                generators=generators,
             )
         out: dict[str, Any] = {
             "input_ids": input_ids,
@@ -388,8 +404,13 @@ class MLMCollator:
         elif row_contacts is not None:
             meta, values = _finalize_contact_batch(
                 [
-                    (row_idx, 0, seg_res_len, contact_len, arr)
-                    for row_idx, (seg_res_len, contact_len, arr) in row_contacts.items()
+                    (row_idx, 0, seg_res_len, contact_len, arr, orig_idx)
+                    for row_idx, (
+                        seg_res_len,
+                        contact_len,
+                        arr,
+                        orig_idx,
+                    ) in row_contacts.items()
                 ]
             )
             out["teacher_contact_meta"] = meta
@@ -406,7 +427,7 @@ class MLMCollator:
         *,
         teacher_logits: Tensor | None = None,
         teacher_mask: Tensor | None = None,
-        row_contacts: dict[int, tuple[int, int, np.ndarray]] | None = None,
+        row_contacts: dict[int, tuple[int, int, np.ndarray, np.ndarray | None]] | None = None,
     ) -> dict[str, Any]:
         """Pack right-padded rows back to back into rows of at most ``max_length`` tokens.
 
@@ -451,7 +472,7 @@ class MLMCollator:
         if teacher_logits is not None and teacher_mask is not None:
             packed["teacher_logits"] = teacher_logits.new_zeros((*shape, teacher_logits.shape[-1]))
             packed["teacher_mask"] = teacher_mask.new_zeros(shape)
-        contact_entries: list[tuple[int, int, int, int, np.ndarray]] = []
+        contact_entries: list[tuple[int, int, int, int, np.ndarray, np.ndarray | None]] = []
         for r, members in enumerate(rows):
             start = 0
             for segment, i in enumerate(members, start=1):
@@ -464,8 +485,8 @@ class MLMCollator:
                     packed["teacher_logits"][r, start:end] = teacher_logits[i, : lengths[i]]
                     packed["teacher_mask"][r, start:end] = teacher_mask[i, : lengths[i]]
                 if row_contacts is not None and i in row_contacts:
-                    seg_res_len, contact_len, arr = row_contacts[i]
-                    contact_entries.append((r, start, seg_res_len, contact_len, arr))
+                    seg_res_len, contact_len, arr, orig_idx = row_contacts[i]
+                    contact_entries.append((r, start, seg_res_len, contact_len, arr, orig_idx))
                 start = end
         if row_contacts is not None:
             meta, values = _finalize_contact_batch(contact_entries)
@@ -687,18 +708,13 @@ def encode_teacher_contacts(probs: np.ndarray, *, min_sep: int = 6) -> bytes:
     return header + quant.tobytes()
 
 
-def decode_teacher_contacts(
+def _parse_teacher_contacts_header(
     raw: bytes | bytearray | memoryview,
     raw_len: int,
     res_len: int,
     contact_min_sep: int,
-) -> tuple[int, np.ndarray] | None:
-    """Validate and decode a v1 ``teacher_contacts`` payload for ``res_len`` kept residues.
-
-    Returns ``(contact_len, uint8_triu_values)`` matching ``np.triu_indices(contact_len,
-    k=contact_min_sep)``, where ``contact_len = min(stored_len, res_len)``, or ``None``
-    when ``contact_len <= contact_min_sep`` (zero scorable pairs).
-    """
+) -> tuple[int, int, int, np.ndarray] | None:
+    """Validate v1 header and return ``(stored_min_sep, stored_len, contact_len, body)``."""
     if not isinstance(raw, (bytes, bytearray, memoryview)):
         raise ValueError(f"teacher_contacts must be bytes-like or None, got {type(raw).__name__}")
     view = memoryview(raw)
@@ -730,12 +746,66 @@ def decode_teacher_contacts(
     if contact_len <= contact_min_sep:
         return None
     body = np.frombuffer(view[_CONTACT_HEADER_STRUCT.size :], dtype=np.uint8)
+    return stored_min_sep, stored_len, contact_len, body
+
+
+def _decode_teacher_contacts_entry(
+    raw: bytes | bytearray | memoryview,
+    raw_len: int,
+    res_len: int,
+    contact_min_sep: int,
+    *,
+    max_residues: int | None = None,
+    generator: torch.Generator | None = None,
+) -> tuple[int, np.ndarray, np.ndarray | None] | None:
+    """Decode v1 ``teacher_contacts``, optionally subsampling ``max_residues`` sorted residues."""
+    parsed = _parse_teacher_contacts_header(raw, raw_len, res_len, contact_min_sep)
+    if parsed is None:
+        return None
+    stored_min_sep, stored_len, contact_len, body = parsed
+    if max_residues is not None and contact_len > max_residues:
+        orig_idx = (
+            torch.randperm(contact_len, generator=generator)[:max_residues]
+            .sort()
+            .values.numpy()
+            .astype(np.int32)
+        )
+        aa, bb = np.triu_indices(max_residues, k=1)
+        oi = orig_idx[aa].astype(np.int64)
+        oj = orig_idx[bb].astype(np.int64)
+        valid = (oj - oi) >= contact_min_sep
+        vals = np.zeros(aa.size, dtype=np.uint8)
+        oi_v = oi[valid]
+        oj_v = oj[valid]
+        span = stored_len - stored_min_sep
+        flat_idx = oi_v * span - (oi_v * (oi_v - 1)) // 2 + (oj_v - oi_v - stored_min_sep)
+        vals[valid] = body[flat_idx]
+        return max_residues, vals, orig_idx
     if contact_len == stored_len and contact_min_sep == stored_min_sep:
-        return contact_len, np.array(body, dtype=np.uint8, copy=True)
+        return contact_len, np.array(body, dtype=np.uint8, copy=True), None
     ii, jj = np.triu_indices(contact_len, k=contact_min_sep)
     span = stored_len - stored_min_sep
     flat_idx = ii * span - (ii * (ii - 1)) // 2 + (jj - ii - stored_min_sep)
-    return contact_len, np.array(body[flat_idx], dtype=np.uint8, copy=True)
+    return contact_len, np.array(body[flat_idx], dtype=np.uint8, copy=True), None
+
+
+def decode_teacher_contacts(
+    raw: bytes | bytearray | memoryview,
+    raw_len: int,
+    res_len: int,
+    contact_min_sep: int,
+) -> tuple[int, np.ndarray] | None:
+    """Validate and decode a v1 ``teacher_contacts`` payload for ``res_len`` kept residues.
+
+    Returns ``(contact_len, uint8_triu_values)`` matching ``np.triu_indices(contact_len,
+    k=contact_min_sep)``, where ``contact_len = min(stored_len, res_len)``, or ``None``
+    when ``contact_len <= contact_min_sep`` (zero scorable pairs).
+    """
+    decoded = _decode_teacher_contacts_entry(raw, raw_len, res_len, contact_min_sep)
+    if decoded is None:
+        return None
+    contact_len, vals, _ = decoded
+    return contact_len, vals
 
 
 def _collect_teacher_contacts(
@@ -743,9 +813,12 @@ def _collect_teacher_contacts(
     raw_lengths: Sequence[int],
     seq_tok_lens: Sequence[int],
     contact_min_sep: int,
-) -> dict[int, tuple[int, int, np.ndarray]]:
+    *,
+    contact_max_residues: int | None = None,
+    generators: Sequence[torch.Generator] | None = None,
+) -> dict[int, tuple[int, int, np.ndarray, np.ndarray | None]]:
     """Decode each row's optional ``teacher_contacts`` payload keyed by batch row index."""
-    out: dict[int, tuple[int, int, np.ndarray]] = {}
+    out: dict[int, tuple[int, int, np.ndarray, np.ndarray | None]] = {}
     for row_idx, (item, raw_len, tok_len) in enumerate(
         zip(batch, raw_lengths, seq_tok_lens, strict=True)
     ):
@@ -755,30 +828,38 @@ def _collect_teacher_contacts(
         if raw is None:
             continue
         seg_res_len = max(0, tok_len - 2)
-        decoded = decode_teacher_contacts(
-            raw,  # ty: ignore[invalid-argument-type]  # validated inside decode_teacher_contacts
+        gen = None if generators is None else generators[row_idx]
+        decoded = _decode_teacher_contacts_entry(
+            raw,  # ty: ignore[invalid-argument-type]  # validated inside _parse_teacher_contacts_header
             raw_len=raw_len,
             res_len=seg_res_len,
             contact_min_sep=contact_min_sep,
+            max_residues=contact_max_residues,
+            generator=gen,
         )
         if decoded is not None:
-            contact_len, vals = decoded
-            out[row_idx] = (seg_res_len, contact_len, vals)
+            contact_len, vals, orig_idx = decoded
+            out[row_idx] = (seg_res_len, contact_len, vals, orig_idx)
     return out
 
 
 def _finalize_contact_batch(
-    entries: list[tuple[int, int, int, int, np.ndarray]],
-) -> tuple[list[tuple[int, int, int, int, int]], Tensor]:
-    """Sort contact segments by length ascending and concatenate into one ``uint8`` tensor."""
+    entries: list[tuple[int, int, int, int, np.ndarray, np.ndarray | None]],
+) -> tuple[
+    list[tuple[int, int, int, int, int] | tuple[int, int, int, int, int, np.ndarray]], Tensor
+]:
+    """Sort contact segments by effective length ascending into one ``uint8`` tensor."""
     if not entries:
         return [], torch.empty((0,), dtype=torch.uint8)
-    entries.sort(key=lambda e: (e[3], e[2]))  # sort by (contact_len, seg_res_len) ascending
-    meta: list[tuple[int, int, int, int, int]] = []
+    entries.sort(key=lambda e: (e[3], e[3] if e[5] is not None else e[2]))
+    meta: list[tuple[int, int, int, int, int] | tuple[int, int, int, int, int, np.ndarray]] = []
     chunks: list[np.ndarray] = []
     offset = 0
-    for row_idx, start_pos, seg_res_len, contact_len, arr in entries:
-        meta.append((row_idx, start_pos, seg_res_len, contact_len, offset))
+    for row_idx, start_pos, seg_res_len, contact_len, arr, orig_idx in entries:
+        if orig_idx is None:
+            meta.append((row_idx, start_pos, seg_res_len, contact_len, offset))
+        else:
+            meta.append((row_idx, start_pos, seg_res_len, contact_len, offset, orig_idx))
         chunks.append(arr)
         offset += int(arr.size)
     combined = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]

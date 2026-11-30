@@ -648,6 +648,7 @@ class DistillConfig:
     contact_head_lr: float = 1e-3
     contact_head_warmup_steps: int = 200
     contact_max_chunk_pairs: int = 2_000_000
+    contact_max_residues: int | None = None
 
     def __post_init__(self) -> None:
         """Validate 1D logit and 2D contact distillation settings."""
@@ -712,6 +713,15 @@ class DistillConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"distill.{name} must be finite and > 0, got {value!r}")
+        if self.contact_max_residues is not None and (
+            isinstance(self.contact_max_residues, bool)
+            or not isinstance(self.contact_max_residues, int)
+            or self.contact_max_residues <= self.contact_min_sep
+        ):
+            raise ValueError(
+                f"distill.contact_max_residues must be an int > contact_min_sep "
+                f"({self.contact_min_sep}) or null, got {self.contact_max_residues!r}"
+            )
 
 
 @dataclass

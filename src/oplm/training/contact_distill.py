@@ -34,8 +34,31 @@ __all__ = [
 
 DISTILL_AUX_SIDECAR_NAME = "distill_aux.pt"
 
-# (row_idx, start_pos, seg_res_len, contact_len, value_offset)
-ContactMeta = tuple[int, int, int, int, int]
+# (row_idx, start_pos, seg_res_len, contact_len, value_offset[, orig_indices])
+ContactMeta = tuple[int, int, int, int, int] | tuple[int, int, int, int, int, np.ndarray]
+
+
+def _meta_indices(m: ContactMeta) -> np.ndarray | None:
+    """Return sorted original residue indices for a subsampled segment, or ``None``."""
+    match m:
+        case (_, _, _, _, _, orig_idx):
+            return orig_idx
+        case _:
+            return None
+
+
+def _build_orig_pos_tensor(
+    chunk: Sequence[ContactMeta],
+    l_max: int,
+    device: torch.device,
+) -> Tensor:
+    """Build ``(C, L_max)`` original residue coordinates (``0..c_len-1`` when un-subsampled)."""
+    orig_np = np.zeros((len(chunk), l_max), dtype=np.int64)
+    for idx, m in enumerate(chunk):
+        orig_idx = _meta_indices(m)
+        c_len = m[3]
+        orig_np[idx, :c_len] = np.arange(c_len, dtype=np.int64) if orig_idx is None else orig_idx
+    return torch.from_numpy(orig_np).to(device, non_blocking=True)
 
 
 class _GatherPackedQK(torch.autograd.Function):
@@ -93,6 +116,7 @@ class _ChunkGatherPlan:
     res_pair_mask: Tensor  # (C, 1, L_max, L_max) or (C, L_max, L_max) float32
     inv_lens: Tensor | None  # (C, 1, 1, 1) float32 (attention head only)
     c_lens_t: Tensor  # (C,) long
+    orig_pos: Tensor  # (C, L_max) long original residue coordinates
 
 
 def _build_gather_plan(
@@ -110,20 +134,29 @@ def _build_gather_plan(
 
     for chunk in chunks:
         c_size = len(chunk)
-        tok_lens = [m[2] + 2 if include_special else m[3] for m in chunk]
+        tok_lens = [(m[3] if len(m) == 6 else m[2]) + 2 if include_special else m[3] for m in chunk]
         c_lens = [m[3] for m in chunk]
         t_max = max(tok_lens)
         l_max = max(c_lens)
         chunk_rows: list[np.ndarray] = []
         chunk_pos: list[np.ndarray] = []
         chunk_dst: list[np.ndarray] = []
-        for idx, ((row_idx, start_pos, _, _, _), length) in enumerate(
-            zip(chunk, tok_lens, strict=True)
-        ):
-            base_pos = start_pos if include_special else start_pos + 1
+        for idx, (m, length) in enumerate(zip(chunk, tok_lens, strict=True)):
+            row_idx, start_pos, seg_res_len = m[0], m[1], m[2]
+            orig_idx = _meta_indices(m)
             offsets = np.arange(length, dtype=np.int64)
+            if orig_idx is None:
+                base_pos = start_pos if include_special else start_pos + 1
+                pos = base_pos + offsets
+            elif include_special:
+                pos = np.empty(length, dtype=np.int64)
+                pos[0] = start_pos
+                pos[1:-1] = start_pos + 1 + orig_idx.astype(np.int64, copy=False)
+                pos[-1] = start_pos + seg_res_len + 1
+            else:
+                pos = start_pos + 1 + orig_idx.astype(np.int64, copy=False)
             chunk_rows.append(np.full(length, row_idx, dtype=np.int64))
-            chunk_pos.append(base_pos + offsets)
+            chunk_pos.append(pos)
             chunk_dst.append(idx * t_max + offsets)
         n_chunk = sum(tok_lens)
         all_rows.append(np.concatenate(chunk_rows))
@@ -138,11 +171,12 @@ def _build_gather_plan(
     pos_ids = torch.from_numpy(np.concatenate(all_pos)).to(device, non_blocking=True)
 
     plans: list[_ChunkGatherPlan] = []
-    for (c_size, t_max, l_max, tok_start, tok_end, tok_lens, c_lens), dst_np in zip(
-        chunk_meta_info, dst_arrays, strict=True
+    for chunk, (c_size, t_max, l_max, tok_start, tok_end, tok_lens, c_lens), dst_np in zip(
+        chunks, chunk_meta_info, dst_arrays, strict=True
     ):
         dst_idx = torch.from_numpy(dst_np).to(device, non_blocking=True)
         c_lens_t = torch.tensor(c_lens, dtype=torch.long, device=device)
+        orig_pos = _build_orig_pos_tensor(chunk, l_max, device)
         res_pos = torch.arange(l_max, device=device)
         res_valid = res_pos[None, :] < c_lens_t[:, None]  # (C, L_max)
         if include_special:
@@ -167,6 +201,7 @@ def _build_gather_plan(
                 res_pair_mask=res_pair_mask,
                 inv_lens=inv_lens,
                 c_lens_t=c_lens_t,
+                orig_pos=orig_pos,
             )
         )
     return row_ids, pos_ids, plans
@@ -252,29 +287,31 @@ def _dense_chunk_bce(
     pred_logits: Tensor,
     chunk_vals: Tensor,
     c_lens_t: Tensor,
+    orig_pos: Tensor,
+    storage_k: Tensor,
     rel_offsets: Tensor,
     inv_n_pairs: Tensor,
     contact_min_sep: int,
     pos_weight: float,
 ) -> tuple[Tensor, Tensor]:
-    """Zero-sync vectorized soft BCE over all upper-triangle pairs ``j - i >= min_sep`` in a chunk.
+    """Zero-sync vectorized soft BCE over valid pairs ``orig_pos[j] - orig_pos[i] >= min_sep``.
 
     Maps each valid ``(c, i, j)`` directly to its flat upper-triangle byte offset in ``chunk_vals``
-    via the closed-form triangular index formula, avoiding per-segment ``torch.triu_indices``,
-    boolean-index CUDA syncs, and backward scatter-adds.
+    via the closed-form triangular index formula (with per-segment ``storage_k`` equal to
+    ``contact_min_sep`` for un-subsampled segments and ``1`` for subsampled segments), avoiding
+    per-segment ``torch.triu_indices``, boolean-index CUDA syncs, and backward scatter-adds.
     """
     l_max = pred_logits.shape[-1]
     pos = torch.arange(l_max, device=pred_logits.device)
     valid_1d = pos[None, :] < c_lens_t[:, None]  # (C, L_max)
-    sep_mask = (pos[None, :] - pos[:, None]) >= contact_min_sep  # (L_max, L_max)
-    triu_mask = sep_mask[None, :, :] & valid_1d[:, :, None] & valid_1d[:, None, :]
+    sep_mask = (orig_pos[:, None, :] - orig_pos[:, :, None]) >= contact_min_sep  # (C, L_max, L_max)
+    triu_mask = sep_mask & valid_1d[:, :, None] & valid_1d[:, None, :]
 
     i = pos[None, :, None]
     j = pos[None, None, :]
-    span = (c_lens_t - contact_min_sep)[:, None, None]
-    flat_idx = (
-        rel_offsets[:, None, None] + i * span - (i * (i - 1)) // 2 + (j - i - contact_min_sep)
-    )
+    k = storage_k[:, None, None]
+    span = (c_lens_t - storage_k)[:, None, None]
+    flat_idx = rel_offsets[:, None, None] + i * span - (i * (i - 1)) // 2 + (j - i - k)
     safe_idx = torch.where(triu_mask, flat_idx, 0)
     target_p = chunk_vals[safe_idx].float() * (1.0 / 255.0)
 
@@ -296,7 +333,7 @@ def chunk_contact_segments(
     cur: list[ContactMeta] = []
     cur_max_tok = 0
     for item in meta:
-        seg_tok = item[2] + 2
+        seg_tok = (item[3] if len(item) == 6 else item[2]) + 2
         next_max_tok = max(cur_max_tok, seg_tok)
         next_cost = (len(cur) + 1) * next_max_tok * next_max_tok
         if cur and next_cost > max_chunk_pairs:
@@ -488,28 +525,51 @@ def build_contact_head(
     raise ValueError(f"Unsupported distill.contact_head: {distill_cfg.contact_head!r}")
 
 
+def _has_valid_pairs(m: ContactMeta, contact_min_sep: int) -> bool:
+    orig_idx = _meta_indices(m)
+    if orig_idx is None:
+        return m[3] > contact_min_sep
+    return int(orig_idx.size) >= 2 and int(orig_idx[-1]) - int(orig_idx[0]) >= contact_min_sep
+
+
 def _slice_chunk_values(
     chunk: Sequence[ContactMeta],
     contact_values: Tensor,
     contact_min_sep: int,
-) -> tuple[Tensor, list[int], list[int]]:
-    """Return ``(chunk_vals, rel_offsets, n_pairs_list)`` with zero-copy contiguous fast path."""
-    n_pairs_list = [(m[3] - contact_min_sep) * (m[3] - contact_min_sep + 1) // 2 for m in chunk]
+) -> tuple[Tensor, list[int], list[int], list[int]]:
+    """Return ``(chunk_vals, rel_offsets, n_valid_pairs, storage_k)`` with contiguous fast path."""
+    n_stored_list: list[int] = []
+    n_valid_list: list[int] = []
+    storage_k_list: list[int] = []
+    for m in chunk:
+        orig_idx = _meta_indices(m)
+        c_len = m[3]
+        if orig_idx is None:
+            n_p = (c_len - contact_min_sep) * (c_len - contact_min_sep + 1) // 2
+            n_stored_list.append(n_p)
+            n_valid_list.append(n_p)
+            storage_k_list.append(contact_min_sep)
+        else:
+            orig_i64 = orig_idx.astype(np.int64, copy=False)
+            n_stored_list.append(c_len * (c_len - 1) // 2)
+            first_j = np.searchsorted(orig_i64, orig_i64 + contact_min_sep, side="left")
+            n_valid_list.append(int((c_len - first_j).sum()))
+            storage_k_list.append(1)
     base0 = chunk[0][4]
     expected = base0
     contiguous = True
     rel_offsets: list[int] = []
     rel = 0
-    for m, n_p in zip(chunk, n_pairs_list, strict=True):
+    for m, n_s in zip(chunk, n_stored_list, strict=True):
         if m[4] != expected:
             contiguous = False
         rel_offsets.append(rel)
-        rel += n_p
-        expected += n_p
+        rel += n_s
+        expected += n_s
     if contiguous:
-        return contact_values[base0 : base0 + rel], rel_offsets, n_pairs_list
-    parts = [contact_values[m[4] : m[4] + n_p] for m, n_p in zip(chunk, n_pairs_list, strict=True)]
-    return torch.cat(parts, dim=0), rel_offsets, n_pairs_list
+        return contact_values[base0 : base0 + rel], rel_offsets, n_valid_list, storage_k_list
+    parts = [contact_values[m[4] : m[4] + n_s] for m, n_s in zip(chunk, n_stored_list, strict=True)]
+    return torch.cat(parts, dim=0), rel_offsets, n_valid_list, storage_k_list
 
 
 def compute_contact_distill_loss(
@@ -525,7 +585,7 @@ def compute_contact_distill_loss(
     bce_fn: Callable[..., tuple[Tensor, Tensor]] = _dense_chunk_bce,
 ) -> tuple[Tensor, float]:
     """Compute per-sequence averaged soft BCE over distilled segments in length-sorted chunks."""
-    valid_meta = [m for m in contact_meta if m[3] > contact_min_sep]
+    valid_meta = [m for m in contact_meta if _has_valid_pairs(m, contact_min_sep)]
     if not valid_meta:
         ref = (
             qk_states[0][0]
@@ -548,9 +608,10 @@ def compute_contact_distill_loss(
         k_packed: Any = [_GatherPackedQK.apply(k_all, row_ids, pos_ids) for _, k_all in qk_states]
         for chunk, plan in zip(chunks, plans, strict=True):
             pred_logits = head.forward_packed_chunk(q_packed, k_packed, plan)
-            chunk_vals, rel_offsets, n_pairs_list = _slice_chunk_values(
+            chunk_vals, rel_offsets, n_pairs_list, storage_k_list = _slice_chunk_values(
                 chunk, contact_values, contact_min_sep
             )
+            storage_k_t = torch.tensor(storage_k_list, dtype=torch.long, device=device)
             rel_t = torch.tensor(rel_offsets, dtype=torch.long, device=device)
             inv_w = torch.tensor(
                 [1.0 / (total_segs * n_p) for n_p in n_pairs_list],
@@ -558,7 +619,15 @@ def compute_contact_distill_loss(
                 device=device,
             )
             c_loss, c_pos = bce_fn(
-                pred_logits, chunk_vals, plan.c_lens_t, rel_t, inv_w, contact_min_sep, pos_weight
+                pred_logits,
+                chunk_vals,
+                plan.c_lens_t,
+                plan.orig_pos,
+                storage_k_t,
+                rel_t,
+                inv_w,
+                contact_min_sep,
+                pos_weight,
             )
             total_loss = c_loss if total_loss is None else total_loss + c_loss
             pos_sum_t = pos_sum_t + c_pos
@@ -572,9 +641,10 @@ def compute_contact_distill_loss(
         u_packed = head.project_packed_tokens(h_packed)
         for chunk, plan in zip(chunks, plans, strict=True):
             pred_logits = head.forward_packed_chunk(u_packed, plan)
-            chunk_vals, rel_offsets, n_pairs_list = _slice_chunk_values(
+            chunk_vals, rel_offsets, n_pairs_list, storage_k_list = _slice_chunk_values(
                 chunk, contact_values, contact_min_sep
             )
+            storage_k_t = torch.tensor(storage_k_list, dtype=torch.long, device=device)
             rel_t = torch.tensor(rel_offsets, dtype=torch.long, device=device)
             inv_w = torch.tensor(
                 [1.0 / (total_segs * n_p) for n_p in n_pairs_list],
@@ -582,7 +652,15 @@ def compute_contact_distill_loss(
                 device=device,
             )
             c_loss, c_pos = bce_fn(
-                pred_logits, chunk_vals, plan.c_lens_t, rel_t, inv_w, contact_min_sep, pos_weight
+                pred_logits,
+                chunk_vals,
+                plan.c_lens_t,
+                plan.orig_pos,
+                storage_k_t,
+                rel_t,
+                inv_w,
+                contact_min_sep,
+                pos_weight,
             )
             total_loss = c_loss if total_loss is None else total_loss + c_loss
             pos_sum_t = pos_sum_t + c_pos
@@ -592,10 +670,12 @@ def compute_contact_distill_loss(
         assert head_inputs is not None
         for chunk in chunks:
             pred_logits = head.forward_chunk(head_inputs, chunk)
-            chunk_vals, rel_offsets, n_pairs_list = _slice_chunk_values(
+            chunk_vals, rel_offsets, n_pairs_list, storage_k_list = _slice_chunk_values(
                 chunk, contact_values, contact_min_sep
             )
             c_lens_t = torch.tensor([m[3] for m in chunk], dtype=torch.long, device=device)
+            orig_pos = _build_orig_pos_tensor(chunk, int(pred_logits.shape[-1]), device)
+            storage_k_t = torch.tensor(storage_k_list, dtype=torch.long, device=device)
             rel_t = torch.tensor(rel_offsets, dtype=torch.long, device=device)
             inv_w = torch.tensor(
                 [1.0 / (total_segs * n_p) for n_p in n_pairs_list],
@@ -603,7 +683,15 @@ def compute_contact_distill_loss(
                 device=device,
             )
             c_loss, c_pos = bce_fn(
-                pred_logits, chunk_vals, c_lens_t, rel_t, inv_w, contact_min_sep, pos_weight
+                pred_logits,
+                chunk_vals,
+                c_lens_t,
+                orig_pos,
+                storage_k_t,
+                rel_t,
+                inv_w,
+                contact_min_sep,
+                pos_weight,
             )
             total_loss = c_loss if total_loss is None else total_loss + c_loss
             pos_sum_t = pos_sum_t + c_pos

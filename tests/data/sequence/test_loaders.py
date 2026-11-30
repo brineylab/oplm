@@ -349,3 +349,43 @@ def test_build_train_dataloader_pure_2d_without_teacher_logits(tmp_path: Path) -
         assert "teacher_contact_values" in batch
         total_contact_segs += len(batch["teacher_contact_meta"])
     assert total_contact_segs == 3  # 1 row gated out by min_neff_sqrt_l=2.0
+
+
+def test_build_train_dataloader_wires_contact_max_residues(tmp_path: Path) -> None:
+    from oplm.data.sequence.collate import encode_teacher_contacts
+
+    seqs = [
+        "ACDEFGHIKLMNPQ",  # L=14 <= 16 (5-tuple)
+        "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL",  # L=30 > 16 (6-tuple subsampled to 16)
+    ]
+    contacts = [
+        encode_teacher_contacts(np.full((len(s), len(s)), 0.5, dtype=np.float32), min_sep=6)
+        for s in seqs
+    ]
+    shard = tmp_path / "contacts_sub.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "sequence_id": ["short", "long"],
+                "sequence": seqs,
+                "teacher_contacts": pa.array(contacts, type=pa.large_binary()),
+            }
+        ),
+        shard,
+    )
+    cfg = _make_config(str(shard))
+    cfg.data.drop_last = False
+    cfg.data.pack_sequences = True
+    cfg.train.tokens_per_step = 128
+    cfg.train.batch_tokens = 128
+    cfg.distill = DistillConfig(
+        alpha=0.0, contact_weight=1.0, contact_min_sep=6, contact_max_residues=16
+    )
+
+    batches = _batches(build_train_dataloader(cfg))
+    all_meta = [m for b in batches for m in b["teacher_contact_meta"]]
+    assert len(all_meta) == 2
+    five = [m for m in all_meta if len(m) == 5]
+    six = [m for m in all_meta if len(m) == 6]
+    assert len(five) == 1 and five[0][3] == 14
+    assert len(six) == 1 and six[0][2] == 30 and six[0][3] == 16 and len(six[0][5]) == 16

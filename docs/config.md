@@ -507,6 +507,7 @@ are in [data.md, *Dataset formats*](data.md#dataset-formats).
 | `distill.contact_head_lr` | `float` | `0.001` | Peak learning rate for the auxiliary contact head's standalone AdamW optimizer (`> 0`, finite). |
 | `distill.contact_head_warmup_steps` | `int` | `200` | Linear warmup ramp applied to the auxiliary head when initialized fresh (including on `branch_from` off a plain MLM checkpoint); `≥ 0`. |
 | `distill.contact_max_chunk_pairs` | `int` | `2_000_000` | Maximum padded `C * (L_max + 2)^2` pair elements materialized per chunked contact-head forward (`≥ 10_000`). |
+| `distill.contact_max_residues` | `int \| null` | `null` | Optional per-chain residue cap `M` for 2D contact distillation (`> distill.contact_min_sep` when set). When `null` (default) or `contact_len ≤ M`, all residues are scored; when `contact_len > M`, `M` sorted residues are sampled without replacement per chain while preserving original-coordinate `distill.contact_min_sep`. |
 
 ## Fold fields (`fold.*`)
 

@@ -376,3 +376,316 @@ def test_fast_contact_loss_matches_naive_reference_fwd_and_bwd() -> None:
         torch.testing.assert_close(fast_p_grads[n], p.grad, atol=1e-5, rtol=1e-5)
     for fh, rh in zip(fast_h_grads, hs_ref, strict=True):
         torch.testing.assert_close(fh, rh.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_chunk_contact_segments_uses_subsampled_length_for_budget() -> None:
+    orig_idx = np.arange(0, 100, 10, dtype=np.int32)
+    meta = [
+        (0, 0, 100, 10, 0, orig_idx),
+        (1, 0, 100, 10, 45, orig_idx),
+        (2, 0, 100, 100, 90),
+    ]
+    chunks = chunk_contact_segments(meta, max_chunk_pairs=400)
+    assert len(chunks) == 2
+    assert len(chunks[0]) == 2
+    assert len(chunks[1]) == 1
+
+
+def test_subsampled_contact_loss_matches_naive_reference_and_isolates_grads() -> None:
+    """Mixed un-subsampled + subsampled (incl. prefix-cropped) fwd/bwd parity & grad isolation."""
+    torch.manual_seed(41)
+    rng = np.random.default_rng(41)
+    bsz, n_heads, seq_len, head_dim, k_layers = 2, 4, 80, 8, 2
+    d_model = n_heads * head_dim
+    min_sep = 6
+    pos_weight = 2.5
+
+    # Segment 0: un-subsampled (row 0, start 0, seg=12, c_len=12) -> occupies [0..13]
+    # Segment 1: subsampled full (row 0, start 20, seg=24, c_len=10) -> occupies [20..45]
+    #   orig_idx has both orig_sep < 6 (0,1,2) and adjacent b-a==1 with orig_sep >= 6 (2->8, 9->15)
+    # Segment 2: subsampled prefix-cropped (row 1, start 5, seg=28, stored=22, c_len=10)
+    #   -> occupies [5..34], <cls> at 5, <eos> at 34 (= 5 + 28 + 1)
+    orig_1 = np.array([0, 1, 2, 8, 9, 15, 16, 20, 22, 23], dtype=np.int32)
+    orig_2 = np.array([1, 3, 7, 10, 12, 14, 16, 18, 20, 21], dtype=np.int32)
+
+    val_parts: list[torch.Tensor] = []
+    meta: list[tuple[int, int, int, int, int] | tuple[int, int, int, int, int, np.ndarray]] = []
+    offset = 0
+
+    # Seg 0 (un-subsampled)
+    n_p0 = (12 - min_sep) * (12 - min_sep + 1) // 2
+    vals_0 = torch.randint(0, 256, (n_p0,), dtype=torch.uint8)
+    meta.append((0, 0, 12, 12, offset))
+    val_parts.append(vals_0)
+    offset += n_p0
+
+    # Insert a 5-byte gap to exercise non-contiguous offsets
+    val_parts.append(torch.full((5,), 77, dtype=torch.uint8))
+    offset += 5
+
+    # Helper to build k=1 upper-triangle values with 255 sentinels on orig_sep < min_sep
+    def _subsampled_vals(orig_idx: np.ndarray) -> torch.Tensor:
+        m_len = len(orig_idx)
+        aa, bb = np.triu_indices(m_len, k=1)
+        arr = np.full(aa.size, 255, dtype=np.uint8)  # sentinel on invalid pairs
+        valid = (orig_idx[bb] - orig_idx[aa]) >= min_sep
+        arr[valid] = rng.integers(0, 256, size=int(valid.sum()), dtype=np.uint8)
+        return torch.from_numpy(arr)
+
+    vals_1 = _subsampled_vals(orig_1)
+    meta.append((0, 20, 24, len(orig_1), offset, orig_1))
+    val_parts.append(vals_1)
+    offset += int(vals_1.numel())
+
+    val_parts.append(torch.full((5,), 88, dtype=torch.uint8))
+    offset += 5
+
+    vals_2 = _subsampled_vals(orig_2)
+    meta.append((1, 5, 28, len(orig_2), offset, orig_2))
+    val_parts.append(vals_2)
+    contact_values = torch.cat(val_parts)
+
+    # --- AttentionContactHead parity + gradient isolation ---
+    attn_head = AttentionContactHead(k_layers, n_heads, attn_scales=(0.35, 0.5))
+    qks_fast = [
+        (
+            torch.randn(bsz, n_heads, seq_len, head_dim, requires_grad=True),
+            torch.randn(bsz, n_heads, seq_len, head_dim, requires_grad=True),
+        )
+        for _ in range(k_layers)
+    ]
+    qks_ref = [
+        (q.detach().clone().requires_grad_(True), k.detach().clone().requires_grad_(True))
+        for q, k in qks_fast
+    ]
+
+    chunk_budget = 400
+    planned_chunks = chunk_contact_segments(meta, max_chunk_pairs=chunk_budget)
+    assert [len(c) for c in planned_chunks] == [2, 1]
+    assert {len(m) for m in planned_chunks[0]} == {5, 6}
+
+    loss_fast, pos_fast = compute_contact_distill_loss(
+        head=attn_head,
+        qk_states=qks_fast,
+        hidden_states=None,
+        contact_meta=meta,
+        contact_values=contact_values,
+        contact_min_sep=min_sep,
+        pos_weight=pos_weight,
+        max_chunk_pairs=chunk_budget,
+    )
+    loss_fast.backward()
+    fast_w_grad = attn_head.proj.weight.grad.detach().clone()
+    fast_b_grad = attn_head.proj.bias.grad.detach().clone()
+    fast_qk_grads = [(q.grad.detach().clone(), k.grad.detach().clone()) for q, k in qks_fast]
+    attn_head.zero_grad()
+
+    # Naive reference: gather exact positions per segment & score orig_j - orig_i >= min_sep
+    ref_losses: list[torch.Tensor] = []
+    pos_sum = 0.0
+    total_pairs = 0
+    for m in meta:
+        r, s, seg_l, c_l, off = m[0], m[1], m[2], m[3], m[4]
+        orig_idx = m[5] if len(m) == 6 else None
+        if orig_idx is None:
+            pos_list = list(range(s, s + seg_l + 2))
+            orig_coords = np.arange(c_l, dtype=np.int64)
+            storage_k = min_sep
+        else:
+            pos_list = [s, *(s + 1 + int(x) for x in orig_idx), s + seg_l + 1]
+            orig_coords = orig_idx.astype(np.int64)
+            storage_k = 1
+        pos_t = torch.tensor(pos_list, dtype=torch.long)
+        maps = []
+        for (q_all, k_all), sc in zip(qks_ref, attn_head.attn_scales, strict=True):
+            q_s = q_all[r : r + 1, :, pos_t].float()
+            k_s = k_all[r : r + 1, :, pos_t].float()
+            att = F.softmax(torch.matmul(q_s, k_s.transpose(-2, -1)) * sc, dim=-1)
+            res = att[:, :, 1 : c_l + 1, 1 : c_l + 1]
+            sym = 0.5 * (res + res.transpose(-1, -2))
+            maps.append(masked_apc(sym, [c_l]))
+        stacked = torch.cat(maps, dim=1)
+        logits = attn_head.proj(stacked.permute(0, 2, 3, 1)).squeeze(-1)[0]
+        aa, bb = np.triu_indices(c_l, k=storage_k)
+        valid = (orig_coords[bb] - orig_coords[aa]) >= min_sep
+        ii = torch.from_numpy(aa[valid])
+        jj = torch.from_numpy(bb[valid])
+        span = c_l - storage_k
+        flat_rel = (
+            aa[valid] * span
+            - (aa[valid] * (aa[valid] - 1)) // 2
+            + (bb[valid] - aa[valid] - storage_k)
+        )
+        tgt = contact_values[off + torch.from_numpy(flat_rel)].float() / 255.0
+        bce = F.binary_cross_entropy_with_logits(logits[ii, jj], tgt, reduction="none")
+        bce = bce * (1.0 + (pos_weight - 1.0) * tgt)
+        ref_losses.append(bce.mean())
+        pos_sum += float(tgt.sum().item())
+        total_pairs += int(ii.numel())
+    loss_ref = torch.stack(ref_losses).mean()
+    loss_ref.backward()
+
+    assert loss_fast.item() == pytest.approx(loss_ref.item(), rel=1e-5, abs=1e-6)
+    assert pos_fast == pytest.approx(pos_sum / total_pairs, rel=1e-5, abs=1e-6)
+    torch.testing.assert_close(fast_w_grad, attn_head.proj.weight.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(fast_b_grad, attn_head.proj.bias.grad, atol=1e-5, rtol=1e-5)
+    for (fq, fk), (rq, rk) in zip(fast_qk_grads, qks_ref, strict=True):
+        torch.testing.assert_close(fq, rq.grad, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(fk, rk.grad, atol=1e-5, rtol=1e-5)
+
+    # Gradient isolation on prefix-cropped segment 2 (row 1, start=5, seg_res_len=28):
+    # only <cls>@5, sampled residues @(5+1+orig_2), and <eos>@34 may receive gradient.
+    sampled_attn_pos = {5, 34, *(6 + int(x) for x in orig_2)}
+    for fq, fk in fast_qk_grads:
+        for p_idx in range(seq_len):
+            q_norm = fq[1, :, p_idx].abs().sum().item()
+            k_norm = fk[1, :, p_idx].abs().sum().item()
+            if p_idx in sampled_attn_pos:
+                assert q_norm > 0.0 or k_norm > 0.0
+            else:
+                assert q_norm == 0.0
+                assert k_norm == 0.0
+        # Confirm <eos>@34 specifically receives gradient (not 5+22+1=28 or 5+10+1=16)
+        assert fk[1, :, 34].abs().sum().item() > 0.0
+
+    # --- PairContactHead parity + gradient isolation ---
+    pair_head = PairContactHead(k_layers, d_model, pair_dim=16)
+    hs_fast = [torch.randn(bsz, seq_len, d_model, requires_grad=True) for _ in range(k_layers)]
+    hs_ref = [h.detach().clone().requires_grad_(True) for h in hs_fast]
+
+    ploss_fast, ppos_fast = compute_contact_distill_loss(
+        head=pair_head,
+        qk_states=None,
+        hidden_states=hs_fast,
+        contact_meta=meta,
+        contact_values=contact_values,
+        contact_min_sep=min_sep,
+        pos_weight=pos_weight,
+        max_chunk_pairs=chunk_budget,
+    )
+    ploss_fast.backward()
+    fast_p_grads = {n: p.grad.detach().clone() for n, p in pair_head.named_parameters()}
+    fast_h_grads = [h.grad.detach().clone() for h in hs_fast]
+    pair_head.zero_grad()
+
+    pref_losses = []
+    for m in meta:
+        r, s, _seg_l, c_l, off = m[0], m[1], m[2], m[3], m[4]
+        orig_idx = m[5] if len(m) == 6 else None
+        if orig_idx is None:
+            pos_t = torch.arange(s + 1, s + 1 + c_l, dtype=torch.long)
+            orig_coords = np.arange(c_l, dtype=np.int64)
+            storage_k = min_sep
+        else:
+            pos_t = torch.tensor([s + 1 + int(x) for x in orig_idx], dtype=torch.long)
+            orig_coords = orig_idx.astype(np.int64)
+            storage_k = 1
+        stacked = torch.stack([h[r : r + 1, pos_t].float() for h in hs_ref], dim=2)
+        proj = pair_head.proj(pair_head.input_norm(stacked))
+        w = F.softmax(pair_head.layer_weights.float(), dim=0)
+        u = torch.einsum("k,blkc->blc", w, proj)
+        ui, uj = u[:, :, None, :], u[:, None, :, :]
+        pair = torch.cat([ui * uj, (ui - uj).abs()], dim=-1)
+        logits = pair_head.fc2(F.gelu(pair_head.fc1(pair))).squeeze(-1)[0]
+        aa, bb = np.triu_indices(c_l, k=storage_k)
+        valid = (orig_coords[bb] - orig_coords[aa]) >= min_sep
+        ii = torch.from_numpy(aa[valid])
+        jj = torch.from_numpy(bb[valid])
+        span = c_l - storage_k
+        flat_rel = (
+            aa[valid] * span
+            - (aa[valid] * (aa[valid] - 1)) // 2
+            + (bb[valid] - aa[valid] - storage_k)
+        )
+        tgt = contact_values[off + torch.from_numpy(flat_rel)].float() / 255.0
+        bce = F.binary_cross_entropy_with_logits(logits[ii, jj], tgt, reduction="none")
+        bce = bce * (1.0 + (pos_weight - 1.0) * tgt)
+        pref_losses.append(bce.mean())
+    ploss_ref = torch.stack(pref_losses).mean()
+    ploss_ref.backward()
+
+    assert ploss_fast.item() == pytest.approx(ploss_ref.item(), rel=1e-5, abs=1e-6)
+    assert ppos_fast == pytest.approx(pos_sum / total_pairs, rel=1e-5, abs=1e-6)
+    for n, p in pair_head.named_parameters():
+        torch.testing.assert_close(fast_p_grads[n], p.grad, atol=1e-5, rtol=1e-5)
+    for fh, rh in zip(fast_h_grads, hs_ref, strict=True):
+        torch.testing.assert_close(fh, rh.grad, atol=1e-5, rtol=1e-5)
+
+    sampled_pair_pos = {6 + int(x) for x in orig_2}
+    for fh in fast_h_grads:
+        for p_idx in range(seq_len):
+            h_norm = fh[1, p_idx].abs().sum().item()
+            if p_idx in sampled_pair_pos:
+                assert h_norm > 0.0
+            else:
+                assert h_norm == 0.0
+
+    # Manual 6-tuple with zero valid pairs returns finite 0.0 (never NaN)
+    zero_loss, zero_pos = compute_contact_distill_loss(
+        head=attn_head,
+        qk_states=qks_fast,
+        hidden_states=None,
+        contact_meta=[(0, 0, 20, 3, 0, np.array([2, 3, 4], dtype=np.int32))],
+        contact_values=torch.zeros((3,), dtype=torch.uint8),
+        contact_min_sep=6,
+        pos_weight=1.0,
+        max_chunk_pairs=10_000,
+    )
+    assert torch.isfinite(zero_loss) and zero_loss.item() == 0.0
+    assert zero_pos == 0.0
+
+    # Custom forward_chunk fallback branch supports 6-tuple subsampled meta
+    class _ZeroHead(torch.nn.Module):
+        def forward_chunk(self, inputs, chunk_meta):
+            l_max = max(m[3] for m in chunk_meta)
+            return torch.zeros(len(chunk_meta), l_max, l_max)
+
+    fb_vals = torch.full((6,), 255, dtype=torch.uint8)
+    # orig=[0, 1, 8, 10] -> valid (>=6): (0,8),(0,10),(1,8),(1,10); (0,1),(8,10) masked
+    fb_orig = np.array([0, 1, 8, 10], dtype=np.int32)
+    fb_vals[0] = 0  # invalid pair (0, 1) -> must be ignored even if 0 vs 255
+    fb_vals[5] = 0  # invalid pair (8, 10) -> must be ignored
+    fb_loss, fb_pos = compute_contact_distill_loss(
+        head=_ZeroHead(),
+        qk_states=(),
+        hidden_states=None,
+        contact_meta=[(0, 0, 12, 4, 0, fb_orig)],
+        contact_values=fb_vals,
+        contact_min_sep=6,
+        pos_weight=1.0,
+        max_chunk_pairs=10_000,
+    )
+    assert fb_pos == pytest.approx(1.0, abs=1e-6)
+    assert fb_loss.item() == pytest.approx(float(F.softplus(torch.tensor(0.0)).item()), rel=1e-5)
+
+    # Mixed single chunk where a 6-tuple (t=12) precedes a prefix-cropped 5-tuple (t=22 > M+2)
+    pref_5_n = (12 - min_sep) * (12 - min_sep + 1) // 2
+    pref_5_vals = torch.randint(0, 256, (pref_5_n,), dtype=torch.uint8)
+    rev_meta = [
+        (0, 20, 24, len(orig_1), 0, orig_1),
+        (1, 0, 20, 12, int(vals_1.numel())),
+    ]
+    rev_vals = torch.cat([vals_1, pref_5_vals])
+    assert len(chunk_contact_segments(rev_meta, max_chunk_pairs=10_000)) == 1
+    rev_batched, rev_pos_b = compute_contact_distill_loss(
+        head=attn_head,
+        qk_states=qks_fast,
+        hidden_states=None,
+        contact_meta=rev_meta,
+        contact_values=rev_vals,
+        contact_min_sep=min_sep,
+        pos_weight=pos_weight,
+        max_chunk_pairs=10_000,
+    )
+    rev_single, rev_pos_s = compute_contact_distill_loss(
+        head=attn_head,
+        qk_states=qks_fast,
+        hidden_states=None,
+        contact_meta=rev_meta,
+        contact_values=rev_vals,
+        contact_min_sep=min_sep,
+        pos_weight=pos_weight,
+        max_chunk_pairs=1,
+    )
+    torch.testing.assert_close(rev_batched, rev_single, atol=1e-5, rtol=1e-5)
+    assert rev_pos_b == pytest.approx(rev_pos_s, abs=1e-6)

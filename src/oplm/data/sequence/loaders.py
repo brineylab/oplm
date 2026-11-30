@@ -169,6 +169,7 @@ def build_train_dataloader(cfg: OplmConfig) -> DataLoader[dict[str, Tensor]]:
         load_teacher_logits=load_teacher_logits,
         load_teacher_contacts=load_teacher_contacts,
         contact_min_sep=distill.contact_min_sep if distill is not None else 6,
+        contact_max_residues=distill.contact_max_residues if distill is not None else None,
     )
     if rows is not None:
         # Token mode: each worker builds whole (rows, width) batches; no DataLoader batching.
