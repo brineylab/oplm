@@ -689,3 +689,74 @@ def test_subsampled_contact_loss_matches_naive_reference_and_isolates_grads() ->
     )
     torch.testing.assert_close(rev_batched, rev_single, atol=1e-5, rtol=1e-5)
     assert rev_pos_b == pytest.approx(rev_pos_s, abs=1e-6)
+
+
+def test_contact_distill_accepts_default_convert_tensor_orig_idx() -> None:
+    """default_convert turns ContactMeta tuples into lists and orig_idx into a Tensor."""
+    from torch.utils.data._utils.collate import default_convert
+
+    torch.manual_seed(31)
+    bsz, n_heads, seq_len, head_dim, hidden_dim = 1, 2, 40, 8, 16
+    min_sep = 6
+    orig = np.array([0, 2, 5, 9, 13, 18, 22, 27], dtype=np.int32)
+    n_pairs = len(orig) * (len(orig) - 1) // 2
+    vals = torch.randint(0, 256, (n_pairs,), dtype=torch.uint8)
+    meta_np = [(0, 0, 30, len(orig), 0, orig)]
+    meta_converted = default_convert(meta_np)
+    assert isinstance(meta_converted[0], list)
+    assert isinstance(meta_converted[0][5], torch.Tensor)
+
+    qk = [
+        (
+            torch.randn(bsz, n_heads, seq_len, head_dim),
+            torch.randn(bsz, n_heads, seq_len, head_dim),
+        )
+    ]
+    attn_head = AttentionContactHead(num_layers=1, num_heads=n_heads, attn_scales=[head_dim**-0.5])
+    loss_np, pos_np = compute_contact_distill_loss(
+        head=attn_head,
+        qk_states=qk,
+        hidden_states=None,
+        contact_meta=meta_np,
+        contact_values=vals,
+        contact_min_sep=min_sep,
+        pos_weight=1.0,
+        max_chunk_pairs=10_000,
+    )
+    loss_t, pos_t = compute_contact_distill_loss(
+        head=attn_head,
+        qk_states=qk,
+        hidden_states=None,
+        contact_meta=meta_converted,
+        contact_values=vals,
+        contact_min_sep=min_sep,
+        pos_weight=1.0,
+        max_chunk_pairs=10_000,
+    )
+    torch.testing.assert_close(loss_t, loss_np, atol=1e-6, rtol=1e-6)
+    assert pos_t == pytest.approx(pos_np, abs=1e-6)
+
+    hs = [torch.randn(bsz, seq_len, hidden_dim)]
+    pair_head = PairContactHead(num_layers=1, hidden_size=hidden_dim, pair_dim=8)
+    ploss_np, ppos_np = compute_contact_distill_loss(
+        head=pair_head,
+        qk_states=None,
+        hidden_states=hs,
+        contact_meta=meta_np,
+        contact_values=vals,
+        contact_min_sep=min_sep,
+        pos_weight=1.0,
+        max_chunk_pairs=10_000,
+    )
+    ploss_t, ppos_t = compute_contact_distill_loss(
+        head=pair_head,
+        qk_states=None,
+        hidden_states=hs,
+        contact_meta=meta_converted,
+        contact_values=vals,
+        contact_min_sep=min_sep,
+        pos_weight=1.0,
+        max_chunk_pairs=10_000,
+    )
+    torch.testing.assert_close(ploss_t, ploss_np, atol=1e-6, rtol=1e-6)
+    assert ppos_t == pytest.approx(ppos_np, abs=1e-6)

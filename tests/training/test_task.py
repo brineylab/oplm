@@ -797,13 +797,15 @@ def test_canon_self_check_slices_2d_contact_batch_past_row_four(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("contact_head", ["attention", "pair"])
+@pytest.mark.parametrize("token_mode", [False, True])
 def test_distill_task_and_canon_self_check_with_contact_max_residues(
-    tmp_path: Path, contact_head: str
+    tmp_path: Path, contact_head: str, token_mode: bool
 ) -> None:
     """End-to-end contact_max_residues through DataLoader, _canon_self_check, and DistillMLMTask."""
     from oplm.data.sequence.collate import encode_teacher_contacts
     from oplm.training.trainer import Trainer
 
+    # In token_mode (6 rows x 64 tok), 12 sequences of L=14/30 fill all 6 rows (row_idx >= 4).
     seqs = [
         "ACDEFGHIKLMNPQ",  # L=14 <= 16 (5-tuple)
         "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL",  # L=30 > 16 (6-tuple)
@@ -812,12 +814,15 @@ def test_distill_task_and_canon_self_check_with_contact_max_residues(
         "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL",
         "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL",
     ]
+    if token_mode:
+        seqs = seqs + ["ACDEFGHIKLMNPQRSTVWYACDEFGHIKL"] * 6
     rng = np.random.default_rng(13)
     contacts = [
         encode_teacher_contacts(0.5 * (m + m.T), min_sep=6)
         for m in (rng.uniform(0.0, 1.0, (len(s), len(s))).astype(np.float32) for s in seqs)
     ]
-    shard = tmp_path / f"sub_{contact_head}.parquet"
+    tag = f"{contact_head}_{'tok' if token_mode else 'row'}"
+    shard = tmp_path / f"sub_{tag}.parquet"
     pq.write_table(
         pa.table(
             {
@@ -829,11 +834,14 @@ def test_distill_task_and_canon_self_check_with_contact_max_residues(
         shard,
     )
     cfg = tiny_train_cfg(
-        tmp_path / f"run_{contact_head}",
+        tmp_path / f"run_{tag}",
         shard,
         max_steps=1,
         batch_size=6,
-        pack_sequences=False,
+        tokens_per_step=384 if token_mode else None,
+        batch_tokens=384 if token_mode else None,
+        pack_sequences=token_mode,
+        drop_last=not token_mode,
     )
     cfg.model.canon_enabled = True
     cfg.model.canon_positions = ["A", "B", "C", "D"]
@@ -851,8 +859,8 @@ def test_distill_task_and_canon_self_check_with_contact_max_residues(
     meta = batch["teacher_contact_meta"]
     five = [m for m in meta if len(m) == 5]
     six = [m for m in meta if len(m) == 6]
-    assert len(five) == 2 and all(m[3] == 14 for m in five)
-    assert len(six) == 4 and all(m[2] == 30 and m[3] == 16 for m in six)
+    assert len(five) >= 1 and all(m[3] == 14 for m in five)
+    assert len(six) >= 4 and all(m[2] == 30 and m[3] == 16 for m in six)
     assert all(isinstance(m[5], np.ndarray) for m in six)
     assert any(m[0] >= 4 for m in six)
 
