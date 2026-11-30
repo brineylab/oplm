@@ -592,8 +592,11 @@ During 2D collation (`distill.contact_weight > 0`), valid `teacher_contacts` pay
 decoded for `min(seg_res_len, stored_len)` prefix residues at `contact_min_sep ≥ stored_min_sep`,
 length-sorted, and packed into `teacher_contact_meta` (list of `(row_idx, start_pos,
 seg_res_len, contact_len, value_offset)` tuples) plus one flat `uint8` tensor
-`teacher_contact_values` for both unpacked and packed batches. Evaluation dataloaders
-never load teacher logits or contacts.
+`teacher_contact_values` for both unpacked and packed batches. When `distill.contact_max_residues`
+is set to `M` and `contact_len > M`, `M` sorted residue indices are sampled without replacement,
+packing the `k = 1` upper triangle (`0` where `orig_j - orig_i < contact_min_sep`) and appending
+the sorted `int32` original residue indices as a 6th tuple element on `teacher_contact_meta`.
+Evaluation dataloaders never load teacher logits or contacts.
 
 Only the needed columns are read (`pq.read_table(columns=[...])`). There is no
 HuggingFace `datasets` integration; parquet is the only on-disk format.

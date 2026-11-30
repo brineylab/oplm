@@ -1006,3 +1006,133 @@ def test_mlm_collator_contacts_unpacked_and_packed(tokenizer, pack_sequences: bo
     bad_sep0 = struct.pack("<BBH", 1, 0, 4) + bytes(10)
     with pytest.raises(ValueError, match="min_sep"):
         decode_teacher_contacts(bad_sep0, raw_len=4, res_len=4, contact_min_sep=6)
+
+
+@pytest.mark.parametrize("pack_sequences", [False, True])
+def test_mlm_collator_contact_max_residues_subsampling_and_parity(
+    tokenizer, pack_sequences: bool
+) -> None:
+    from oplm.data.sequence.collate import encode_teacher_contacts
+
+    rng = np.random.default_rng(23)
+    seqs = [
+        "ACDEFGHIKLMNPQ",  # L=14 (< M=16, un-subsampled)
+        "ACDEFGHIKLMNPQRS",  # L=16 (== M=16, boundary un-subsampled)
+        "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY",  # L=40 (> M=16, subsampled)
+    ]
+    mats = []
+    for s in seqs:
+        a = rng.uniform(0.0, 1.0, (len(s), len(s))).astype(np.float32)
+        mats.append(0.5 * (a + a.T))
+    items = [
+        {
+            "sequence_id": str(i),
+            "sequence": s,
+            "teacher_contacts": encode_teacher_contacts(m, min_sep=6),
+        }
+        for i, (s, m) in enumerate(zip(seqs, mats, strict=True))
+    ]
+
+    # Exact bit-for-bit no-op parity for L <= M when contact_max_residues=16 vs None
+    short_items = items[:2]
+    col_full = MLMCollator(
+        tokenizer,
+        max_length=128,
+        mask_prob=0.15,
+        deterministic=True,
+        seed=7,
+        pack_sequences=pack_sequences,
+        pack_rows=2 if pack_sequences else None,
+        load_teacher_contacts=True,
+        contact_min_sep=6,
+        contact_max_residues=None,
+    )
+    col_sub = MLMCollator(
+        tokenizer,
+        max_length=128,
+        mask_prob=0.15,
+        deterministic=True,
+        seed=7,
+        pack_sequences=pack_sequences,
+        pack_rows=2 if pack_sequences else None,
+        load_teacher_contacts=True,
+        contact_min_sep=6,
+        contact_max_residues=16,
+    )
+    out_full_short = col_full(short_items)
+    out_sub_short = col_sub(short_items)
+    assert out_sub_short["teacher_contact_meta"] == out_full_short["teacher_contact_meta"]
+    assert all(len(m) == 5 for m in out_sub_short["teacher_contact_meta"])
+    torch.testing.assert_close(
+        out_sub_short["teacher_contact_values"], out_full_short["teacher_contact_values"]
+    )
+
+    # Full batch with L=14 (5-tuple), L=16 (5-tuple), and L=40 (6-tuple subsampled to M=16)
+    out = col_sub(items)
+    meta = out["teacher_contact_meta"]
+    vals = out["teacher_contact_values"]
+    assert len(meta) == 3
+    five_tuples = [m for m in meta if len(m) == 5]
+    six_tuples = [m for m in meta if len(m) == 6]
+    assert len(five_tuples) == 2
+    assert len(six_tuples) == 1
+    assert sorted(m[3] for m in five_tuples) == [14, 16]
+
+    row_idx, start_pos, seg_res_len, c_len, offset, orig_idx = six_tuples[0]
+    assert seg_res_len == 40
+    assert c_len == 16
+    assert isinstance(orig_idx, np.ndarray)
+    assert orig_idx.dtype == np.int32
+    assert orig_idx.shape == (16,)
+    assert np.all(orig_idx[:-1] < orig_idx[1:])
+    assert int(orig_idx[0]) >= 0 and int(orig_idx[-1]) < 40
+    assert out["input_ids"][row_idx, start_pos].item() == tokenizer.cls_token_id
+    assert out["input_ids"][row_idx, start_pos + seg_res_len + 1].item() == tokenizer.eos_token_id
+
+    n_stored = 16 * 15 // 2
+    seg_vals = vals[offset : offset + n_stored].numpy()
+    aa, bb = np.triu_indices(16, k=1)
+    orig_sep = orig_idx[bb] - orig_idx[aa]
+    # Exercise both close original pairs (< 6) and short subsampled-index pairs with orig_sep >= 6
+    assert np.any(orig_sep < 6)
+    assert np.any((bb - aa < 6) & (orig_sep >= 6))
+    for k_idx, (a, b) in enumerate(zip(aa, bb, strict=True)):
+        oi, oj = int(orig_idx[a]), int(orig_idx[b])
+        if oj - oi >= 6:
+            expected = int(np.rint(mats[2][oi, oj] * 255.0))
+            assert int(seg_vals[k_idx]) == expected
+        else:
+            assert int(seg_vals[k_idx]) == 0
+
+    # Deterministic mode matches across repeated calls and reversed batch order
+    out_repeat = col_sub(items)
+    out_rev = col_sub(list(reversed(items)))
+    orig_repeat = next(m[5] for m in out_repeat["teacher_contact_meta"] if len(m) == 6)
+    orig_rev = next(m[5] for m in out_rev["teacher_contact_meta"] if len(m) == 6)
+    np.testing.assert_array_equal(orig_repeat, orig_idx)
+    np.testing.assert_array_equal(orig_rev, orig_idx)
+
+    # Dynamic mode (deterministic=False) draws fresh subsets across calls
+    col_dyn = MLMCollator(
+        tokenizer,
+        max_length=128,
+        mask_prob=0.15,
+        deterministic=False,
+        pack_sequences=pack_sequences,
+        load_teacher_contacts=True,
+        contact_min_sep=6,
+        contact_max_residues=16,
+    )
+    draws = {
+        tuple(
+            next(m[5] for m in col_dyn([items[2]])["teacher_contact_meta"] if len(m) == 6).tolist()
+        )
+        for _ in range(8)
+    }
+    assert len(draws) >= 2
+
+    # Validation errors on MLMCollator
+    with pytest.raises(ValueError, match="contact_max_residues"):
+        MLMCollator(tokenizer, contact_min_sep=6, contact_max_residues=6)
+    with pytest.raises(ValueError, match="contact_max_residues"):
+        MLMCollator(tokenizer, contact_min_sep=6, contact_max_residues=True)
