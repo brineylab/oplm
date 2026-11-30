@@ -21,8 +21,8 @@ class.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, cast
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch.utils.data import DataLoader
@@ -173,10 +173,13 @@ def build_train_dataloader(cfg: OplmConfig) -> DataLoader[dict[str, Tensor]]:
     )
     if rows is not None:
         # Token mode: each worker builds whole (rows, width) batches; no DataLoader batching.
+        # Pass an identity collate_fn so DataLoader does not run default_convert, which turns
+        # tuples in teacher_contact_meta into lists and each numpy orig_idx array into an
+        # individual torch.Tensor (adding per-segment /dev/shm IPC handles and pin_memory work).
         batcher = TokenBatcher(
             dataset, collator, rows=rows, width=width, drop_last=cfg.data.drop_last
         )
-        return _build_dataloader(batcher, None, cfg, batch_size=None)
+        return _build_dataloader(batcher, _identity_collate, cfg, batch_size=None)
     return _build_dataloader(
         dataset, collator, cfg, batch_size=cfg.train.batch_size, drop_last=cfg.data.drop_last
     )
@@ -222,9 +225,14 @@ def build_sequence_eval_dataloader(path: str, cfg: OplmConfig) -> DataLoader[dic
     return _build_dataloader(dataset, collator, cfg, batch_size=cfg.train.batch_size)
 
 
+def _identity_collate(batch: dict[str, object]) -> dict[str, object]:
+    """Pass pre-collated :class:`TokenBatcher` batches through ``DataLoader`` unchanged."""
+    return batch
+
+
 def _build_dataloader(
     dataset: IterableDataset[dict[str, object]],
-    collator: MLMCollator | None,
+    collator: Callable[[Any], Any] | None,
     cfg: OplmConfig,
     *,
     batch_size: int | None,
@@ -236,8 +244,8 @@ def _build_dataloader(
     a positive value with no worker processes), so it is gated accordingly.
     ``drop_last`` drops each worker's partial final batch (training only; evaluation
     must score every row). ``batch_size=None`` disables DataLoader batching for a dataset
-    that yields whole batches (:class:`TokenBatcher`, with ``collator=None``); ``drop_last``
-    must then stay False.
+    that yields whole batches (:class:`TokenBatcher`, paired with ``_identity_collate``
+    so PyTorch does not run ``default_convert``); ``drop_last`` must then stay False.
     """
     num_workers = cfg.data.num_workers
     # The collator turns row dicts into tensor batches, which the dataset's type can't express.

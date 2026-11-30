@@ -351,7 +351,10 @@ def test_build_train_dataloader_pure_2d_without_teacher_logits(tmp_path: Path) -
     assert total_contact_segs == 3  # 1 row gated out by min_neff_sqrt_l=2.0
 
 
-def test_build_train_dataloader_wires_contact_max_residues(tmp_path: Path) -> None:
+@pytest.mark.parametrize("num_workers", [0, 1])
+def test_build_train_dataloader_wires_contact_max_residues(
+    tmp_path: Path, num_workers: int
+) -> None:
     from oplm.data.sequence.collate import encode_teacher_contacts
 
     seqs = [
@@ -362,7 +365,7 @@ def test_build_train_dataloader_wires_contact_max_residues(tmp_path: Path) -> No
         encode_teacher_contacts(np.full((len(s), len(s)), 0.5, dtype=np.float32), min_sep=6)
         for s in seqs
     ]
-    shard = tmp_path / "contacts_sub.parquet"
+    shard = tmp_path / f"contacts_sub_w{num_workers}.parquet"
     pq.write_table(
         pa.table(
             {
@@ -376,6 +379,7 @@ def test_build_train_dataloader_wires_contact_max_residues(tmp_path: Path) -> No
     cfg = _make_config(str(shard))
     cfg.data.drop_last = False
     cfg.data.pack_sequences = True
+    cfg.data.num_workers = num_workers
     cfg.train.tokens_per_step = 128
     cfg.train.batch_tokens = 128
     cfg.distill = DistillConfig(
@@ -387,5 +391,6 @@ def test_build_train_dataloader_wires_contact_max_residues(tmp_path: Path) -> No
     assert len(all_meta) == 2
     five = [m for m in all_meta if len(m) == 5]
     six = [m for m in all_meta if len(m) == 6]
-    assert len(five) == 1 and five[0][3] == 14
-    assert len(six) == 1 and six[0][2] == 30 and six[0][3] == 16 and len(six[0][5]) == 16
+    assert len(five) == 1 and isinstance(five[0], tuple) and five[0][3] == 14
+    assert len(six) == 1 and isinstance(six[0], tuple) and six[0][2] == 30 and six[0][3] == 16
+    assert isinstance(six[0][5], np.ndarray) and six[0][5].shape == (16,)

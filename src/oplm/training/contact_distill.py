@@ -35,13 +35,15 @@ __all__ = [
 DISTILL_AUX_SIDECAR_NAME = "distill_aux.pt"
 
 # (row_idx, start_pos, seg_res_len, contact_len, value_offset[, orig_indices])
-ContactMeta = tuple[int, int, int, int, int] | tuple[int, int, int, int, int, np.ndarray]
+ContactMeta = tuple[int, int, int, int, int] | tuple[int, int, int, int, int, np.ndarray | Tensor]
 
 
 def _meta_indices(m: ContactMeta) -> np.ndarray | None:
     """Return sorted original residue indices for a subsampled segment, or ``None``."""
     match m:
         case (_, _, _, _, _, orig_idx):
+            if isinstance(orig_idx, Tensor):
+                return orig_idx.detach().cpu().numpy()
             return orig_idx
         case _:
             return None
