@@ -17,6 +17,8 @@ from oplm.data.sequence.dataset import (
     MEMBER_IDS_COLUMN,
     MEMBER_SEQUENCES_COLUMN,
     SUBCLUSTER_OFFSETS_COLUMN,
+    SUBCLUSTER_REP_IDS_COLUMN,
+    SUBCLUSTER_REP_SEQUENCES_COLUMN,
     Reshard,
     ShardedProteinDataset,
     _member_index,
@@ -269,4 +271,396 @@ def test_bad_offsets_raise(tmp_path: Path, bad: list[int]) -> None:
     d = _write_subclusters(tmp_path, [[0, 1, 10]] + [bad] * 399)
     ds = ShardedProteinDataset(d, shuffle_rows=False, sample_members="subcluster")
     with pytest.raises(ValueError, match=r"row 1: subcluster_offsets"):
+        _rows(ds)
+
+
+@pytest.mark.parametrize(
+    "bad_offsets",
+    [[0, None, 2], None],
+    ids=["null-elem", "null-list"],
+)
+def test_null_offsets_raise(tmp_path: Path, bad_offsets: list[int | None] | None) -> None:
+    d = tmp_path / "null_off"
+    d.mkdir()
+    table = pa.table(
+        {
+            "sequence_id": ["r0", "r1"],
+            "sequence": ["AC", "AC"],
+            MEMBER_IDS_COLUMN: [["m0", "m1"], ["m0", "m1"]],
+            MEMBER_SEQUENCES_COLUMN: [["AC", "AD"], ["AC", "AD"]],
+            SUBCLUSTER_OFFSETS_COLUMN: pa.array(
+                [[0, 1, 2], bad_offsets], type=pa.list_(pa.int32())
+            ),
+        }
+    )
+    pq.write_table(table, d / "shard-0.parquet")
+    ds = ShardedProteinDataset(d, shuffle_rows=False, sample_members="subcluster")
+    with pytest.raises(ValueError, match=r"row 1: subcluster_offsets"):
+        _rows(ds)
+
+
+def test_large_list_and_large_string_columns_work(tmp_path: Path) -> None:
+    path = tmp_path / "large.parquet"
+    schema = pa.schema(
+        [
+            ("sequence_id", pa.large_string()),
+            ("sequence", pa.large_string()),
+            (SUBCLUSTER_REP_IDS_COLUMN, pa.large_list(pa.large_string())),
+            (SUBCLUSTER_REP_SEQUENCES_COLUMN, pa.large_list(pa.large_string())),
+            (MEMBER_IDS_COLUMN, pa.large_list(pa.large_string())),
+            (MEMBER_SEQUENCES_COLUMN, pa.large_list(pa.large_string())),
+            (SUBCLUSTER_OFFSETS_COLUMN, pa.large_list(pa.int64())),
+        ]
+    )
+    table = pa.table(
+        {
+            "sequence_id": ["c0", "c1"],
+            "sequence": ["AAAA", "CCCC"],
+            SUBCLUSTER_REP_IDS_COLUMN: [["r0_0", "r0_1"], ["r1_0"]],
+            SUBCLUSTER_REP_SEQUENCES_COLUMN: [["ACDE", "FGHI"], ["KLMN"]],
+            MEMBER_IDS_COLUMN: [["m0_0", "m0_1", "m0_2"], ["m1_0"]],
+            MEMBER_SEQUENCES_COLUMN: [["ACDE", "ACDF", "FGHI"], ["KLMN"]],
+            SUBCLUSTER_OFFSETS_COLUMN: [[0, 2, 3], [0, 1]],
+        },
+        schema=schema,
+    )
+    pq.write_table(table, path, row_group_size=1)
+    for mode in ("subcluster_rep", "uniform", "subcluster"):
+        rows = _rows(ShardedProteinDataset(path, shuffle_rows=False, sample_members=mode))
+        assert len(rows) == 2
+        assert all(
+            isinstance(r["sequence_id"], str) and isinstance(r["sequence"], str) for r in rows
+        )
+
+
+# --------------------------------------------------------------------------- #
+# OPA hierarchical schema (50% rep / 90% subcluster reps / 100% members)
+# --------------------------------------------------------------------------- #
+
+_OPA_SCHEMA = pa.schema(
+    [
+        ("sequence_id", pa.string()),
+        ("sequence", pa.string()),
+        (SUBCLUSTER_REP_IDS_COLUMN, pa.list_(pa.string())),
+        (SUBCLUSTER_REP_SEQUENCES_COLUMN, pa.list_(pa.string())),
+        (MEMBER_IDS_COLUMN, pa.list_(pa.string())),
+        (MEMBER_SEQUENCES_COLUMN, pa.list_(pa.string())),
+        (SUBCLUSTER_OFFSETS_COLUMN, pa.list_(pa.int32())),
+        ("n_members", pa.int64()),
+        ("n_subclusters", pa.int64()),
+    ]
+)
+
+
+def _rows_worker(
+    ds: ShardedProteinDataset,
+    *,
+    rank: int = 0,
+    world: int = 1,
+    worker: int = 0,
+    num_workers: int = 1,
+    pass_index: int = 0,
+) -> list[dict[str, object]]:
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            dataset_mod,
+            "_resolve_distributed_context",
+            lambda: (rank, world, worker, num_workers),
+        )
+        return list(ds._iter_pass(pass_index))
+
+
+def _write_opa_skewed(tmp_path: Path, *, n_shards: int = 2, rows_per_shard: int = 200) -> Path:
+    """Write a synthetic OPA-schema dataset with 2 skewed subclusters (1 vs 9 members).
+
+    Written with small row groups (50 rows) so PyArrow returns multi-chunk ChunkedArrays.
+    """
+    d = tmp_path / "opa_skewed"
+    d.mkdir()
+    sub_rep_ids = ["rep90_k0", "rep90_k1"]
+    sub_rep_seqs = ["AAAA", "CCCC"]
+    mem_ids = [f"k{0 if j == 0 else 1}m{j}" for j in range(10)]
+    mem_seqs = ["AC" * (j + 1) for j in range(10)]
+    for s in range(n_shards):
+        table = pa.table(
+            {
+                "sequence_id": [f"c50_s{s}r{i}" for i in range(rows_per_shard)],
+                "sequence": ["GGGG"] * rows_per_shard,
+                SUBCLUSTER_REP_IDS_COLUMN: [sub_rep_ids] * rows_per_shard,
+                SUBCLUSTER_REP_SEQUENCES_COLUMN: [sub_rep_seqs] * rows_per_shard,
+                MEMBER_IDS_COLUMN: [mem_ids] * rows_per_shard,
+                MEMBER_SEQUENCES_COLUMN: [mem_seqs] * rows_per_shard,
+                SUBCLUSTER_OFFSETS_COLUMN: [[0, 1, 10]] * rows_per_shard,
+                "n_members": [10] * rows_per_shard,
+                "n_subclusters": [2] * rows_per_shard,
+            },
+            schema=_OPA_SCHEMA,
+        )
+        pq.write_table(table, d / f"shard-{s:05d}.parquet", row_group_size=50)
+    return d
+
+
+@pytest.mark.parametrize("mode", [False, "subcluster_rep", True, "uniform", "subcluster"])
+def test_opa_singletons_all_modes(tmp_path: Path, mode: bool | str) -> None:
+    d = tmp_path / "opa_singletons"
+    d.mkdir()
+    table = pa.table(
+        {
+            "sequence_id": ["s0", "s1"],
+            "sequence": ["ACDE", "FGHI"],
+            SUBCLUSTER_REP_IDS_COLUMN: [["s0"], ["s1"]],
+            SUBCLUSTER_REP_SEQUENCES_COLUMN: [["ACDE"], ["FGHI"]],
+            MEMBER_IDS_COLUMN: [["s0"], ["s1"]],
+            MEMBER_SEQUENCES_COLUMN: [["ACDE"], ["FGHI"]],
+            SUBCLUSTER_OFFSETS_COLUMN: [[0, 1], [0, 1]],
+            "n_members": [1, 1],
+            "n_subclusters": [1, 1],
+        },
+        schema=_OPA_SCHEMA,
+    )
+    pq.write_table(table, d / "shard-00000.parquet")
+    rows = _rows(ShardedProteinDataset(d, shuffle_rows=False, sample_members=mode))
+    assert rows == [
+        {"sequence_id": "s0", "sequence": "ACDE"},
+        {"sequence_id": "s1", "sequence": "FGHI"},
+    ]
+
+
+def test_opa_skewed_subclusters_all_four_modes(tmp_path: Path) -> None:
+    d = _write_opa_skewed(tmp_path)
+
+    # Arm A1 (False): always 50% cluster rep
+    a1 = _rows(ShardedProteinDataset(d, seed=11, sample_members=False))
+    assert len(a1) == 400
+    assert all(str(r["sequence_id"]).startswith("c50_") and r["sequence"] == "GGGG" for r in a1)
+
+    # Arm A2 ("subcluster_rep"): uniform over the 2 subcluster reps (~50/50)
+    a2 = _rows(ShardedProteinDataset(d, seed=11, sample_members="subcluster_rep"))
+    assert len(a2) == 400
+    assert all(
+        (r["sequence_id"], r["sequence"]) in {("rep90_k0", "AAAA"), ("rep90_k1", "CCCC")}
+        for r in a2
+    )
+    a2_k0 = sum(r["sequence_id"] == "rep90_k0" for r in a2)
+    assert 160 < a2_k0 < 240
+
+    # Arm A3 (True / "uniform"): size-weighted over the 10 flat members (~10% k0, ~90% k1)
+    a3_true = _rows(ShardedProteinDataset(d, seed=11, sample_members=True))
+    a3_unif = _rows(ShardedProteinDataset(d, seed=11, sample_members="uniform"))
+    assert a3_true == a3_unif
+    a3_k0 = sum(r["sequence_id"] == "k0m0" for r in a3_unif)
+    assert 15 < a3_k0 < 70
+
+    # Arm A4 ("subcluster"): uniform over subclusters (~50/50), then uniform member inside block
+    a4 = _rows(ShardedProteinDataset(d, seed=11, sample_members="subcluster"))
+    assert len(a4) == 400
+    a4_k0 = sum(r["sequence_id"] == "k0m0" for r in a4)
+    assert 160 < a4_k0 < 240
+    assert len({r["sequence_id"] for r in a4} - {"k0m0"}) == 9
+
+
+def test_opa_capped_subcluster_rep_excluded_from_members(tmp_path: Path) -> None:
+    """When water-filling caps a subcluster, its 90% rep need not appear in member_sequences."""
+    d = tmp_path / "opa_capped"
+    d.mkdir()
+    n_rows = 60
+    rep_ids = ["rep90_0", "rep90_1", "rep90_2"]
+    rep_seqs = ["MMMMM", "NNNNN", "PPPPP"]  # none appear in member_sequences
+    mem_ids = ["m0_a", "m0_b", "m1_a", "m2_a", "m2_b", "m2_c"]
+    mem_seqs = ["ACDE", "ACDF", "GHIK", "LMNP", "LMNQ", "LMNR"]
+    offsets = [0, 2, 3, 6]
+    table = pa.table(
+        {
+            "sequence_id": [f"c50_{i}" for i in range(n_rows)],
+            "sequence": ["WWWWW"] * n_rows,
+            SUBCLUSTER_REP_IDS_COLUMN: [rep_ids] * n_rows,
+            SUBCLUSTER_REP_SEQUENCES_COLUMN: [rep_seqs] * n_rows,
+            MEMBER_IDS_COLUMN: [mem_ids] * n_rows,
+            MEMBER_SEQUENCES_COLUMN: [mem_seqs] * n_rows,
+            SUBCLUSTER_OFFSETS_COLUMN: [offsets] * n_rows,
+            "n_members": [2000] * n_rows,
+            "n_subclusters": [3] * n_rows,
+        },
+        schema=_OPA_SCHEMA,
+    )
+    pq.write_table(table, d / "shard-00000.parquet", row_group_size=20)
+
+    a2 = _rows(
+        ShardedProteinDataset(d, seed=42, shuffle_rows=False, sample_members="subcluster_rep")
+    )
+    a4 = _rows(ShardedProteinDataset(d, seed=42, shuffle_rows=False, sample_members="subcluster"))
+
+    assert {r["sequence_id"] for r in a2} == set(rep_ids)
+    assert {r["sequence"] for r in a2} == set(rep_seqs)
+    assert {r["sequence_id"] for r in a4}.issubset(set(mem_ids))
+    assert {r["sequence"] for r in a4}.isdisjoint(set(rep_seqs))
+
+    # A2 and A4 share h1, so for every row they pick the same subcluster k.
+    for r2, r4 in zip(a2, a4, strict=True):
+        k = rep_ids.index(str(r2["sequence_id"]))
+        assert r2["sequence"] == rep_seqs[k]
+        lo, hi = offsets[k], offsets[k + 1]
+        assert r4["sequence_id"] in mem_ids[lo:hi]
+        assert r4["sequence"] in mem_seqs[lo:hi]
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_cols"),
+    [
+        (False, ["sequence_id", "sequence"]),
+        ("subcluster_rep", [SUBCLUSTER_REP_IDS_COLUMN, SUBCLUSTER_REP_SEQUENCES_COLUMN]),
+        (True, [MEMBER_IDS_COLUMN, MEMBER_SEQUENCES_COLUMN]),
+        ("uniform", [MEMBER_IDS_COLUMN, MEMBER_SEQUENCES_COLUMN]),
+        (
+            "subcluster",
+            [MEMBER_IDS_COLUMN, MEMBER_SEQUENCES_COLUMN, SUBCLUSTER_OFFSETS_COLUMN],
+        ),
+    ],
+    ids=["false", "subcluster_rep", "true", "uniform", "subcluster"],
+)
+def test_column_pruning_per_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: bool | str,
+    expected_cols: list[str],
+) -> None:
+    d = _write_opa_skewed(tmp_path, n_shards=1, rows_per_shard=10)
+    seen_columns: list[list[str] | None] = []
+    real_read_table = pq.read_table
+
+    def spy_read_table(
+        source: object, *args: object, columns: list[str] | None = None, **kwargs: object
+    ) -> pa.Table:
+        seen_columns.append(list(columns) if columns is not None else None)
+        return real_read_table(source, *args, columns=columns, **kwargs)
+
+    monkeypatch.setattr(dataset_mod.pq, "read_table", spy_read_table)
+    rows = _rows(ShardedProteinDataset(d, sample_members=mode))
+    assert len(rows) == 10
+    assert seen_columns == [expected_cols]
+
+
+@pytest.mark.parametrize("mode", ["subcluster_rep", "subcluster"])
+def test_hierarchical_modes_determinism_resume_reshard_and_striping(
+    tmp_path: Path, mode: str
+) -> None:
+    d = tmp_path / f"opa_{mode}"
+    d.mkdir()
+    for s in range(2):
+        # Distinct IDs per shard/row so we can identify rows across topologies and passes.
+        table = pa.table(
+            {
+                "sequence_id": [f"s{s}r{i}" for i in range(6)],
+                "sequence": ["GGGG"] * 6,
+                SUBCLUSTER_REP_IDS_COLUMN: [[f"s{s}r{i}_k{k}" for k in range(3)] for i in range(6)],
+                SUBCLUSTER_REP_SEQUENCES_COLUMN: [["ACDE", "FGHI", "KLMN"] for _ in range(6)],
+                MEMBER_IDS_COLUMN: [
+                    [f"s{s}r{i}_k{k}m{j}" for k in range(3) for j in range(2)] for i in range(6)
+                ],
+                MEMBER_SEQUENCES_COLUMN: [
+                    ["ACDE", "ACDF", "FGHI", "FGHK", "KLMN", "KLMP"] for _ in range(6)
+                ],
+                SUBCLUSTER_OFFSETS_COLUMN: [[0, 2, 4, 6]] * 6,
+                "n_members": [6] * 6,
+                "n_subclusters": [3] * 6,
+            },
+            schema=_OPA_SCHEMA,
+        )
+        pq.write_table(table, d / f"shard-{s:05d}.parquet", row_group_size=3)
+
+    ds = ShardedProteinDataset(d, seed=7, sample_members=mode)
+    fresh = _rows_worker(ds)
+    assert len(fresh) == 12
+    assert _rows_worker(ShardedProteinDataset(d, seed=7, sample_members=mode)) == fresh
+
+    # Changes across epochs and refill passes.
+    seen_epochs = set()
+    for epoch in range(8):
+        ds.set_epoch(epoch)
+        seen_epochs.add(
+            next(
+                str(r["sequence_id"])
+                for r in _rows_worker(ds)
+                if str(r["sequence_id"]).startswith("s0r0_")
+            )
+        )
+    assert len(seen_epochs) > 1
+    ds.set_epoch(0)
+    seen_passes = {
+        next(
+            str(r["sequence_id"])
+            for r in _rows_worker(ds, pass_index=p)
+            if str(r["sequence_id"]).startswith("s0r0_")
+        )
+        for p in range(8)
+    }
+    assert len(seen_passes) > 1
+
+    # Multi-rank and multi-worker striping produce the exact same set of (id, seq) draws.
+    expected_set = sorted((str(r["sequence_id"]), str(r["sequence"])) for r in fresh)
+    for world, num_workers in [(2, 1), (2, 2), (3, 2)]:
+        multi = sorted(
+            (str(r["sequence_id"]), str(r["sequence"]))
+            for rank in range(world)
+            for worker in range(num_workers)
+            for r in _rows_worker(
+                ds, rank=rank, world=world, worker=worker, num_workers=num_workers
+            )
+        )
+        assert multi == expected_set
+
+    # Checkpoint resume (set_resume_rows) and Reshard layers serve the exact same draws.
+    ds.set_resume_rows([4])
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(dataset_mod, "_resolve_distributed_context", lambda: (0, 1, 0, 1))
+        resumed = list(ds)
+    assert resumed == fresh[4:]
+    ds.clear_resume_skip()
+
+    ds.set_reshards([Reshard(stride=2, epochs=[0, 0], rows=[2, 3])])
+    layered = _rows_worker(ds)
+    assert 0 < len(layered) < len(fresh)
+    full_map = {str(r["sequence_id"]).split("_", 1)[0]: r for r in fresh}
+    for row in layered:
+        key = str(row["sequence_id"]).split("_", 1)[0]
+        assert row == full_map[key]
+
+
+def test_subcluster_rep_missing_columns_raise(tmp_path: Path) -> None:
+    # Legacy cluster schema (has member_*, lacks subcluster_rep_*)
+    with pytest.raises(ValueError, match=SUBCLUSTER_REP_IDS_COLUMN):
+        ShardedProteinDataset(_write(tmp_path), sample_members="subcluster_rep")
+    # Plain schema (only sequence_id, sequence)
+    plain = tmp_path / "plain.parquet"
+    pq.write_table(pa.table({"sequence_id": ["a"], "sequence": ["AC"]}), plain)
+    with pytest.raises(ValueError, match=SUBCLUSTER_REP_IDS_COLUMN):
+        ShardedProteinDataset(plain, sample_members="subcluster_rep")
+
+
+def test_subcluster_rep_with_masking_weights_raises(tmp_path: Path) -> None:
+    d = _write_opa_skewed(tmp_path, n_shards=1, rows_per_shard=4)
+    with pytest.raises(ValueError, match="masking"):
+        ShardedProteinDataset(d, sample_members="subcluster_rep", load_masking_weights=True)
+
+
+@pytest.mark.parametrize(
+    ("ids", "seqs"),
+    [(["a", "b"], ["AC", "AD", "AE"]), ([], []), (["a"], None)],
+    ids=["mismatch", "empty", "null-seqs"],
+)
+def test_mismatched_subcluster_rep_lists_raise(
+    tmp_path: Path, ids: list[str], seqs: list[str] | None
+) -> None:
+    table = pa.table(
+        {
+            "sequence_id": ["r0", "r1"],
+            "sequence": ["AC", "AC"],
+            SUBCLUSTER_REP_IDS_COLUMN: pa.array([["r0"], ids], type=pa.list_(pa.string())),
+            SUBCLUSTER_REP_SEQUENCES_COLUMN: pa.array([["AC"], seqs], type=pa.list_(pa.string())),
+        }
+    )
+    path = tmp_path / "bad.parquet"
+    pq.write_table(table, path)
+    ds = ShardedProteinDataset(path, shuffle_rows=False, sample_members="subcluster_rep")
+    with pytest.raises(ValueError, match=r"bad\.parquet.*row 1.*subcluster_rep_ids"):
         _rows(ds)

@@ -549,30 +549,43 @@ columns:
 
 | Column | Type | Notes |
 | --- | --- | --- |
-| `sequence_id` | `str` | Stable identifier. |
+| `sequence_id` | `str` | Stable identifier (cluster representative in cluster-per-row datasets). |
 | `sequence` | `str` | Raw one-letter amino acids, **no special tokens**. |
+| `subcluster_rep_ids` | `list[str]` | Optional parallel subcluster representative IDs (`K` per row). Read only when `sample_members="subcluster_rep"`. |
+| `subcluster_rep_sequences` | `list[str]` | Parallel to `subcluster_rep_ids`. Read only when `sample_members="subcluster_rep"`. |
+| `member_ids` | `list[str]` | Optional parallel cluster member IDs (`M` per row). Read only when `sample_members` is `true`, `"uniform"`, or `"subcluster"`. |
+| `member_sequences` | `list[str]` | Parallel to `member_ids`. Read only when `sample_members` is `true`, `"uniform"`, or `"subcluster"`. |
+| `subcluster_offsets` | `list[int]` | Optional CSR offsets (`int32`/`int64`, length `K + 1`) grouping `member_*` into `K` non-empty subclusters. Read only when `sample_members="subcluster"`. |
 | `masking_weights` | `list[float]` | Optional, one weight per residue. Read only when `data.weighted_masking=true`. |
 | `teacher_logits` | `binary` / `large_binary` | Optional little-endian `float16` bytes of shape `(len(sequence), 20)` in `distill.teacher_alphabet` channel order (`null` falls back to plain CE). Read only when `distill:` is set (skipped on pure-2D runs with `alpha=0` and `contact_weight > 0`). |
 | `teacher_contacts` | `binary` / `large_binary` | Optional 4-byte `<BBH` header `(version=1, stored_min_sep, stored_len)` followed by row-major upper-triangle `uint8` quantized Cβ contact probabilities (`round(p * 255)`) for `0 ≤ i < j < stored_len` with `j - i ≥ stored_min_sep` (`null` skips contact supervision). Read only when `distill.contact_weight > 0`. |
 | `teacher_neff` | `float32` | Optional MSA raw effective sequence count (`Neff`). Read only when `distill.min_neff` is set. |
 | `teacher_neff_sqrt_l` | `float32` | Optional length-normalized `Neff / sqrt(L)`. Read only when `distill.min_neff_sqrt_l` is set. |
 
-Cluster-per-row datasets (one row per cluster, the representative in
-`sequence_id` / `sequence`) add two optional parallel `list[str]` columns,
-`member_ids` and `member_sequences`. Phase 1 trains on the representatives and ignores
-them; phase 2 sets `sample_members: true` on that `data.train` source, and each served
-row yields one uniformly chosen member, a pure hash of (pass seed, shard, row), so resume,
-loader reshard layers (any-topology resume) and any topology serve the same member and every
-epoch redraws it. Re-cutting the files with `oplm data reshard` changes shard and row indices,
-and so the members drawn.
+Cluster-per-row datasets (one row per cluster, the representative in `sequence_id` / `sequence`)
+can carry optional list columns so one unified shard directory serves multiple sampling modes via
+`data.train.<name>.sample_members` (with column-pruned reads so unused list columns are never
+loaded from disk):
 
-Two-level datasets also group the members into subclusters with a `subcluster_offsets`
-column (`list[int]`, CSR offsets of length K+1: subcluster k is
-`member_*[offsets[k]:offsets[k+1]]`, `offsets[0] = 0`, `offsets[K] = len(member_ids)`, no empty
-subclusters). `sample_members: "subcluster"` draws subcluster `k = h1 % K`, then member
-`offsets[k] + h2 % (offsets[k+1] - offsets[k])`, where `h1` is the uniform-mode hash and `h2`
-folds one more constant into it, so the same resume and topology guarantees hold. Uniform
-mode and phase 1 ignore the column.
+| `sample_members` | Behavior | Parquet columns read |
+| --- | --- | --- |
+| `false` (default) | Always yield the cluster representative (`sequence_id`, `sequence`). | `sequence_id`, `sequence` |
+| `"subcluster_rep"` | Draw uniform subcluster `k = h1 % K`, yield `subcluster_rep_*[k]`. | `subcluster_rep_ids`, `subcluster_rep_sequences` |
+| `true` or `"uniform"` | Draw uniform member `j = h1 % M`, yield `member_*[j]`. | `member_ids`, `member_sequences` |
+| `"subcluster"` | Draw uniform subcluster `k = h1 % K`, then uniform member `j = offsets[k] + h2 % (offsets[k+1] - offsets[k])`, yield `member_*[j]`. | `member_ids`, `member_sequences`, `subcluster_offsets` |
+
+In two-level hierarchical datasets (such as 50% cluster → 90% subcluster → 100% member),
+`subcluster_offsets` has length `K + 1` with `offsets[0] == 0`, `offsets[K] == len(member_ids)`,
+and strictly increasing entries (`offsets[k+1] > offsets[k]`), aligned 1-to-1 with
+`subcluster_rep_*` (length `K`). Because capped subclusters may sample members without forcing the
+subcluster representative into `member_*`, `"subcluster_rep"` reads only `subcluster_rep_*` while
+`"subcluster"` draws strictly from `member_*[offsets[k]:offsets[k+1]]`. Both modes use the same
+splitmix64 hash `h1` of `(pass seed, shard, row)` for `k` (with `h2` folding one extra constant
+for the within-subcluster draw), so resume, loader reshard layers (any-topology resume), and
+multi-rank/worker striping serve the exact same sequence, and every epoch or refill pass redraws
+it. Extra metadata columns (such as `n_members`, `n_subclusters`, or held-out `c30_id`) are
+ignored by training and sequence-eval loaders and preserved by `oplm data reshard`. Re-cutting
+files with `oplm data reshard` changes shard and row indices, and so the members drawn.
 
 Optional distillation shards carry `teacher_logits` and/or `teacher_contacts` (plus
 `teacher_neff` and/or `teacher_neff_sqrt_l` when runtime gating is configured via
