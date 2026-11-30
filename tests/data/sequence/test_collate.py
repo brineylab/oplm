@@ -1136,3 +1136,94 @@ def test_mlm_collator_contact_max_residues_subsampling_and_parity(
         MLMCollator(tokenizer, contact_min_sep=6, contact_max_residues=6)
     with pytest.raises(ValueError, match="contact_max_residues"):
         MLMCollator(tokenizer, contact_min_sep=6, contact_max_residues=True)
+
+
+@pytest.mark.parametrize("pack_sequences", [False, True])
+def test_mlm_collator_contact_max_residues_prefix_cropped_shards(
+    tokenizer, pack_sequences: bool
+) -> None:
+    """Prefix-cropped shards (stored_len < seg_res_len) respect stored_len vs M boundaries."""
+    from oplm.data.sequence.collate import encode_teacher_contacts
+
+    rng = np.random.default_rng(29)
+    # Item 0: stored_len=14 <= M=16 < seg_res_len=30 -> stays un-subsampled 5-tuple
+    seq_unsub = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL"  # L=30
+    mat_unsub = rng.uniform(0.0, 1.0, (14, 14)).astype(np.float32)
+    mat_unsub = 0.5 * (mat_unsub + mat_unsub.T)
+    # Item 1: M=16 < stored_len=24 < seg_res_len=36 -> subsampled 6-tuple within [0, 24)
+    seq_sub = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRS"  # L=36
+    mat_sub = rng.uniform(0.0, 1.0, (24, 24)).astype(np.float32)
+    mat_sub = 0.5 * (mat_sub + mat_sub.T)
+
+    items = [
+        {
+            "sequence_id": "crop_unsub",
+            "sequence": seq_unsub,
+            "teacher_contacts": encode_teacher_contacts(mat_unsub, min_sep=6),
+        },
+        {
+            "sequence_id": "crop_sub",
+            "sequence": seq_sub,
+            "teacher_contacts": encode_teacher_contacts(mat_sub, min_sep=6),
+        },
+    ]
+    col_full = MLMCollator(
+        tokenizer,
+        max_length=128,
+        mask_prob=0.15,
+        deterministic=True,
+        seed=11,
+        pack_sequences=pack_sequences,
+        pack_rows=2 if pack_sequences else None,
+        load_teacher_contacts=True,
+        contact_min_sep=6,
+        contact_max_residues=None,
+    )
+    col_sub = MLMCollator(
+        tokenizer,
+        max_length=128,
+        mask_prob=0.15,
+        deterministic=True,
+        seed=11,
+        pack_sequences=pack_sequences,
+        pack_rows=2 if pack_sequences else None,
+        load_teacher_contacts=True,
+        contact_min_sep=6,
+        contact_max_residues=16,
+    )
+
+    # stored_len=14 <= M=16 < seg_res_len=30: exact bit-for-bit parity with None
+    out_full_0 = col_full([items[0]])
+    out_sub_0 = col_sub([items[0]])
+    assert out_sub_0["teacher_contact_meta"] == out_full_0["teacher_contact_meta"]
+    assert len(out_sub_0["teacher_contact_meta"][0]) == 5
+    assert out_sub_0["teacher_contact_meta"][0][2] == 30
+    assert out_sub_0["teacher_contact_meta"][0][3] == 14
+    torch.testing.assert_close(
+        out_sub_0["teacher_contact_values"], out_full_0["teacher_contact_values"]
+    )
+
+    # Combined batch: item 0 stays 5-tuple (seg=30, c=14), item 1 becomes 6-tuple (seg=36, c=16)
+    out = col_sub(items)
+    meta = out["teacher_contact_meta"]
+    vals = out["teacher_contact_values"]
+    assert len(meta) == 2
+    assert len(meta[0]) == 5 and meta[0][2] == 30 and meta[0][3] == 14
+    assert len(meta[1]) == 6
+    row_idx, start_pos, seg_res_len, c_len, offset, orig_idx = meta[1]
+    assert seg_res_len == 36
+    assert c_len == 16
+    assert orig_idx.dtype == np.int32 and orig_idx.shape == (16,)
+    assert np.all(orig_idx[:-1] < orig_idx[1:])
+    assert int(orig_idx[0]) >= 0 and int(orig_idx[-1]) < 24
+    assert out["input_ids"][row_idx, start_pos].item() == tokenizer.cls_token_id
+    assert out["input_ids"][row_idx, start_pos + seg_res_len + 1].item() == tokenizer.eos_token_id
+
+    seg_vals = vals[offset : offset + 16 * 15 // 2].numpy()
+    aa, bb = np.triu_indices(16, k=1)
+    for k_idx, (a, b) in enumerate(zip(aa, bb, strict=True)):
+        oi, oj = int(orig_idx[a]), int(orig_idx[b])
+        if oj - oi >= 6:
+            assert int(seg_vals[k_idx]) == int(np.rint(mat_sub[oi, oj] * 255.0))
+        else:
+            assert int(seg_vals[k_idx]) == 0

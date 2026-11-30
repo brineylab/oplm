@@ -459,6 +459,11 @@ def test_subsampled_contact_loss_matches_naive_reference_and_isolates_grads() ->
         for q, k in qks_fast
     ]
 
+    chunk_budget = 400
+    planned_chunks = chunk_contact_segments(meta, max_chunk_pairs=chunk_budget)
+    assert [len(c) for c in planned_chunks] == [2, 1]
+    assert {len(m) for m in planned_chunks[0]} == {5, 6}
+
     loss_fast, pos_fast = compute_contact_distill_loss(
         head=attn_head,
         qk_states=qks_fast,
@@ -467,7 +472,7 @@ def test_subsampled_contact_loss_matches_naive_reference_and_isolates_grads() ->
         contact_values=contact_values,
         contact_min_sep=min_sep,
         pos_weight=pos_weight,
-        max_chunk_pairs=300,  # forces multiple chunks (seg 0 + seg 1 mixed, seg 2 separate)
+        max_chunk_pairs=chunk_budget,
     )
     loss_fast.backward()
     fast_w_grad = attn_head.proj.weight.grad.detach().clone()
@@ -556,7 +561,7 @@ def test_subsampled_contact_loss_matches_naive_reference_and_isolates_grads() ->
         contact_values=contact_values,
         contact_min_sep=min_sep,
         pos_weight=pos_weight,
-        max_chunk_pairs=300,
+        max_chunk_pairs=chunk_budget,
     )
     ploss_fast.backward()
     fast_p_grads = {n: p.grad.detach().clone() for n, p in pair_head.named_parameters()}
@@ -652,3 +657,35 @@ def test_subsampled_contact_loss_matches_naive_reference_and_isolates_grads() ->
     )
     assert fb_pos == pytest.approx(1.0, abs=1e-6)
     assert fb_loss.item() == pytest.approx(float(F.softplus(torch.tensor(0.0)).item()), rel=1e-5)
+
+    # Mixed single chunk where a 6-tuple (t=12) precedes a prefix-cropped 5-tuple (t=22 > M+2)
+    pref_5_n = (12 - min_sep) * (12 - min_sep + 1) // 2
+    pref_5_vals = torch.randint(0, 256, (pref_5_n,), dtype=torch.uint8)
+    rev_meta = [
+        (0, 20, 24, len(orig_1), 0, orig_1),
+        (1, 0, 20, 12, int(vals_1.numel())),
+    ]
+    rev_vals = torch.cat([vals_1, pref_5_vals])
+    assert len(chunk_contact_segments(rev_meta, max_chunk_pairs=10_000)) == 1
+    rev_batched, rev_pos_b = compute_contact_distill_loss(
+        head=attn_head,
+        qk_states=qks_fast,
+        hidden_states=None,
+        contact_meta=rev_meta,
+        contact_values=rev_vals,
+        contact_min_sep=min_sep,
+        pos_weight=pos_weight,
+        max_chunk_pairs=10_000,
+    )
+    rev_single, rev_pos_s = compute_contact_distill_loss(
+        head=attn_head,
+        qk_states=qks_fast,
+        hidden_states=None,
+        contact_meta=rev_meta,
+        contact_values=rev_vals,
+        contact_min_sep=min_sep,
+        pos_weight=pos_weight,
+        max_chunk_pairs=1,
+    )
+    torch.testing.assert_close(rev_batched, rev_single, atol=1e-5, rtol=1e-5)
+    assert rev_pos_b == pytest.approx(rev_pos_s, abs=1e-6)
