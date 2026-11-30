@@ -794,3 +794,78 @@ def test_canon_self_check_slices_2d_contact_batch_past_row_four(tmp_path: Path) 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr("oplm.model.canon_kernel.canon_self_check", lambda _m, fn: (fn(), 1)[1])
         trainer._canon_self_check(batch)
+
+
+@pytest.mark.parametrize("contact_head", ["attention", "pair"])
+def test_distill_task_and_canon_self_check_with_contact_max_residues(
+    tmp_path: Path, contact_head: str
+) -> None:
+    """End-to-end contact_max_residues through DataLoader, _canon_self_check, and DistillMLMTask."""
+    from oplm.data.sequence.collate import encode_teacher_contacts
+    from oplm.training.trainer import Trainer
+
+    seqs = [
+        "ACDEFGHIKLMNPQ",  # L=14 <= 16 (5-tuple)
+        "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL",  # L=30 > 16 (6-tuple)
+        "ACDEFGHIKLMNPQ",
+        "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL",
+        "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL",
+        "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL",
+    ]
+    rng = np.random.default_rng(13)
+    contacts = [
+        encode_teacher_contacts(0.5 * (m + m.T), min_sep=6)
+        for m in (rng.uniform(0.0, 1.0, (len(s), len(s))).astype(np.float32) for s in seqs)
+    ]
+    shard = tmp_path / f"sub_{contact_head}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "sequence_id": [f"s{i}" for i in range(len(seqs))],
+                "sequence": seqs,
+                "teacher_contacts": pa.array(contacts, type=pa.large_binary()),
+            }
+        ),
+        shard,
+    )
+    cfg = tiny_train_cfg(
+        tmp_path / f"run_{contact_head}",
+        shard,
+        max_steps=1,
+        batch_size=6,
+        pack_sequences=False,
+    )
+    cfg.model.canon_enabled = True
+    cfg.model.canon_positions = ["A", "B", "C", "D"]
+    cfg.model.canon_kernel_sizes = [4] * cfg.model.num_hidden_layers
+    cfg.distill = DistillConfig(
+        alpha=0.0,
+        contact_weight=1.0,
+        contact_head=contact_head,
+        contact_layers=2,
+        contact_min_sep=6,
+        contact_max_residues=16,
+    )
+    trainer = Trainer(cfg)
+    batch = next(iter(trainer.dataloader))
+    meta = batch["teacher_contact_meta"]
+    five = [m for m in meta if len(m) == 5]
+    six = [m for m in meta if len(m) == 6]
+    assert len(five) == 2 and all(m[3] == 14 for m in five)
+    assert len(six) == 4 and all(m[2] == 30 and m[3] == 16 for m in six)
+    assert all(isinstance(m[5], np.ndarray) for m in six)
+    assert any(m[0] >= 4 for m in six)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("oplm.model.canon_kernel.canon_self_check", lambda _m, fn: (fn(), 1)[1])
+        trainer._canon_self_check(batch)
+
+    res = trainer.task.step(trainer._unwrapped_model, batch)
+    assert "loss_contact" in res.metrics and np.isfinite(res.metrics["loss_contact"])
+    res.loss.backward()
+    assert isinstance(trainer.task, DistillMLMTask)
+    assert trainer.task._aux is not None
+    head_grad_norm = sum(
+        p.grad.abs().sum().item() for p in trainer.task._aux.head.parameters() if p.grad is not None
+    )
+    assert head_grad_norm > 0.0

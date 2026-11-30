@@ -1178,6 +1178,9 @@ upper-triangle pairs `j - i ≥ distill.contact_min_sep` in length-sorted chunks
 `distill.contact_max_chunk_pairs`) and logs `train/contact_frac` (fraction of sequences in the
 batch with active contact targets), `train/loss_contact`, and `train/contact_pos_rate` (mean
 teacher contact probability; the last two omitted when a micro-batch has no contact targets).
+Setting `distill.contact_max_residues` to `M` randomly subsamples `M` sorted residues without
+replacement on chains longer than `M`, capping per-segment pair work at `O(M²)` while enforcing
+`distill.contact_min_sep` in original residue coordinates (leaving `null` or `L ≤ M` unchanged).
 Two discarded, training-only auxiliary heads are supported behind `distill.contact_head`:
 
 - **`attention` (default):** taps post-RoPE `(Q, K)` from the final `distill.contact_layers`
