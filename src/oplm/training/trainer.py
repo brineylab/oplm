@@ -26,7 +26,7 @@ from oplm.training.signals import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from accelerate import Accelerator
     from torch.distributed import ProcessGroup
@@ -41,14 +41,10 @@ if TYPE_CHECKING:
     from oplm.training.callbacks import TrainerCallback
     from oplm.training.checkpoint import PendingSave
     from oplm.training.remote import UploadManager
+    from oplm.training.straggler import StragglerMonitor
     from oplm.training.task import TrainTask
 
 logger = logging.getLogger(__name__)
-
-
-def _no_phase(name: str) -> contextlib.nullcontext[None]:
-    """Phase timer stand-in when profiling is off."""
-    return contextlib.nullcontext()
 
 
 # Wall-clock margin (seconds) before SLURM_JOB_END_TIME at which the env drain
@@ -878,6 +874,8 @@ class Trainer:
         # Task-reported per-micro-batch metrics, window-averaged in _log_step.
         self._window_metric_sums: dict[str, float] = {}
         self._window_metric_counts: dict[str, int] = {}
+        self._straggler_monitor: StragglerMonitor | None = None
+        self._window_gc_sync_max_s: float | None = None
 
         # Dataset size for fractional epoch computation
         self._dataset_size = raw_dataset_size
@@ -945,9 +943,23 @@ class Trainer:
                         row["ms"],
                         row["busbw_gbs"],
                     )
-        phase = profiler.phase if profiler is not None else _no_phase
+        from oplm.training.straggler import GcController, StragglerMonitor
+
+        straggler = StragglerMonitor(self.accelerator)
+        gc_ctl = GcController(cfg.gc_collect_every)
+        self._straggler_monitor = straggler
+        self._window_gc_sync_max_s = None
+        if profiler is not None:
+
+            @contextlib.contextmanager
+            def _combined_phase(name: str) -> Iterator[None]:
+                with straggler.phase(name), profiler.phase(name):
+                    yield
+
+            phase: Callable[[str], contextlib.AbstractContextManager[None]] = _combined_phase
+        else:
+            phase = straggler.phase
         step_open = False  # an optimizer step's first micro-batch has been fetched
-        data_iter = iter(self.dataloader)
         current_loss = float("nan")
         step_loss_sum = 0.0
         last_step_did_save = False
@@ -963,9 +975,14 @@ class Trainer:
         ) and any(isinstance(m, CanonConv) for m in self._unwrapped_model.modules())
 
         try:
+            straggler.enter()
+            data_iter = iter(self.dataloader)
+            gc_ctl.enter()
             while self.global_step < self.total_steps:
-                if profiler is not None and not step_open:
-                    profiler.begin_step(self.global_step)
+                if not step_open:
+                    if profiler is not None:
+                        profiler.begin_step(self.global_step)
+                    straggler.begin_step()
                 step_open = True
                 # Get next batch, handle epoch boundaries
                 data_t0 = time.perf_counter()
@@ -1101,6 +1118,7 @@ class Trainer:
                     )
                 if profiler is not None:
                     profiler.end_step(local_tokens)
+                straggler.end_step()
                 step_open = False
                 tokens_delta = flags.tokens_delta
                 self.tokens_seen += tokens_delta
@@ -1209,6 +1227,7 @@ class Trainer:
                 # Evaluation -- skipped entirely while a drain checkpoint is deferred
                 # (drain_pending): eval can run for minutes, which would burn the SLURM
                 # drain margin before the deferral ever gets to align and save/exit.
+                eval_metrics: dict[str, float] = {}
                 if not drain_pending:
                     eval_metrics = self._run_eval(tokens_delta)
                     if eval_metrics:
@@ -1254,7 +1273,17 @@ class Trainer:
                         metrics=f"loss={current_loss:.4f} eval={eval_str}",
                     )
 
-                # Restart the step timer AFTER eval/checkpoint so their wall time
+                sync_gc_dt = gc_ctl.maybe_collect(
+                    self.global_step, full=bool(eval_metrics) or last_step_did_save
+                )
+                if sync_gc_dt is not None:
+                    self._window_gc_sync_max_s = (
+                        sync_gc_dt
+                        if self._window_gc_sync_max_s is None
+                        else max(self._window_gc_sync_max_s, sync_gc_dt)
+                    )
+
+                # Restart the step timer AFTER eval/checkpoint/sync-GC so their wall time
                 # is excluded from the next step's measurement.
                 self._step_timer_start = time.perf_counter()
 
@@ -1303,6 +1332,9 @@ class Trainer:
             # This is the commit protocol's core invariant working as designed, not a
             # gap: "a kill mid-async leaves only a .tmp" is supposed to include kills
             # that happen to land while an async save is pending.
+            gc_ctl.close()
+            straggler.close()
+            self._straggler_monitor = None
             if progress is not None:
                 progress.stop()
             self._emit_train_end()
@@ -1578,6 +1610,17 @@ class Trainer:
             self._tput_window_tokens = 0
             self._tput_window_seconds = 0.0
             self._tput_window_steps = 0
+
+        if self._straggler_monitor is not None:
+            metrics.update(
+                self._straggler_monitor.summarize_and_reset(
+                    step=self.global_step,
+                    log_outliers=self.global_step > self.cfg.train.throughput_warmup_steps,
+                )
+            )
+        if self._window_gc_sync_max_s is not None:
+            metrics["perf/gc_sync_s"] = self._window_gc_sync_max_s
+            self._window_gc_sync_max_s = None
 
         self._log_metrics(metrics)
 

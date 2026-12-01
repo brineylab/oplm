@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import gc
+import json
 import logging
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
 import torch
+import torch.multiprocessing as mp
 from torch.utils.data import DataLoader, IterableDataset
 
 from oplm.data.sequence.loaders import build_train_dataloader
@@ -22,9 +24,15 @@ from oplm.training.straggler import (
     _unpack_rank_value,
     enable_worker_gc,
 )
+from oplm.training.trainer import Trainer
 from tests.fold.conftest import _preprocess_fixtures
 from tests.fold.helpers import tiny_fold_run_cfg
-from tests.training.conftest import tiny_train_cfg
+from tests.training._straggler_worker import run_straggler_worker
+from tests.training.conftest import (
+    FullRecordingCallback,
+    configure_accelerator_device,
+    tiny_train_cfg,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -359,3 +367,90 @@ def test_cpu_omits_cuda_keys_and_mocked_cuda_reads_allocated_bytes(
         assert m2["perf/cuda_alloc_retries"] == 0.0
     finally:
         cuda_mon.close()
+
+
+def test_trainer_emits_perf_metrics_and_sync_gc(
+    tmp_path: Path, training_parquet: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configure_accelerator_device("cpu", monkeypatch)
+    callbacks_before = list(gc.callbacks)
+    cfg = tiny_train_cfg(
+        tmp_path / "run",
+        training_parquet,
+        max_steps=4,
+        log_every=2,
+        gc_collect_every=2,
+        throughput_warmup_steps=0,
+        save_final=False,
+    )
+    rec = FullRecordingCallback()
+    trainer = Trainer(cfg, callbacks=[rec])
+    trainer.train()
+
+    assert gc.isenabled() is True
+    assert list(gc.callbacks) == callbacks_before
+
+    assert rec.train_log_steps == [2, 4]
+    expected_keys = {
+        "perf/gc_max_s",
+        "perf/gc_gen2_max_s",
+        "perf/gc_gen2_collected",
+        "perf/data_wait_max_s",
+        "perf/phase_skew_max_s",
+        "perf/sync_skew_max_s",
+        "perf/rss_rank0_gb",
+        "perf/rss_min_gb",
+        "perf/rss_max_gb",
+    }
+    _, m_step2 = rec.train_logs[0]
+    _, m_step4 = rec.train_logs[1]
+    assert expected_keys <= set(m_step2)
+    assert expected_keys <= set(m_step4)
+    assert "perf/gc_sync_s" not in m_step2  # sync GC runs at end of step 2, after step 2's log
+    assert m_step4["perf/gc_sync_s"] >= 0.0
+    assert m_step4["perf/gc_max_s"] == 0.0  # automatic GC was disabled during steps
+
+
+def test_trainer_restores_gc_on_nonfinite_abort(
+    tmp_path: Path, training_parquet: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configure_accelerator_device("cpu", monkeypatch)
+    callbacks_before = list(gc.callbacks)
+    cfg = tiny_train_cfg(
+        tmp_path / "nan_run",
+        training_parquet,
+        max_steps=4,
+        log_every=1,
+        gc_collect_every=2,
+        save_final=False,
+    )
+    trainer = Trainer(cfg)
+    in_step_gc_enabled: list[bool] = []
+    trainer._unwrapped_model.register_forward_pre_hook(
+        lambda *_args: in_step_gc_enabled.append(gc.isenabled())
+    )
+    with torch.no_grad():
+        next(trainer.model.parameters()).fill_(float("nan"))
+
+    with pytest.raises(RuntimeError, match="non-finite training loss"):
+        trainer.train()
+
+    assert in_step_gc_enabled == [False]
+    assert gc.isenabled() is True
+    assert list(gc.callbacks) == callbacks_before
+
+
+def test_two_rank_straggler_reduce(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    store_path = str(tmp_path / "gloo_store")
+    mp.spawn(run_straggler_worker, args=(store_path, str(out_dir)), nprocs=2, join=True)
+
+    r0 = json.loads((out_dir / "rank0.json").read_text())
+    r1 = json.loads((out_dir / "rank1.json").read_text())
+    assert r0 == r1
+    assert r0["perf/phase_skew_max_s"] >= 0.04
+    assert r0["perf/gc_gen2_max_s"] > 0.0
+    assert r0["perf/gc_gen2_collected"] >= 1.0
+    assert r0["perf/rss_max_gb"] >= r0["perf/rss_min_gb"] > 0.0
