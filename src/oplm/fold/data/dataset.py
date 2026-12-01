@@ -624,12 +624,13 @@ class StructureDataset(ShardedProteinDataset):
             )
         self._eligible_chains = chains_by_shard
         self._eligible_rows = [sorted(d) for d in chains_by_shard]
-        # The base class strides over these counts; positions map to real rows in _read_rows.
+        # The base class strides over these counts; positions map to real rows in _read_unit.
         self._rows_per_shard = [len(rows) for rows in self._eligible_rows]
+        self._units = [(s, 0, 0, n) for s, n in enumerate(self._rows_per_shard) if n > 0]
         self._total_rows = sum(self._rows_per_shard)
 
-    def _read_rows(
-        self, shard_idx: int, row_indices: list[int], epoch_seed: int
+    def _read_unit(
+        self, unit_idx: int, local_indices: list[int], epoch_seed: int
     ) -> Iterator[dict[str, object]]:
         """Yield one example per eligible-row position, reading one row group at a time.
 
@@ -637,7 +638,8 @@ class StructureDataset(ShardedProteinDataset):
         ``row_group_size``, default 16) bound the read amplification. Group-blocked row
         orders would cut it further if I/O ever dominates.
         """
-        real_rows = [self._eligible_rows[shard_idx][i] for i in row_indices]
+        shard_idx = self._units[unit_idx][0]
+        real_rows = [self._eligible_rows[shard_idx][i] for i in local_indices]
         pf = pq.ParquetFile(self._shards[shard_idx])
         size = self._row_group_size
         cached: tuple[int, Any] | None = None
