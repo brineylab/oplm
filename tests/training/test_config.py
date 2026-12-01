@@ -259,7 +259,9 @@ def test_esmc_recipe_resolves_esmc_architecture() -> None:
     assert m.canon_enabled is False
     assert (m.ffn_activation, m.ffn_bias, m.tie_word_embeddings) == ("swiglu", False, False)
     assert m.mup_enable is True
+    assert m.mup_output_mult == pytest.approx(0.5)
     assert t.optimizer == "adamw"
+    assert t.lr == pytest.approx(0.0008)
     assert (t.adamw_lr_mult, t.weight_decay_to_init, t.embedding_weight_decay) == (1.0, 0.0, 0.0)
 
 

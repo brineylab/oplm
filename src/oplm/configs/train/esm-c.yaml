@@ -19,8 +19,8 @@
 #     O.save(O.merge(O.load(sys.argv[1]), O.load(sys.argv[2])), sys.argv[3])" \
 #     my-run.yaml src/oplm/configs/train/esm-c.yaml esmc-run.yaml
 #
-# μP is on (AdamW-only mode, see docs/mup-lr.md, "Recipe"). lr and mup_output_mult are
-# PLACEHOLDERS until the ESM-C μP campaign (docs/mup-lr.md, "ESM-C funnel") fills them in.
+# μP is on (AdamW-only mode, see docs/mup-lr.md, "ESM-C funnel"). lr (0.0008) and
+# mup_output_mult (0.5) are the 24k-step winners from the oplm-mup-esmc-4M sweep.
 model:
   num_loops: 1
   loop_strategy: stack
@@ -70,13 +70,13 @@ model:
 
   mup_enable: true
   mup_base_width: 768
-  mup_output_mult: 1.0 # PLACEHOLDER: ESM-C μP campaign
+  mup_output_mult: 0.5 # 24k-step ESM-C μP campaign (oplm-mup-esmc-4M)
 
   initializer_range: 0.02
 
 train:
   optimizer: adamw
-  lr: 0.0016 # PLACEHOLDER: ESM-C μP campaign (μP base LR at width 768)
+  lr: 0.0008 # 24k-step ESM-C μP campaign (oplm-mup-esmc-4M; base LR at width 768)
   weight_decay: 0.01
   adam_beta1: 0.9
   adam_beta2: 0.98
