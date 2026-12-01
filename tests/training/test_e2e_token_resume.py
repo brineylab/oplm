@@ -346,7 +346,7 @@ def test_two_rank_token_resume_with_uneven_rollovers(
     worker = Path(__file__).with_name("_token_resume_worker.py")
     out = tmp_path / "out"
     out.mkdir()
-    total, stop = 12, 6
+    total, stop = 14, 9
     data = str(tiny_training_parquet)
     _launch(worker, str(tmp_path / "control"), data, str(out), "control", str(total), str(stop))
     for phase in ("first", "second"):
@@ -370,8 +370,8 @@ def test_two_rank_token_resume_with_uneven_rollovers(
 
 
 # Checkpoint steps where the two ranks are in different epochs (one of them mid-epoch) at width
-# 256 and drop_last=false: single source, rank 0 in epoch 4 and rank 1 in 5; mix, the reverse.
-_STRADDLE_STOP = {"single": 19, "mix": 20}
+# 256 and drop_last=false: single source, rank 0 in epoch 3 and rank 1 in 4; mix, the reverse.
+_STRADDLE_STOP = {"single": 16, "mix": 20}
 
 
 @pytest.mark.parametrize(
