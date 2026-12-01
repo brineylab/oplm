@@ -380,14 +380,16 @@ data:
     bfd:      { path: /data/bfd/,      fraction: 0.4 }
 ```
 
-`data.train.<name>.sample_members` (`false` | `true` | `"uniform"` | `"subcluster"`, default
-`false`) is phase-2 member sampling: each served row of a cluster-per-row dataset yields one
-cluster member instead of the representative. `true` and `"uniform"` draw the member
-uniformly; `"subcluster"` draws a uniform subcluster, then a uniform member within it (for
-example a UniRef90 cluster inside a UniRef50 row, then a UniRef100 sequence). The shards must
-carry the `member_ids` / `member_sequences` columns (plus `subcluster_offsets` for
-`"subcluster"`), and it cannot be combined with `data.weighted_masking`. It is not part of the data fingerprint, so
-a `branch_from` that only flips the flag keeps the data cursor.
+`data.train.<name>.sample_members` (`false` | `true` | `"uniform"` | `"subcluster"` |
+`"subcluster_rep"`, default `false`) enables cluster-member or hierarchical subcluster sampling:
+each served row of a cluster-per-row dataset yields a sampled sequence instead of the cluster
+representative. `true` and `"uniform"` draw a member uniformly from `member_*`; `"subcluster_rep"`
+draws a uniform subcluster representative from `subcluster_rep_*`; `"subcluster"` draws a uniform
+subcluster via `subcluster_offsets`, then a uniform member within it (e.g., 50% cluster → 90%
+subcluster → 100% member). Only the columns required by the selected mode are read (see
+[data.md, *Dataset formats*](data.md#dataset-formats)), and it cannot be combined with
+`data.weighted_masking` or shards carrying `teacher_logits` / `teacher_contacts`. It is not part of
+the data fingerprint, so a `branch_from` that only flips the mode keeps the data cursor.
 
 ## Eval datasets
 

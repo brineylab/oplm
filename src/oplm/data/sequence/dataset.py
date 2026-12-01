@@ -16,11 +16,13 @@ import hashlib
 import logging
 import math
 import os
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 from torch import distributed as dist
@@ -46,10 +48,18 @@ TEACHER_NEFF_SQRT_L_COLUMN = "teacher_neff_sqrt_l"
 # Optional per-cluster member columns (list[str], parallel), read only with ``sample_members``.
 MEMBER_IDS_COLUMN = "member_ids"
 MEMBER_SEQUENCES_COLUMN = "member_sequences"
+# Optional per-subcluster representative columns (list[str], parallel), read only with
+# ``sample_members="subcluster_rep"``.
+SUBCLUSTER_REP_IDS_COLUMN = "subcluster_rep_ids"
+SUBCLUSTER_REP_SEQUENCES_COLUMN = "subcluster_rep_sequences"
 # CSR offsets (list[int], length K+1) grouping the member columns into K subclusters; read only
 # with ``sample_members="subcluster"``.
 SUBCLUSTER_OFFSETS_COLUMN = "subcluster_offsets"
-SAMPLE_MEMBERS_MODES = ("uniform", "subcluster")  # or a bool; True means "uniform"
+SAMPLE_MEMBERS_MODES = (
+    "uniform",
+    "subcluster",
+    "subcluster_rep",
+)  # or a bool; True means "uniform"
 
 # --------------------------------------------------------------------------- #
 # Seed mixing (fixed constants — reproducibility contract, do not change)
@@ -370,6 +380,80 @@ def _survivors_before(x: int, stride: int, lengths: np.ndarray, consumed: np.nda
     return int(np.maximum(np.minimum(before, lengths) - consumed, 0).sum())
 
 
+class _ChunkedListColumn:
+    """Zero-materialization random-access view over a PyArrow ``list``/``large_list`` column.
+
+    Keeps row-group chunks separate (avoiding ``combine_chunks()`` copies and Arrow's 2 GiB
+    32-bit ``StringArray`` chunk limit) and indexes each chunk's offset buffer directly so
+    selecting one element never materializes the rest of the row's list into Python objects.
+    """
+
+    __slots__ = ("_ends", "_nulls", "_offsets", "_val_nulls", "_values")
+
+    def __init__(self, col: pa.ChunkedArray, *, numeric_values: bool = False) -> None:
+        ends: list[int] = []
+        offsets: list[np.ndarray] = []
+        values: list[Any] = []
+        nulls: list[np.ndarray | None] = []
+        val_nulls: list[np.ndarray | None] = []
+        total = 0
+        for chunk in col.chunks:
+            n = len(chunk)
+            if n == 0:
+                continue
+            if not isinstance(chunk, (pa.ListArray, pa.LargeListArray)):
+                raise TypeError(
+                    f"expected Arrow ListArray or LargeListArray, got {type(chunk).__name__}"
+                )
+            total += n
+            ends.append(total)
+            offsets.append(chunk.offsets.to_numpy(zero_copy_only=False))
+            nulls.append(
+                chunk.is_null().to_numpy(zero_copy_only=False) if chunk.null_count else None
+            )
+            vals = chunk.values
+            if numeric_values:
+                val_nulls.append(
+                    vals.is_null().to_numpy(zero_copy_only=False) if vals.null_count else None
+                )
+                values.append(vals.to_numpy(zero_copy_only=False))
+            else:
+                val_nulls.append(None)
+                values.append(vals)
+        self._ends = ends
+        self._offsets = offsets
+        self._values = values
+        self._nulls = nulls
+        self._val_nulls = val_nulls
+
+    def _locate(self, row_idx: int) -> tuple[int, int]:
+        if len(self._ends) == 1:
+            return 0, row_idx
+        c = bisect_right(self._ends, row_idx)
+        return c, row_idx - self._ends[c - 1] if c else row_idx
+
+    def span(self, row_idx: int) -> tuple[Any, int, int] | None:
+        """Return ``(values_array, lo, hi)`` for ``row_idx``, or ``None`` if the row is null."""
+        c, local = self._locate(row_idx)
+        null_mask = self._nulls[c]
+        if null_mask is not None and null_mask[local]:
+            return None
+        offs = self._offsets[c]
+        return self._values[c], int(offs[local]), int(offs[local + 1])
+
+    def int_slice(self, row_idx: int) -> tuple[np.ndarray, bool] | None:
+        """Return ``(values_slice, has_null_element)`` for ``row_idx``, or ``None`` if null."""
+        c, local = self._locate(row_idx)
+        null_mask = self._nulls[c]
+        if null_mask is not None and null_mask[local]:
+            return None
+        offs = self._offsets[c]
+        lo, hi = int(offs[local]), int(offs[local + 1])
+        vn = self._val_nulls[c]
+        has_null = bool(vn[lo:hi].any()) if vn is not None else False
+        return self._values[c][lo:hi], has_null
+
+
 class ShardedProteinDataset(IterableDataset[dict[str, object]]):
     """Iterable dataset over one or more parquet shards of protein sequences.
 
@@ -383,8 +467,9 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
     raw one-letter amino acids). An optional ``masking_weights`` column
     (``list[float]``, one weight per residue) is read only when
     ``load_masking_weights`` is set. With ``sample_members`` each shard instead needs the
-    parallel list columns ``member_ids`` / ``member_sequences`` (one row per cluster), plus
-    ``subcluster_offsets`` for ``"subcluster"``.
+    parallel list columns for the configured mode: ``member_ids`` / ``member_sequences``
+    for ``True``/``"uniform"``, plus ``subcluster_offsets`` for ``"subcluster"``, or
+    ``subcluster_rep_ids`` / ``subcluster_rep_sequences`` for ``"subcluster_rep"``.
 
     Args:
         path: A single ``.parquet``/``.parq``/``.pq`` file, or a directory of such
@@ -401,10 +486,12 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
             extra row. Uneven streams make ranks finish an epoch at different steps.
         sample_members: ``True``/``"uniform"`` yields one uniformly chosen cluster member per
             served row (phase-2 training on cluster-per-row data) instead of the
-            representative; ``"subcluster"`` picks a uniform subcluster, then a uniform member
-            within it. The choice is a pure hash of ``(pass seed, shard, row)``
-            (:func:`_member_index`), so cursors are unaffected. Incompatible with
-            ``load_masking_weights`` and with shards carrying ``teacher_logits``.
+            representative; ``"subcluster_rep"`` draws a uniform subcluster representative
+            from ``subcluster_rep_ids`` / ``subcluster_rep_sequences``; ``"subcluster"`` picks
+            a uniform subcluster, then a uniform member within it. The choice is a pure hash
+            of ``(pass seed, shard, row)`` (:func:`_member_index`), so cursors are unaffected.
+            Incompatible with ``load_masking_weights`` and with shards carrying
+            ``teacher_logits`` or ``teacher_contacts``.
         load_teacher_logits: Read the optional ``teacher_logits`` binary column and attach
             it to each row (``bytes | None``; ``None`` for plain shards, null rows, or rows
             gated out by ``min_teacher_neff`` / ``min_teacher_neff_sqrt_l``). When ``False``,
@@ -421,7 +508,8 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
             containing parquet shards.
         ValueError: If ``sample_members`` is not a known mode, is set with
             ``load_masking_weights``, a shard lacks required columns, or a shard carries
-            ``teacher_logits`` under ``sample_members`` / missing gated Neff columns.
+            ``teacher_logits`` / ``teacher_contacts`` under ``sample_members`` or lacks gated
+            Neff columns.
     """
 
     def __init__(
@@ -454,7 +542,11 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
         self._load_masking_weights = load_masking_weights
         self._drop_remainder = drop_remainder
         self._sample_members = bool(sample_members)
-        self._subcluster = sample_members == "subcluster"
+        self._sample_members_mode: str | None = (
+            None
+            if not sample_members
+            else ("uniform" if sample_members is True else str(sample_members))
+        )
         self._load_teacher_logits = load_teacher_logits
         self._load_teacher_contacts = load_teacher_contacts
         self._min_teacher_neff = min_teacher_neff
@@ -525,8 +617,12 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
         self._total_rows = sum(self._rows_per_shard)
 
     def _member_columns(self) -> list[str]:
+        if self._sample_members_mode == "subcluster_rep":
+            return [SUBCLUSTER_REP_IDS_COLUMN, SUBCLUSTER_REP_SEQUENCES_COLUMN]
         cols = [MEMBER_IDS_COLUMN, MEMBER_SEQUENCES_COLUMN]
-        return [*cols, SUBCLUSTER_OFFSETS_COLUMN] if self._subcluster else cols
+        if self._sample_members_mode == "subcluster":
+            cols.append(SUBCLUSTER_OFFSETS_COLUMN)
+        return cols
 
     @staticmethod
     def _discover_shards(path: Path) -> list[Path]:
@@ -829,43 +925,71 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
     def _read_members(
         self, shard_idx: int, row_indices: list[int], epoch_seed: int
     ) -> Iterator[dict[str, object]]:
-        """Yield one member per cluster row, chosen by :func:`_member_index`.
+        """Yield one sampled sequence per cluster row, chosen by :func:`_member_index`.
 
-        Subcluster mode draws block ``k = h1 % K``, then member ``offsets[k] + h2 % len(block)``,
-        ``h2`` folding :data:`_SUBCLUSTER_FOLD` into the same coordinates.
+        - ``"uniform"`` (or ``True``): draws ``j = h1 % M`` from ``member_*``.
+        - ``"subcluster_rep"``: draws ``k = h1 % K`` from ``subcluster_rep_*``.
+        - ``"subcluster"``: draws block ``k = h1 % K`` via ``subcluster_offsets``, then member
+          ``offsets[k] + h2 % len(block)``, ``h2`` folding :data:`_SUBCLUSTER_FOLD` into the
+          same coordinates.
+
+        Uses :class:`_ChunkedListColumn` to read only the selected element per row without
+        materializing the rest of each list into Python objects.
         """
         path = self._shards[shard_idx]
-        table = pq.read_table(path, columns=self._member_columns())
-        id_lists = table.column(MEMBER_IDS_COLUMN)
-        seq_lists = table.column(MEMBER_SEQUENCES_COLUMN)
-        off_lists = table.column(SUBCLUSTER_OFFSETS_COLUMN) if self._subcluster else None
+        cols = self._member_columns()
+        id_col_name, seq_col_name = cols[0], cols[1]
+        table = pq.read_table(path, columns=cols)
+        id_lists = _ChunkedListColumn(table.column(id_col_name))
+        seq_lists = _ChunkedListColumn(table.column(seq_col_name))
+        off_lists = (
+            _ChunkedListColumn(table.column(SUBCLUSTER_OFFSETS_COLUMN), numeric_values=True)
+            if self._sample_members_mode == "subcluster"
+            else None
+        )
         for row_idx in row_indices:
-            ids = id_lists[row_idx].as_py()
-            seqs = seq_lists[row_idx].as_py()
-            if not ids or not seqs or len(ids) != len(seqs):
+            id_span = id_lists.span(row_idx)
+            seq_span = seq_lists.span(row_idx)
+            id_len = 0 if id_span is None else id_span[2] - id_span[1]
+            seq_len = 0 if seq_span is None else seq_span[2] - seq_span[1]
+            if id_span is None or seq_span is None or id_len == 0 or id_len != seq_len:
                 raise ValueError(
-                    f"{path} row {row_idx}: member_ids ({len(ids or [])}) and "
-                    f"member_sequences ({len(seqs or [])}) must be non-empty and equal length"
+                    f"{path} row {row_idx}: {id_col_name} ({id_len}) and "
+                    f"{seq_col_name} ({seq_len}) must be non-empty and equal length"
                 )
             if off_lists is None:
-                j = _member_index(epoch_seed, shard_idx, row_idx, len(ids))
+                j = _member_index(epoch_seed, shard_idx, row_idx, id_len)
             else:
-                offs = off_lists[row_idx].as_py() or []
+                sub_res = off_lists.int_slice(row_idx)
+                if sub_res is None:
+                    raise ValueError(
+                        f"{path} row {row_idx}: {SUBCLUSTER_OFFSETS_COLUMN} None must rise "
+                        f"strictly from 0 to len({id_col_name}) = {id_len}"
+                    )
+                offs, has_null = sub_res
+                n_offs = len(offs)
                 # Strictly increasing from 0 to len(ids): K >= 1 non-empty blocks.
+                # For K == 1 (n_offs == 2), 0 < id_len already holds since id_len >= 1.
                 if (
-                    len(offs) < 2
-                    or offs[0] != 0
-                    or offs[-1] != len(ids)
-                    or any(a >= b for a, b in zip(offs, offs[1:], strict=False))
+                    has_null
+                    or n_offs < 2
+                    or int(offs[0]) != 0
+                    or int(offs[-1]) != id_len
+                    or (n_offs > 2 and not bool(np.all(offs[:-1] < offs[1:])))
                 ):
                     raise ValueError(
-                        f"{path} row {row_idx}: subcluster_offsets {offs} must rise strictly "
-                        f"from 0 to len(member_ids) = {len(ids)}"
+                        f"{path} row {row_idx}: {SUBCLUSTER_OFFSETS_COLUMN} {offs.tolist()} must "
+                        f"rise strictly from 0 to len({id_col_name}) = {id_len}"
                     )
-                k = _member_index(epoch_seed, shard_idx, row_idx, len(offs) - 1)
-                lo, hi = offs[k], offs[k + 1]
+                k = _member_index(epoch_seed, shard_idx, row_idx, n_offs - 1)
+                lo, hi = int(offs[k]), int(offs[k + 1])
                 j = lo + _member_index(epoch_seed, shard_idx, row_idx, hi - lo, _SUBCLUSTER_FOLD)
-            row: dict[str, object] = {"sequence_id": ids[j], "sequence": seqs[j]}
+            id_vals, id_lo, _ = id_span
+            seq_vals, seq_lo, _ = seq_span
+            row: dict[str, object] = {
+                "sequence_id": id_vals[id_lo + j].as_py(),
+                "sequence": seq_vals[seq_lo + j].as_py(),
+            }
             if self._load_teacher_logits:
                 row[TEACHER_LOGITS_COLUMN] = None
             if self._load_teacher_contacts:

@@ -47,6 +47,51 @@ def test_reshard_keeps_extra_columns(tmp_path):
     assert _rows(tmp_path / "out") == _rows(src)
 
 
+def test_reshard_preserves_opa_schema_and_types(tmp_path):
+    src = tmp_path / "opa_src"
+    src.mkdir()
+    schema = pa.schema(
+        [
+            ("sequence_id", pa.string()),
+            ("sequence", pa.string()),
+            ("subcluster_rep_ids", pa.list_(pa.string())),
+            ("subcluster_rep_sequences", pa.list_(pa.string())),
+            ("member_ids", pa.list_(pa.string())),
+            ("member_sequences", pa.list_(pa.string())),
+            ("subcluster_offsets", pa.list_(pa.int32())),
+            ("n_members", pa.int64()),
+            ("n_subclusters", pa.int64()),
+            ("c30_id", pa.string()),
+        ]
+    )
+    for s in range(3):
+        table = pa.table(
+            {
+                "sequence_id": [f"c50_{s}_{i}" for i in range(4)],
+                "sequence": ["ACDEF" * (i + 1) for i in range(4)],
+                "subcluster_rep_ids": [[f"r90_{s}_{i}_0", f"r90_{s}_{i}_1"] for i in range(4)],
+                "subcluster_rep_sequences": [["ACDEF", "GHIKL"] for _ in range(4)],
+                "member_ids": [[f"m_{s}_{i}_0", f"m_{s}_{i}_1", f"m_{s}_{i}_2"] for i in range(4)],
+                "member_sequences": [["ACDEF", "ACDEG", "GHIKL"] for _ in range(4)],
+                "subcluster_offsets": [[0, 2, 3] for _ in range(4)],
+                "n_members": [3 + i for i in range(4)],
+                "n_subclusters": [2 for _ in range(4)],
+                "c30_id": [f"c30_{s}" for _ in range(4)],
+            },
+            schema=schema,
+        )
+        pq.write_table(table, src / f"shard-{s:05d}.parquet")
+
+    out = tmp_path / "opa_out"
+    summary = reshard(src, out, rows_per_shard=5)
+    assert summary["rows"] == 12
+    assert summary["shards_out"] == 3
+    assert summary["sha256_in"] == summary["sha256_out"]
+    assert _rows(out) == _rows(src)
+    for shard in sorted(out.glob("*.parquet")):
+        assert pq.ParquetFile(shard).schema_arrow.equals(schema)
+
+
 def test_reshard_refuses_nonempty_out(tmp_path):
     src = _src(tmp_path)
     out = tmp_path / "out"

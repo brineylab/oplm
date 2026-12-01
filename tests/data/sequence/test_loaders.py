@@ -394,3 +394,84 @@ def test_build_train_dataloader_wires_contact_max_residues(
     assert len(five) == 1 and isinstance(five[0], tuple) and five[0][3] == 14
     assert len(six) == 1 and isinstance(six[0], tuple) and six[0][2] == 30 and six[0][3] == 16
     assert isinstance(six[0][5], np.ndarray) and six[0][5].shape == (16,)
+
+
+# --------------------------------------------------------------------------- #
+# OPA schema wiring (train subcluster_rep + eval ignoring extra columns)
+# --------------------------------------------------------------------------- #
+
+
+def test_opa_eval_ignores_extra_columns_and_train_wires_subcluster_rep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import oplm.data.sequence.dataset as dataset_mod
+
+    eval_path = tmp_path / "eval.parquet"
+    rep50_seqs = ["ACDEFGHIKL", "MNPQRSTVWY", "GHIKLMNPQR", "STVWYACDEF"]
+    rep90_seqs = [
+        ["AAAAACCCCC", "DDDDDEEEEE"],
+        ["FFFFFGGGGG"],
+        ["HHHHHIIIII", "KKKKKLLLLL"],
+        ["MMMMMNNNNN"],
+    ]
+    schema = pa.schema(
+        [
+            ("sequence_id", pa.string()),
+            ("sequence", pa.string()),
+            ("subcluster_rep_ids", pa.list_(pa.string())),
+            ("subcluster_rep_sequences", pa.list_(pa.string())),
+            ("member_ids", pa.list_(pa.string())),
+            ("member_sequences", pa.list_(pa.string())),
+            ("subcluster_offsets", pa.list_(pa.int32())),
+            ("n_members", pa.int64()),
+            ("n_subclusters", pa.int64()),
+            ("c30_id", pa.string()),
+        ]
+    )
+    table = pa.table(
+        {
+            "sequence_id": [f"c50_{i}" for i in range(4)],
+            "sequence": rep50_seqs,
+            "subcluster_rep_ids": [
+                [f"c90_{i}_{k}" for k in range(len(s))] for i, s in enumerate(rep90_seqs)
+            ],
+            "subcluster_rep_sequences": rep90_seqs,
+            "member_ids": [[f"m_{i}_{k}" for k in range(len(s))] for i, s in enumerate(rep90_seqs)],
+            "member_sequences": rep90_seqs,
+            "subcluster_offsets": [list(range(len(s) + 1)) for s in rep90_seqs],
+            "n_members": [len(s) for s in rep90_seqs],
+            "n_subclusters": [len(s) for s in rep90_seqs],
+            "c30_id": ["c30_a", "c30_a", "c30_b", "c30_b"],
+        },
+        schema=schema,
+    )
+    pq.write_table(table, eval_path)
+
+    read_cols: list[list[str] | None] = []
+    real_read_table = pq.read_table
+
+    def spy_read_table(
+        source: object, *args: object, columns: list[str] | None = None, **kwargs: object
+    ) -> pa.Table:
+        read_cols.append(list(columns) if columns is not None else None)
+        return real_read_table(source, *args, columns=columns, **kwargs)
+
+    monkeypatch.setattr(dataset_mod.pq, "read_table", spy_read_table)
+
+    # Eval reads only sequence_id + sequence (ignoring c30_id and OPA list columns)
+    cfg = _make_config({"opa": {"path": str(eval_path), "sample_members": "subcluster_rep"}})
+    cfg.data.drop_last = False
+    eval_loader = build_sequence_eval_dataloader(str(eval_path), cfg)
+    tokenizer = get_tokenizer()
+    expected_eval = [tuple(tokenizer(s)["input_ids"]) for s in rep50_seqs]
+    assert _originals_in_order(_batches(eval_loader)) == expected_eval
+    assert read_cols == [["sequence_id", "sequence"]]
+
+    # Train wires sample_members="subcluster_rep" and reads only subcluster_rep_*
+    read_cols.clear()
+    train_loader = build_train_dataloader(cfg)
+    train_originals = _originals_in_order(_batches(train_loader))
+    allowed_rep90 = {tuple(tokenizer(s)["input_ids"]) for seqs in rep90_seqs for s in seqs}
+    assert len(train_originals) == 4
+    assert all(toks in allowed_rep90 for toks in train_originals)
+    assert read_cols == [["subcluster_rep_ids", "subcluster_rep_sequences"]]

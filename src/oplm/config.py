@@ -389,7 +389,8 @@ class TrainDatasetEntry:
     name: str
     path: str
     fraction: float
-    sample_members: bool | str = False  # False | True ("uniform") | "uniform" | "subcluster"
+    # False | True ("uniform") | "uniform" | "subcluster" | "subcluster_rep"
+    sample_members: bool | str = False
 
 
 _VALID_SCHEDULE_UNITS = ("steps", "tokens")  # "epochs" deferred (docs/evaluation.md)

@@ -409,9 +409,7 @@ def _write_distill_shard(
 
 
 def test_teacher_logits_ignored_when_disabled(tmp_path: Path) -> None:
-    shard = _write_distill_shard(
-        tmp_path / "s.parquet", [("a", "ACDE", b"\x00" * 160, 50.0, 25.0)]
-    )
+    shard = _write_distill_shard(tmp_path / "s.parquet", [("a", "ACDE", b"\x00" * 160, 50.0, 25.0)])
     ds = ShardedProteinDataset(shard, shuffle_shards=False, shuffle_rows=False)
     row = next(iter(ds))
     assert "teacher_logits" not in row
@@ -497,6 +495,8 @@ def test_mixed_interleaved_distilled_plain_and_sample_members(tmp_path: Path) ->
             {
                 "sequence_id": ["m0"],
                 "sequence": ["ACDE"],
+                "subcluster_rep_ids": [["m0_r0", "m0_r1"]],
+                "subcluster_rep_sequences": [["ACDE", "ACDF"]],
                 "member_ids": [["m0_a", "m0_b"]],
                 "member_sequences": [["ACDE", "ACDF"]],
                 "subcluster_offsets": [[0, 1, 2]],
@@ -520,9 +520,15 @@ def test_mixed_interleaved_distilled_plain_and_sample_members(tmp_path: Path) ->
                 load_teacher_logits=True,
                 min_teacher_neff_sqrt_l=2.0,
             ),
+            ShardedProteinDataset(
+                members_shard,
+                sample_members="subcluster_rep",
+                load_teacher_logits=True,
+                min_teacher_neff_sqrt_l=2.0,
+            ),
         ],
-        [0.25, 0.25, 0.25, 0.25],
-        num_samples=24,
+        [0.2, 0.2, 0.2, 0.2, 0.2],
+        num_samples=30,
         seed=0,
     )
     rows = list(mix)
@@ -531,16 +537,16 @@ def test_mixed_interleaved_distilled_plain_and_sample_members(tmp_path: Path) ->
     assert any(r["teacher_logits"] is None for r in rows)
 
 
-@pytest.mark.parametrize("mode", [True, "uniform", "subcluster"])
-def test_sample_members_with_teacher_logits_column_raises(
-    tmp_path: Path, mode: bool | str
-) -> None:
+@pytest.mark.parametrize("mode", [True, "uniform", "subcluster", "subcluster_rep"])
+def test_sample_members_with_teacher_logits_column_raises(tmp_path: Path, mode: bool | str) -> None:
     shard = tmp_path / "bad.parquet"
     pq.write_table(
         pa.table(
             {
                 "sequence_id": ["m0"],
                 "sequence": ["ACDE"],
+                "subcluster_rep_ids": [["m0_r0"]],
+                "subcluster_rep_sequences": [["ACDE"]],
                 "member_ids": [["m0_a"]],
                 "member_sequences": [["ACDE"]],
                 "subcluster_offsets": [[0, 1]],
@@ -549,7 +555,7 @@ def test_sample_members_with_teacher_logits_column_raises(
         ),
         shard,
     )
-    with pytest.raises(ValueError, match="sample_members"):
+    with pytest.raises(ValueError, match="incompatible with shards containing 'teacher_logits'"):
         ShardedProteinDataset(shard, sample_members=mode, load_teacher_logits=True)
 
 
@@ -609,12 +615,18 @@ def test_dataset_load_teacher_contacts_shared_neff_gate_and_guards(tmp_path: Pat
             {
                 "sequence_id": ["m0"],
                 "sequence": ["ACDEFGHIKL"],
+                "subcluster_rep_ids": [["m0_r0"]],
+                "subcluster_rep_sequences": [["ACDEFGHIKL"]],
                 "member_ids": [["m0_a"]],
                 "member_sequences": [["ACDEFGHIKL"]],
+                "subcluster_offsets": [[0, 1]],
                 "teacher_contacts": pa.array([c0], type=pa.large_binary()),
             }
         ),
         bad_members,
     )
-    with pytest.raises(ValueError, match="sample_members"):
-        ShardedProteinDataset(bad_members, sample_members=True, load_teacher_contacts=True)
+    for mode in (True, "uniform", "subcluster", "subcluster_rep"):
+        with pytest.raises(
+            ValueError, match="incompatible with shards containing 'teacher_contacts'"
+        ):
+            ShardedProteinDataset(bad_members, sample_members=mode, load_teacher_contacts=True)

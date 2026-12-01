@@ -305,12 +305,12 @@ def test_parse_train_sample_members() -> None:
 
 
 def test_parse_train_sample_members_modes() -> None:
-    for mode in ("uniform", "subcluster"):
+    for mode in ("uniform", "subcluster", "subcluster_rep"):
         assert (
             parse_train_configs({"a": {"path": "/a", "sample_members": mode}})[0].sample_members
             == mode
         )
-    for bad in ("yes", 1, None):
+    for bad in ("yes", 1, None, "subcluster_reps"):
         with pytest.raises(ValueError, match="sample_members"):
             parse_train_configs({"a": {"path": "/a", "sample_members": bad}})
 
@@ -326,5 +326,5 @@ def test_fingerprint_ignores_sample_members(tmp_path: Path) -> None:
 
     d = write_sequence_shards(tmp_path, [("a", "AC"), ("b", "AD")], n_shards=1)
     off = train_data_fingerprint({"a": {"path": str(d)}})
-    on = train_data_fingerprint({"a": {"path": str(d), "sample_members": True}})
-    assert on == off
+    for mode in (True, "uniform", "subcluster", "subcluster_rep"):
+        assert train_data_fingerprint({"a": {"path": str(d), "sample_members": mode}}) == off
