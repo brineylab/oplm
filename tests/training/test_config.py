@@ -1070,3 +1070,12 @@ def test_validate_distill_compat_contact_layers_depth() -> None:
         load_config(["train.mixed_precision=fp16", "distill.contact_weight=1.0"])
     cfg_fp16_1d = load_config(["train.mixed_precision=fp16", "distill.contact_weight=0.0"])
     validate_distill_compat(cfg_fp16_1d)
+
+
+def test_gc_collect_every_validation() -> None:
+    assert load_config([]).train.gc_collect_every is None
+    assert load_config(["train.gc_collect_every=500"]).train.gc_collect_every == 500
+    assert TrainConfig(gc_collect_every=500).gc_collect_every == 500
+    for bad in (0, -10, True, False, 1.5):
+        with pytest.raises(ValueError, match="gc_collect_every"):
+            TrainConfig(gc_collect_every=bad)  # type: ignore[arg-type]

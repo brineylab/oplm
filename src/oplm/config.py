@@ -219,6 +219,10 @@ class TrainConfig:
     # <output_dir>/profile/. None disables.
     profile_start: int | None = None
     profile_steps: int = 20
+    # Opt-in rank-synchronized Python cyclic GC cadence (optimizer steps): disables
+    # automatic GC in the training process and runs gc.collect(1) every N steps plus
+    # full gc.collect(2) at eval/checkpoint boundaries and every 10*N steps. None = off.
+    gc_collect_every: int | None = None
 
     def __post_init__(self) -> None:
         """Validate training configuration."""
@@ -306,6 +310,14 @@ class TrainConfig:
             raise ValueError(f"profile_start must be >= 1, got {self.profile_start}")
         if self.profile_steps < 1:
             raise ValueError(f"profile_steps must be >= 1, got {self.profile_steps}")
+        if self.gc_collect_every is not None and (
+            isinstance(self.gc_collect_every, bool)
+            or not isinstance(self.gc_collect_every, int)
+            or self.gc_collect_every <= 0
+        ):
+            raise ValueError(
+                f"gc_collect_every must be an int > 0 when set, got {self.gc_collect_every!r}"
+            )
         if not math.isfinite(self.adamw_lr_mult) or self.adamw_lr_mult <= 0:
             raise ValueError(f"adamw_lr_mult must be finite and > 0, got {self.adamw_lr_mult}")
         for name in ("embedding_weight_decay", "weight_decay_to_init"):
