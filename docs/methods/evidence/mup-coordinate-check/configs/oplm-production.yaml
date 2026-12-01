@@ -1,0 +1,248 @@
+# Production OPLM recipe (src/oplm/configs/model/base.yaml + src/oplm/configs/train/base.yaml)
+# OPLM default model configuration (HuggingFace OplmConfig field names).
+# Authoritative defaults: loaded by oplm.config.load_config. Every OplmConfig
+# option appears here set to its run default, so this file doubles as the
+# reference for what can be overridden (presets/YAML/CLI). Derived fields
+# (head_dim, intermediate_size, rope_dim) are null so they resolve from the
+# source dimensions unless explicitly overridden.
+model:
+  # Core dimensions (~400M parameters)
+  vocab_size: 33
+  hidden_size: 1024
+  num_hidden_layers: 32
+  num_attention_heads: 16
+  head_dim: null # null -> hidden_size / num_attention_heads
+  intermediate_size: null # null -> round_up(8/3 * hidden_size, 256) (4x for relu2)
+  max_position_embeddings: 1024
+
+  # Shared transformer recurrence (physical layers are stored only once)
+  num_loops: 1 # total executions of each selected layer, including the first
+  loop_strategy: stack # stack | interleave
+  loop_start: 0 # zero-based, inclusive
+  loop_end: null # zero-based, exclusive; null -> num_hidden_layers
+  loop_input_injection: none # none | concat_proj | decayed | orthogonal (stack + num_loops >= 2)
+  loop_gate: none # none | scalar | channel (per-cycle residual gate on passes k >= 1)
+  loop_gate_init: 1.0 # initial gate value (0.0 gives exact identity warm start on passes k >= 1)
+  loop_untie_norms: false # untie block pre/post norms and value_residual_lambda per core pass
+  loop_step_conditioning: none # none | sinusoidal (zero-init residual FiLM at core entry)
+
+  # Positional encoding (full RoPE by default: rope_dim resolves to head_dim)
+  rope_theta: 10000.0
+  rope_dim: null # null -> head_dim (and forces nope_dim to 0); rope_dim + nope_dim must equal head_dim
+  nope_dim: 0
+
+  # Normalization
+  norm_type: layernorm # layernorm | rmsnorm
+  norm_eps: 1.0e-6
+  norm_strategy: sandwich # pre | sandwich | hybrid | post_sdpa
+  qk_norm: true
+  qk_norm_mode: channel # channel (per-head LayerNorm/RMSNorm + 1/sqrt(d) scale) | l2 (L2-normalize + learned per-head scale) | full (ESM-C: one bias-free norm over all heads)
+  qk_norm_l2_scale_init: null # l2 mode only; per-head scale init (null -> sqrt(head_dim)); positive if set
+  post_embed_norm: false
+  mask_dropout: false # zero <mask> embeddings and rescale by expected/observed mask ratio
+  mask_dropout_reference_ratio: 0.12 # expected fraction of real tokens that are <mask> (mask_prob * mask_token_prob); in [0, 1)
+  residual_scaling: sqrt_num_layers # sqrt_num_layers (1/sqrt(L)) | esmc (1/sqrt(L/36)) | none
+  residual_gate: none # none | scalar | channel (learnable multiplicative refinement on residual writes); channel duplicates the sandwich post-norm gain, so production drops it
+  residual_gate_init: 1.0 # initial value for residual gate parameters
+  attn_output_gate: sigmoid # none | sigmoid | silu (post-SDPA G1 output gate, arXiv:2505.06708)
+  value_residual: learnable # none | fixed | learnable (ResFormer value residual, arXiv:2410.17897)
+  value_residual_lambda_init: 0.5 # constant lambda (fixed) or init (learnable); layers > 0 only
+  init_scale_output_projections: true
+
+  # Feed-forward
+  ffn_activation: swiglu # swiglu | geglu (gated, 3 proj) | relu2 (non-gated squared-ReLU, 2 proj)
+  ffn_bias: false
+
+  # Dropout
+  attention_dropout: 0.0
+  hidden_dropout: 0.0
+
+  # Attention kernel for packed batches (data.pack_sequences): sdpa (dense block-diagonal mask,
+  # cost grows with row width) | flex (FlexAttention block mask, skips blocks between sequences)
+  packed_attention: sdpa
+
+  # Embeddings / head
+  tie_word_embeddings: false
+  mlm_head_activation: gelu # gelu | silu | relu
+
+  # Classification head (sequence-classification fine-tuning only; inert for MLM training)
+  num_labels: 2
+  classifier_pool: mean # mean | cls (sequence-level pooling)
+  classifier_dropout: 0.0
+  pre_head_norm: false # apply a norm before the classification head
+
+  # Canon depthwise convolution (on by default: all four positions, k=7)
+  canon_enabled: true
+  canon_residual: true # residual Canon updates by default
+  canon_positions: [A, B, C, D] # subset of {A, B, C, D}
+  # int (broadcast to every layer) | per-layer list[int] (length num_hidden_layers)
+  # | {schedule: linear, min: N, max: M} | {schedule: constant, value: N}; entries >= 2
+  canon_kernel_sizes: 7
+  canon_activation: none # none | silu | gelu
+
+  # μP (maximal update parametrization) — LR transfer across width, ON by default.
+  # train.lr is the μP base LR and transfers across width automatically (no manual
+  # retune per size). At this default hidden_size (1024) over mup_base_width (768),
+  # m = 4/3, so μP actively scales init/LR. The ESM-C comparison recipe
+  # (configs/train/esm-c.yaml) carries its own μP set. See docs/mup-lr.md, "Recipe".
+  # (The bare OplmConfig() dataclass default is mup_enable=false.)
+  # base_width, output_mult, and train.{lr, mup_depth_lr_exponent, adamw_lr_mult,
+  # weight_decay_to_init} are one tuned set (μP refresh, Oct 2026: 170M proxy at
+  # 4M tokens/step, confirmed at 800M) — do not change one without re-validating
+  # the others.
+  mup_enable: true
+  mup_base_width: 768 # hidden_size of the proxy/base model where the width multiplier m = 1
+  mup_output_mult: 1.0 # tunable O(1) readout (output-logit) multiplier
+
+  # Init / checkpointing
+  initializer_range: 0.02
+  gradient_checkpointing: false
+  # full      -> recompute the entire block on backward (max memory savings, ~+30% compute)
+  # selective -> keep matmul/SDPA outputs resident, recompute only cheap ops
+  #              (less memory savings, much less extra compute). Inert unless
+  #              gradient_checkpointing is true. On multi-GPU + train.compile the
+  #              trainer auto-disables DDPOptimizer so SAC isn't collapsed to full
+  #              recompute (see docs/training.md, "What a training step does").
+  gradient_checkpointing_mode: full # full | selective
+
+  # Special token ids (must match the tokenizer; see docs/data.md, Tokenizer)
+  pad_token_id: 1
+  bos_token_id: 0
+  eos_token_id: 2
+  unk_token_id: 3
+  mask_token_id: 32
+
+# OPLM default training configuration — loaded by oplm.config.load_config.
+# These are OPLM's opinionated *production* defaults: μP + Muon, with `lr` as the
+# μP base LR (see docs/mup-lr.md). They intentionally differ from the conservative
+# oplm.config.TrainConfig dataclass fallbacks (adamw / lr 1e-4 / match_rms_adamw),
+# which back bare TrainConfig() / direct construction. tests/training/test_config.py
+# checks every key here is a real TrainConfig field (typo guard), not value-equality.
+# Every user-settable TrainConfig option appears here set to its default; the one
+# omission is `config_path`, which is provenance populated by load_config, not a knob.
+train:
+  # Duration
+  max_steps: 50_000
+  max_epochs: null
+
+  # Batch
+  batch_size: 32
+  gradient_accumulation_steps: 1
+  # Token mode: set both (global tokens per optimizer step; per-process micro-batch tokens,
+  # a multiple of model.max_position_embeddings). Needs data.pack_sequences: true.
+  tokens_per_step: null
+  batch_tokens: null
+
+  # Optimizer — μP + Muon is the default recipe (configs/train/esm-c.yaml is the AdamW comparison).
+  optimizer: muon             # adamw | muon
+  # μP base learning rate. With μP on (the default; model.mup_enable), this value
+  # transfers across model width automatically — do NOT retune it per preset/size.
+  # Tuned at mup_base_width=768 (Muon, adjust_lr_fn=original) by the μP refresh funnel
+  # in docs/mup-lr.md, "Commands" (Oct 2026), at 4M tokens/step (tokens_per_step
+  # 4194304, packed, context 2048) and ranked after an LR decay; confirmed at 800M.
+  # LR depends on batch size: retune if you train at a very different batch.
+  lr: 0.0063
+  min_lr: 0.0
+  weight_decay: 0.01
+  adam_beta1: 0.9
+  adam_beta2: 0.98
+  adam_eps: 1.0e-8
+  # μP + Muon REQUIRES "original" (aspect-ratio-only, ~constant across width so the
+  # base LR transfers). "match_rms_adamw" scales like √width and does NOT transfer;
+  # build_optimizers raises if it is left on with μP + Muon.
+  muon_adjust_lr_fn: original          # match_rms_adamw | original
+  muon_momentum: 0.95
+  muon_nesterov: true
+  muon_ns_steps: 5
+  # Empirical repeated-block LR correction for the production scaling ray:
+  # hidden LR × (reference_layers / L) ** exponent. 0.5 is derived from the
+  # α=1/√L residual scaling and verified on the sweep's fixed-width depth ray;
+  # it is exactly 1.0 at the 24-layer (170M anchor) reference depth.
+  mup_depth_lr_exponent: 0.5
+  mup_depth_reference_layers: 24
+  # Multiplier on the AdamW-side LR only (embeddings, head, norms, biases, gates,
+  # Canon kernels). Muon matrices are untouched. 1.0 = AdamW groups inherit `lr`.
+  adamw_lr_mult: 0.333
+  # Decoupled decay for what weight_decay skips (0 = off): the token embedding toward 0, and
+  # norm gains / residual gates / biases toward their initial values. See docs/training.md, "Optimizer and schedule".
+  # 0.1 bounds the sandwich post-norm gains (they otherwise drift upward without limit,
+  # so the top layers swamp the stream on long runs) at no measurable loss cost.
+  embedding_weight_decay: 0.01
+  weight_decay_to_init: 0.1
+  max_grad_norm: 1.0
+
+  # Scheduler
+  scheduler: warmup_linear    # warmup_linear | warmup_cosine | wsd_linear | wsd_cosine | wsd_sqrt
+  warmup_steps: 5_000
+  stable_steps: 0             # WSD plateau length (WSD schedules only)
+
+  # Logging
+  log_every: 10
+  # Default eval cadence for datasets that omit `every`: {steps: N} | {tokens: N}.
+  # Left null so an override replaces it cleanly (a non-null dict would deep-merge
+  # and collide on the unit key); null resolves to {steps: 10_000} in the Evaluator.
+  eval_every: null
+  wandb_project: oplm
+  wandb_run_name: null
+  wandb_enabled: true
+
+  # Checkpointing
+  save_every: 10_000
+  save_total_limit: 3
+  save_final: true            # write a final checkpoint on completion (skips if last step already saved)
+  # Also checkpoint every N wall-clock minutes, in addition to (not instead of)
+  # the save_every step cadence; null disables the timer, > 0 if set.
+  save_every_minutes: null
+  # Retain (exempt from save_total_limit rotation) every checkpoint whose step is
+  # a multiple of N; null disables the exemption, > 0 if set.
+  keep_every_n_steps: null
+  # Retain a checkpoint at least every N wall-clock hours after the previous
+  # permanent one; null disables the exemption, > 0 if set.
+  keep_every_n_hours: null
+  init_from: null             # local HF export or checkpoint root; weights only, fresh stage
+  resume_from: null           # path to a checkpoint to resume from
+  # Branch off a checkpoint: full state (model, optimizer, counters, data position)
+  # like resume_from, but LR / weight decay / schedule come from THIS config.
+  # Needs a fresh output_dir; see docs/training.md, "Branching a decay off a checkpoint".
+  branch_from: null
+  # Automatically resume from the newest committed checkpoint under output_dir at
+  # trainer start, without an explicit resume_from (long Slurm runs set this true).
+  auto_resume: false
+  # On resume, also restore the data-loader position (sampler/shard offsets) so
+  # training continues from the same data point instead of restarting the stream.
+  resume_data_position: true
+  # Optional remote URI (e.g. s3://bucket/prefix) that committed checkpoints are
+  # additionally synced to; null disables remote sync. s3:// needs the `s3` extra.
+  remote_checkpoint_uri: null
+
+  # Exponential moving average of the trainable weights, updated once per optimizer
+  # step; null disables it. Fold stages use 0.999. Adds ema.pt + hf_ema/ to checkpoints.
+  ema_decay: null
+
+  # Infrastructure
+  seed: 42
+  output_dir: outputs
+  # ddp  — one full model replica per rank (default).
+  # hsdp — FSDP2 over a 2-D mesh (shard within a node, replicate across nodes);
+  #        required before ~24B, needs world size > 1, and is currently
+  #        incompatible with configured data.eval (see docs/training.md, "Fault tolerance").
+  parallelism: ddp            # ddp | hsdp
+  # Process-group timeout (minutes); longer tolerates slow checkpoint writes or
+  # requeue delays without a collective abort. Must be > 0.
+  dist_timeout_minutes: 15
+  mixed_precision: bf16       # bf16 | fp16 | no
+  compile: false
+  compile_mode: default       # default | reduce-overhead | max-autotune
+  compile_dynamic: true   # true | false | null(auto) — torch.compile dynamic flag
+  throughput_warmup_steps: 50
+  peak_tflops: null   # set device peak (TFLOPs) to log MFU
+
+  # Training-stability diagnostics (see docs/mup-lr.md, "Stability diagnostics").
+  # When true, logs the pre-clip global grad norm every training log and runs an
+  # eager diagnostic probe forward (per-depth residual RMS, logit RMS, attention
+  # entropy under diag/*) every stability_probe_every log emissions.
+  stability_diagnostics: false
+  stability_probe_every: 25   # probe cadence in log emissions; 0 logs only the grad norm
+  # Every N optimizer steps log per-group weight RMS and update/weight RMS ratio
+  # under diag/* (0 = off; use a multiple of log_every; ddp only).
+  weight_diag_every: 0

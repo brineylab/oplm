@@ -116,8 +116,10 @@ is frozen at `1/√L` (`model.residual_scaling=sqrt_num_layers`). Summing per-bl
 pins `e = 0.5`. `e = 0` under-corrects (updates grow like `√L`) and `e = 1` over-corrects (they
 shrink like `1/√L`). CompleteP's depth-flat LR belongs to its `1/L` branch multiplier and doesn't
 carry over to a `1/√L` branch. Sandwich norm and Muon both weaken the clean derivation, so it is
-checked empirically: the 800M confirmation (40 layers against the proxy's 24) runs with the
-correction on.
+checked empirically: the fixed-width depth coordinate check (`L = 16 → 80`, see
+[mup-coordinate-check](methods/evidence/mup-coordinate-check/README.md)) shows `e = 0.5` keeps
+residual-stream delta growth much flatter than `e = 0`, and the 800M confirmation (40 layers
+against the proxy's 24) runs with the correction on.
 
 ### Multipliers across the presets
 
@@ -193,8 +195,8 @@ multiplier, seed and depth exponent, a `wsd_linear` schedule with
 
 ### Run the coordinate check
 
-Run the μP gate, its non-μP control, and the preset ray before any sweep, and again after any
-change to init, forward multipliers or optimizer grouping:
+Run the μP width gate, its non-μP control, the preset ray, and the depth gate before any sweep,
+and again after any change to init, forward multipliers or optimizer grouping:
 
 ```bash
 CONFIG=$HOME/oplm-sweep/sweep.yaml
@@ -206,10 +208,15 @@ oplm sweep coord-check --config $CONFIG --no-mup \
   --scaling width --widths 384,768,1536 --depth 24 --base-width 768 --out $SWEEP/coord-width-control
 oplm sweep coord-check --config $CONFIG \
   --scaling preset_ray --widths 512,768,1024,1280 --base-width 768 --out $SWEEP/coord-ray
+oplm sweep coord-check --config $CONFIG \
+  --scaling depth --widths 768 --depths 16,24,40,80 --base-width 768 --out $SWEEP/coord-depth
 ```
 
-Each run writes `coord_check_{scaling}_{optimizer}_{mup|nomup}.{csv,png}` into `--out` and prints a
-per-module RMS-growth table with a verdict. Reading it is under
+The command inherits `train.optimizer`, `train.lr`, `train.adamw_lr_mult`,
+`train.mup_depth_lr_exponent`, `train.mup_depth_reference_layers`, and `model.mup_output_mult`
+from `--config` (zeroing weight decay to isolate gradient-update scaling). Each run writes
+`coord_check_{scaling}_{optimizer}_{mup|nomup}[_e<exp>].{csv,png}` into `--out` and prints a
+per-module delta/update scaling table with a two-sided oracle verdict. Reading it is under
 [Coordinate check](#coordinate-check).
 
 ### Smoke, coarse and refine at 170M
@@ -327,10 +334,11 @@ before committing an allocation; it is mutually exclusive with `--submit`.
 
 ## ESM-C funnel
 
-The ESM-C comparison model (`src/oplm/configs/train/esm-c.yaml`) gets its own run of the same
-funnel, in AdamW-only μP mode. Its `train.lr` and `model.mup_output_mult` are placeholders until
-this campaign fills them in. An OPLM result can't be reused: the optimizer, the norms, the residual
-scaling and the FFN all differ, and an AdamW base LR isn't on the same scale as a Muon one.
+The ESM-C comparison model (`src/oplm/configs/train/esm-c.yaml`) runs the same funnel in
+AdamW-only μP mode. Its `train.lr` (`0.0008`) and `model.mup_output_mult` (`0.5`) hold the
+24k-step winners from the `oplm-mup-esmc-4M` campaign. An OPLM result can't be reused: the
+optimizer, the norms, the residual scaling and the FFN all differ, and an AdamW base LR isn't on
+the same scale as a Muon one.
 
 Run every phase as in [Commands](#commands), with these differences.
 
@@ -359,15 +367,15 @@ SWEEP=$HOME/oplm-sweep/sweeps-esmc
 
 ### ESM-C coordinate check
 
-`coord-check` takes the optimizer from `--optimizer` (default `muon`), not from the config, so pass
-`--optimizer adamw` to every run:
+`coord-check` inherits `train.optimizer` (`adamw`), `train.lr` (`0.0008`), and
+`model.mup_output_mult` (`0.5`) from `--config` automatically:
 
 ```bash
-oplm sweep coord-check --config $CONFIG --optimizer adamw \
+oplm sweep coord-check --config $CONFIG \
   --scaling width --widths 384,768,1536 --depth 24 --base-width 768 --out $SWEEP/coord-width
-oplm sweep coord-check --config $CONFIG --optimizer adamw --no-mup \
+oplm sweep coord-check --config $CONFIG --no-mup \
   --scaling width --widths 384,768,1536 --depth 24 --base-width 768 --out $SWEEP/coord-width-control
-oplm sweep coord-check --config $CONFIG --optimizer adamw \
+oplm sweep coord-check --config $CONFIG \
   --scaling preset_ray --widths 512,768,1024,1280 --base-width 768 --out $SWEEP/coord-ray
 ```
 
@@ -393,9 +401,8 @@ constant times `1/√L`, so the derivation in [Depth correction](#depth-correcti
 
 ### Where the ESM-C result goes
 
-Write the winning `train.lr` and `model.mup_output_mult` into `src/oplm/configs/train/esm-c.yaml`
-and drop their `PLACEHOLDER` comments. Leave `base.yaml` and `configs/scaling.yaml` alone; they
-hold the OPLM recipe.
+Write the winning `train.lr` and `model.mup_output_mult` into `src/oplm/configs/train/esm-c.yaml`.
+Leave `base.yaml` and `configs/scaling.yaml` alone; they hold the OPLM recipe.
 
 Like the OPLM value, the ESM-C winner is a 24k-horizon LR. The OPLM LR-vs-length trend
 ([LR vs training length](#lr-vs-training-length)) was measured with Muon, so it isn't known
@@ -405,17 +412,24 @@ whether AdamW's best LR falls at the same rate.
 
 ### Coordinate check
 
-The coordinate check is the correctness gate for the μP implementation. The oracle is one-sided:
+The coordinate check is the correctness gate for the μP implementation. It records total
+activation RMS (`||h_t||`), activation delta RMS (`delta_rms = ||h_t - h_0||`), and own-parameter
+update RMS (`update_rms = ||ΔW x_0||`) across every `nn.Linear`, `nn.Embedding`, `CanonConv`,
+`OplmBlock`, and `final_norm` (plus its pre-norm residual stream `oplm.backbone.residual_final`).
 
-- With μP on, **no module's RMS grows with width**. Small non-systematic wobble is fine. The
-  command prints `μP oracle holds` when the worst module grows at most 2× across the width range,
-  and `μP oracle FAIL` otherwise.
+The oracle is **two-sided** at the final step (`t = steps ≥ 1`):
+
+- In `width` mode with μP on, every module's `delta_rms` and (for parameterized modules)
+  `update_rms` must be non-zero and stay within `[0.5×, 2.0×]` across the width range — catching
+  exploding updates (such as `muon_adjust_lr_fn=match_rms_adamw`), vanishing updates, and frozen
+  models alike. The command prints `μP oracle holds` when all checked modules pass and
+  `μP oracle FAIL` otherwise.
 - The `--no-mup` control must visibly fan out with width.
-- The readout (`lm_head.decoder`) may shrink at init (its logits are `Θ(1/√m)` by design). The
-  growth table is taken at the final step, so step 0 is already excluded.
+- In `depth` and `preset_ray` modes, per-block `update_rms` scales intentionally with
+  `(L_ref / L)^e`, so the oracle gates end-to-end feature deltas (`embed_tokens`, `layers.*`,
+  `residual_final`, `final_norm`, `lm_head.dense`, `lm_head.decoder`) within `[0.5×, 2.0×]` while
+  still printing per-block `update_rms` ratios for inspection.
 - Attention pre-softmax logits live inside SDPA and aren't hooked.
-- `preset_ray` co-scales depth with width. It is an empirical check of combined width and depth
-  behaviour, not a substitute for the fixed-depth width gate.
 
 ### Refresh reference results
 

@@ -31,9 +31,10 @@ PRESET_ASPECT_RATIO = 32
 
 
 class Scaling(StrEnum):
-    """How the per-width geometry is built."""
+    """How the per-width or per-depth geometry is built."""
 
     width = "width"  # μP gate: vary hidden_size only, depth fixed
+    depth = "depth"  # depth-μP gate: vary num_hidden_layers only, width fixed
     preset_ray = "preset_ray"  # vary hidden_size AND depth at the preset ratio
 
 
@@ -80,6 +81,20 @@ def parse_widths(raw: str) -> list[int]:
             f"each width must be a positive multiple of head_dim={HEAD_DIM}; got {bad}"
         )
     return widths
+
+
+def parse_depths(raw: str) -> list[int]:
+    """Parse a comma-separated layer-count list and validate positivity."""
+    try:
+        depths = [int(tok) for tok in raw.split(",") if tok.strip()]
+    except ValueError as exc:
+        raise typer.BadParameter(f"depths must be comma-separated ints, got {raw!r}") from exc
+    if not depths:
+        raise typer.BadParameter("depths must list at least one layer count")
+    bad = [d for d in depths if d < 1]
+    if bad:
+        raise typer.BadParameter(f"each depth must be a positive integer; got {bad}")
+    return depths
 
 
 def parse_floats(raw: str, *, name: str) -> list[float]:

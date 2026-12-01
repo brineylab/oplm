@@ -19,12 +19,16 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import re
+from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from oplm.training.callbacks import TrainerCallback
 
@@ -35,15 +39,19 @@ if TYPE_CHECKING:
 
     import pandas as pd
 
+    from oplm.config import TrainConfig
     from oplm.model.configuration_oplm import OplmConfig
     from oplm.training.trainer import Trainer
 
 __all__ = [
+    "CoordCheckRow",
+    "CoordCheckSummary",
     "StabilityDiagnosticsCallback",
     "SweepMetricsCallback",
     "coord_check",
     "mup_fanin_mult",
     "mup_lr_multiplier",
+    "summarize_coord_check",
 ]
 
 # Parameter-name suffixes that identify μP readouts (width-independent LR, ×1):
@@ -113,26 +121,267 @@ def mup_lr_multiplier(name: str, param: torch.Tensor, config: OplmConfig) -> flo
 # Coordinate check
 # ----------------------------------------------------------------------------
 
+_RESIDUAL_FINAL_NAME = "oplm.backbone.residual_final"
+_DEPTH_CHECKED_MODULES = frozenset(
+    {
+        "oplm.backbone.embed_tokens.embed_tokens",
+        "oplm.backbone.layers.*",
+        _RESIDUAL_FINAL_NAME,
+        "oplm.backbone.final_norm",
+        "lm_head.dense",
+        "lm_head.decoder",
+    }
+)
 
-def _make_rms_hook(
-    width: int,
-    names: dict[nn.Module, str],
-    records: list[dict[str, object]],
-    step_ref: dict[str, int],
-) -> Callable[[nn.Module, object, object], None]:
-    """Build a forward hook recording a module's output RMS into ``records``.
 
-    ``step_ref["t"]`` is read at call time so one hook serves every step; only
-    plain-tensor outputs are recorded (tuple-returning modules are skipped).
-    """
+@dataclass(frozen=True)
+class CoordCheckRow:
+    """One collapsed module type's scaling across the swept width or depth range."""
 
-    def hook(module: nn.Module, _inputs: object, output: object) -> None:
-        if not isinstance(output, torch.Tensor):
-            return
-        rms = output.detach().float().pow(2).mean().sqrt().item()
-        records.append({"width": width, "module": names[module], "step": step_ref["t"], "rms": rms})
+    module: str
+    rms_lo: float
+    rms_hi: float
+    rms_ratio: float
+    delta_lo: float
+    delta_hi: float
+    delta_ratio: float
+    update_lo: float | None
+    update_hi: float | None
+    update_ratio: float | None
+    checked: bool
+    flagged: bool
 
-    return hook
+
+@dataclass(frozen=True)
+class CoordCheckSummary:
+    """Two-sided coordinate-check oracle verdict and per-module ratios."""
+
+    scaling: str
+    axis: str
+    lo: int
+    hi: int
+    growth_flag: float
+    rows: list[CoordCheckRow]
+    failures: list[str]
+    passed: bool
+
+
+def _collapse_layer_name(name: str) -> str:
+    return re.sub(r"layers\.\d+", "layers.*", name)
+
+
+def _tensor_rms(t: torch.Tensor) -> float:
+    return float(t.pow(2).mean().sqrt().item())
+
+
+def _safe_ratio(lo: float, hi: float) -> float:
+    if lo <= 0.0 and hi <= 0.0:
+        return 0.0
+    if lo <= 0.0:
+        return float("inf")
+    return hi / lo
+
+
+def _deviation_from_unity(ratio: float) -> float:
+    if not math.isfinite(ratio) or ratio <= 0.0:
+        return float("inf")
+    return max(ratio, 1.0 / ratio)
+
+
+def _resolve_coord_train_cfg(
+    train_cfg: TrainConfig | None,
+    *,
+    optimizer: str | None,
+    lr: float | None,
+    steps: int,
+) -> TrainConfig:
+    from oplm.config import TrainConfig
+
+    if train_cfg is None:
+        resolved_opt = optimizer or "muon"
+        resolved_lr = 1e-2 if lr is None else lr
+        return TrainConfig(
+            optimizer=resolved_opt,
+            lr=resolved_lr,
+            weight_decay=0.0,
+            embedding_weight_decay=0.0,
+            weight_decay_to_init=0.0,
+            warmup_steps=0,
+            max_steps=steps,
+            muon_adjust_lr_fn="original",
+            wandb_enabled=False,
+        )
+    return replace(
+        train_cfg,
+        optimizer=optimizer if optimizer is not None else train_cfg.optimizer,
+        lr=lr if lr is not None else train_cfg.lr,
+        weight_decay=0.0,
+        embedding_weight_decay=0.0,
+        weight_decay_to_init=0.0,
+        warmup_steps=0,
+        max_steps=steps,
+        wandb_enabled=False,
+    )
+
+
+def _compute_own_update_rms(
+    module: nn.Module,
+    name: str,
+    x0_entry: tuple[torch.Tensor, ...],
+    w0: dict[str, torch.Tensor],
+    delta_rms: float,
+) -> float:
+    """Compute a module's own-parameter update RMS on its ``t=0`` input (``||ΔW x_0||``)."""
+    from oplm.model.conv import CanonConv, canon_conv_reference
+
+    if isinstance(module, nn.Linear):
+        dw = module.weight.detach().float().cpu() - w0[f"{name}.weight"]
+        db = (
+            module.bias.detach().float().cpu() - w0[f"{name}.bias"]
+            if module.bias is not None
+            else None
+        )
+        return _tensor_rms(F.linear(x0_entry[0], dw, db))
+    if isinstance(module, nn.Embedding):
+        return delta_rms
+    if isinstance(module, CanonConv):
+        dw = (module.conv.weight.detach().float().cpu() - w0[f"{name}.conv.weight"]).squeeze(1)
+        x0 = x0_entry[0]
+        mask0 = x0_entry[1]
+        seg0 = x0_entry[2] if len(x0_entry) > 2 else None
+        dy = canon_conv_reference(x0, dw, mask0, seg0, torch.float32, False)
+        return _tensor_rms(dy)
+    return float("nan")
+
+
+def _run_coord_point(
+    model_cfg: OplmConfig,
+    train_cfg: TrainConfig,
+    batch_on_device: dict[str, torch.Tensor],
+    *,
+    steps: int,
+    seed: int,
+    device: torch.device,
+) -> list[dict[str, object]]:
+    """Run one width/depth point of :func:`coord_check` and return its tidy records."""
+    from oplm.model import OplmForMaskedLM
+    from oplm.model.conv import CanonConv
+    from oplm.model.transformer import OplmBlock
+    from oplm.training.optim import build_optimizers
+
+    torch.manual_seed(seed)
+    width = int(model_cfg.hidden_size)
+    depth = int(model_cfg.num_hidden_layers)
+    model = OplmForMaskedLM(model_cfg).to(device)
+    model.train()
+
+    optimizers = build_optimizers(model, train_cfg)
+    w0 = {n: p.detach().float().cpu().clone() for n, p in model.named_parameters()}
+    names = {mod: name for name, mod in model.named_modules()}
+    final_norm = model.oplm.backbone.final_norm
+
+    records: list[dict[str, object]] = []
+    h0_map: dict[tuple[str, int], torch.Tensor] = {}
+    x0_map: dict[tuple[str, int], tuple[torch.Tensor, ...]] = {}
+    step_ref = {"t": 0}
+    call_counts: dict[str, int] = {}
+
+    def _record_activation(
+        mod_name: str,
+        tensor: torch.Tensor,
+        mod: nn.Module | None,
+        args: tuple[object, ...],
+        kwargs: dict[str, object],
+    ) -> None:
+        t = step_ref["t"]
+        idx = call_counts.get(mod_name, 0)
+        call_counts[mod_name] = idx + 1
+        key = (mod_name, idx)
+
+        x_cpu = tensor.detach().float().cpu()
+        rms = _tensor_rms(x_cpu)
+        is_param_mod = isinstance(mod, (nn.Linear, nn.Embedding, CanonConv))
+        if t == 0:
+            h0_map[key] = x_cpu
+            if isinstance(mod, nn.Linear) and args and isinstance(args[0], torch.Tensor):
+                x0_map[key] = (args[0].detach().float().cpu(),)
+            elif isinstance(mod, CanonConv) and args and isinstance(args[0], torch.Tensor):
+                mask_arg = args[1] if len(args) > 1 else kwargs.get("attention_mask")
+                seg_arg = args[2] if len(args) > 2 else kwargs.get("segment_ids")
+                assert isinstance(mask_arg, torch.Tensor)
+                entry: tuple[torch.Tensor, ...] = (
+                    args[0].detach().float().cpu(),
+                    mask_arg.detach().cpu(),
+                )
+                if isinstance(seg_arg, torch.Tensor):
+                    entry = (*entry, seg_arg.detach().cpu())
+                x0_map[key] = entry
+            delta_rms = 0.0
+            update_rms = 0.0 if is_param_mod else float("nan")
+        else:
+            delta_rms = _tensor_rms(x_cpu - h0_map[key])
+            if mod is not None and is_param_mod:
+                update_rms = _compute_own_update_rms(
+                    mod, mod_name, x0_map.get(key, ()), w0, delta_rms
+                )
+            else:
+                update_rms = float("nan")
+
+        records.append(
+            {
+                "width": width,
+                "depth": depth,
+                "module": mod_name,
+                "step": t,
+                "rms": rms,
+                "delta_rms": delta_rms,
+                "update_rms": update_rms,
+            }
+        )
+
+    def _make_hook(
+        is_final_norm: bool,
+    ) -> Callable[[nn.Module, tuple[object, ...], dict[str, object], object], None]:
+        def hook(
+            mod: nn.Module,
+            args: tuple[object, ...],
+            kwargs: dict[str, object],
+            output: object,
+        ) -> None:
+            if is_final_norm and args and isinstance(args[0], torch.Tensor):
+                _record_activation(_RESIDUAL_FINAL_NAME, args[0], None, (), {})
+            tensor = output[0] if isinstance(output, tuple) and output else output
+            if not isinstance(tensor, torch.Tensor):
+                return
+            _record_activation(names[mod], tensor, mod, args, kwargs)
+
+        return hook
+
+    handles = []
+    for mod in model.modules():
+        if mod is final_norm:
+            handles.append(mod.register_forward_hook(_make_hook(True), with_kwargs=True))
+        elif isinstance(mod, (nn.Linear, nn.Embedding, CanonConv, OplmBlock)):
+            handles.append(mod.register_forward_hook(_make_hook(False), with_kwargs=True))
+
+    try:
+        for t in range(steps + 1):
+            step_ref["t"] = t
+            call_counts.clear()
+            outputs = model(**batch_on_device)
+            if t == steps:
+                break
+            if outputs.loss is None:
+                raise ValueError("coord_check requires a batch with 'labels' to compute a loss")
+            outputs.loss.backward()
+            for opt in optimizers:
+                opt.step()
+            model.zero_grad(set_to_none=True)
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    return records
 
 
 def coord_check(
@@ -141,106 +390,224 @@ def coord_check(
     batch: Mapping[str, torch.Tensor],
     *,
     steps: int = 3,
-    optimizer: str = "muon",
+    optimizer: str | None = None,
     seed: int = 0,
-    lr: float = 1e-2,
+    lr: float | None = None,
     scaling: str = "width",
     device: torch.device | str | None = None,
+    train_cfg: TrainConfig | None = None,
+    depths: Sequence[int] | None = None,
 ) -> pd.DataFrame:
-    """Run a μP coordinate check: per-activation RMS vs width across train steps.
+    """Run a μP coordinate check: activation RMS, activation delta, and own-update RMS.
 
-    For each width, build a model via ``build_cfg_fn(width)``, attach forward
-    hooks on every ``nn.Linear``/``nn.Embedding`` submodule, run ``steps``
-    optimizer steps on the fixed ``batch`` (which must carry ``labels``), and
-    record each submodule's output RMS (``x.pow(2).mean().sqrt()``) at steps
-    ``t = 0..steps``. ``t=0`` is the pre-step init state and is kept so the
-    oracle can exclude it for the readout (allowed to shrink ``Θ(1/√m)`` at init).
+    For each swept width (or depth when ``scaling="depth"``), builds an
+    :class:`~oplm.model.OplmForMaskedLM`, hooks every ``nn.Linear``, ``nn.Embedding``,
+    :class:`~oplm.model.conv.CanonConv`, :class:`~oplm.model.transformer.OplmBlock`, and the
+    backbone's ``final_norm`` (recording both its pre-norm input as
+    ``oplm.backbone.residual_final`` and its normalized output), runs ``steps`` optimizer steps
+    on the fixed ``batch``, and records at ``t = 0..steps``:
 
-    The pass/fail oracle is **one-sided**: with μP on, no module's RMS should grow
-    with width; the ``--no-mup`` control fans out. See ``docs/mup-lr.md``
-    ("Coordinate check") and ``oplm sweep coord-check``.
+    * ``rms``: total output RMS ``||h_t||``;
+    * ``delta_rms``: activation delta RMS ``||h_t - h_0||`` (``0.0`` at ``t=0``);
+    * ``update_rms``: own-parameter update RMS ``||ΔW x_0||`` for parameterized modules
+      (``nn.Linear``, ``nn.Embedding``, ``CanonConv``), ``NaN`` for composite containers.
+
+    When ``train_cfg`` is supplied, optimizer hyperparameters — including
+    ``mup_depth_lr_exponent``, ``mup_depth_reference_layers``, ``adamw_lr_mult``, ``optimizer``,
+    and ``lr`` (unless explicitly overridden) — are preserved, with weight decay zeroed to
+    isolate pure gradient-update scaling.
 
     Args:
-        build_cfg_fn: Maps a hidden width to a fully-formed ``OplmConfig``. The
-            caller bakes in depth, μP settings, and ``head_dim`` — and, for the
-            preset-ray mode, the depth-vs-width relationship.
-        widths: Hidden sizes to sweep.
-        batch: A fixed input batch (``input_ids``/``attention_mask``/``labels``),
-            reused at every width and step.
-        steps: Number of optimizer steps (and ``steps + 1`` forwards).
-        optimizer: ``"muon"`` (uses the μP-correct ``adjust_lr_fn="original"``) or
-            ``"adamw"``.
-        seed: Re-seeded before each width so init is comparable across widths.
-        lr: Base learning rate for the throwaway sweep optimizer.
-        scaling: ``"width"`` (the μP gate: width varies, depth fixed) or
-            ``"preset_ray"`` (width+depth co-scaled). Recorded in ``df.attrs``; the
-            actual config geometry is owned by ``build_cfg_fn``.
-        device: Where to run; defaults to CPU.
+        build_cfg_fn: Maps each swept width (or depth when ``scaling="depth"``) to an
+            :class:`~oplm.model.OplmConfig`.
+        widths: Hidden sizes to sweep (ignored when ``scaling="depth"``).
+        batch: Fixed input batch (``input_ids``/``attention_mask``/``labels``).
+        steps: Number of optimizer steps (``steps + 1`` forwards).
+        optimizer: Optional override for ``"muon"`` or ``"adamw"``.
+        seed: Re-seeded before each sweep point so initialization is comparable.
+        lr: Optional override for the base learning rate.
+        scaling: ``"width"`` (μP gate), ``"depth"`` (depth-μP gate), or ``"preset_ray"``.
+        device: Torch device; defaults to CPU.
+        train_cfg: Optional :class:`~oplm.config.TrainConfig` supplying production optimizer
+            knobs (``mup_depth_lr_exponent``, ``adamw_lr_mult``, etc.).
+        depths: Layer counts to sweep when ``scaling="depth"``.
 
     Returns:
-        A tidy frame with columns ``(width, module, step, rms)`` and
-        ``df.attrs["scaling"]`` set.
+        A tidy DataFrame with columns
+        ``(width, depth, module, step, rms, delta_rms, update_rms)`` and ``df.attrs`` carrying
+        ``scaling``, ``optimizer``, ``lr``, and ``mup_depth_lr_exponent``.
     """
     import pandas as pd
 
-    from oplm.config import TrainConfig
-    from oplm.model import OplmForMaskedLM
-    from oplm.training.optim import build_optimizers
-
-    if optimizer not in ("muon", "adamw"):
-        raise ValueError(f"optimizer must be 'muon' or 'adamw'; got {optimizer!r}")
+    if scaling not in ("width", "depth", "preset_ray"):
+        raise ValueError(f"scaling must be 'width', 'depth', or 'preset_ray'; got {scaling!r}")
     if steps < 1:
         raise ValueError(f"steps must be >= 1; got {steps}")
 
-    run_device = torch.device(device) if device is not None else torch.device("cpu")
-    records: list[dict[str, object]] = []
+    sweep_values: list[int]
+    if scaling == "depth":
+        if not depths:
+            raise ValueError("coord_check(..., scaling='depth') requires non-empty depths")
+        sweep_values = [int(d) for d in depths]
+    else:
+        if not widths:
+            raise ValueError("coord_check requires non-empty widths")
+        sweep_values = [int(w) for w in widths]
 
-    for width in widths:
-        torch.manual_seed(seed)
-        model = OplmForMaskedLM(build_cfg_fn(width)).to(run_device)
-        model.train()
-
-        # μP+Muon requires the aspect-ratio-only "original" adjust-lr fn (the
-        # default "match_rms_adamw" grows like √width and does not transfer).
-        train_cfg = TrainConfig(
-            optimizer=optimizer,
-            lr=lr,
-            weight_decay=0.0,
-            warmup_steps=0,
-            max_steps=steps,
-            muon_adjust_lr_fn="original",
-            wandb_enabled=False,
+    resolved_train_cfg = _resolve_coord_train_cfg(
+        train_cfg, optimizer=optimizer, lr=lr, steps=steps
+    )
+    if resolved_train_cfg.optimizer not in ("muon", "adamw"):
+        raise ValueError(
+            f"optimizer must be 'muon' or 'adamw'; got {resolved_train_cfg.optimizer!r}"
         )
-        optimizers = build_optimizers(model, train_cfg)
 
-        names = {module: name for name, module in model.named_modules()}
-        step_ref = {"t": 0}
-        handles = [
-            module.register_forward_hook(_make_rms_hook(width, names, records, step_ref))
-            for module in model.modules()
-            if isinstance(module, nn.Linear | nn.Embedding)
-        ]
-        batch_on_device = {k: v.to(run_device) for k, v in batch.items()}
+    run_device = torch.device(device) if device is not None else torch.device("cpu")
+    batch_on_device = {k: v.to(run_device) for k, v in batch.items()}
+    records: list[dict[str, object]] = []
+    for axis_val in sweep_values:
+        records.extend(
+            _run_coord_point(
+                build_cfg_fn(axis_val),
+                resolved_train_cfg,
+                batch_on_device,
+                steps=steps,
+                seed=seed,
+                device=run_device,
+            )
+        )
 
-        try:
-            for t in range(steps + 1):
-                step_ref["t"] = t
-                outputs = model(**batch_on_device)
-                if t == steps:
-                    break
-                if outputs.loss is None:
-                    raise ValueError("coord_check requires a batch with 'labels' to compute a loss")
-                outputs.loss.backward()
-                for opt in optimizers:
-                    opt.step()
-                model.zero_grad(set_to_none=True)
-        finally:
-            for handle in handles:
-                handle.remove()
-
-    frame = pd.DataFrame.from_records(records, columns=["width", "module", "step", "rms"])
+    frame = pd.DataFrame.from_records(
+        records,
+        columns=["width", "depth", "module", "step", "rms", "delta_rms", "update_rms"],
+    )
     frame.attrs["scaling"] = scaling
+    frame.attrs["optimizer"] = resolved_train_cfg.optimizer
+    frame.attrs["lr"] = resolved_train_cfg.lr
+    frame.attrs["mup_depth_lr_exponent"] = resolved_train_cfg.mup_depth_lr_exponent
     return frame
+
+
+def summarize_coord_check(
+    df: pd.DataFrame,
+    *,
+    growth_flag: float = 2.0,
+) -> CoordCheckSummary:
+    """Evaluate the two-sided μP coordinate-check oracle on a :func:`coord_check` frame.
+
+    At the final step ``t = steps >= 1``, compares the smallest and largest swept values
+    (``width`` for ``width``/``preset_ray``, ``depth`` for ``depth``):
+
+    * ``scaling="width"``: every module's ``delta_rms`` ratio and (for parameterized modules)
+      ``update_rms`` ratio must be strictly positive and lie within
+      ``[1 / growth_flag, growth_flag]``.
+    * ``scaling="depth"`` / ``"preset_ray"``: per-block ``update_rms`` scales intentionally
+      with ``(L_ref / L)^e``, so the oracle checks end-to-end feature-delta invariance
+      (``delta_rms`` within ``[1 / growth_flag, growth_flag]`` and non-zero) on the embedding,
+      block residual stream, ``residual_final``, ``final_norm``, and MLM head, while reporting
+      all modules in ``rows``.
+    """
+    if growth_flag <= 1.0:
+        raise ValueError(f"growth_flag must be > 1.0, got {growth_flag}")
+    scaling = str(df.attrs.get("scaling", "width"))
+    axis = "depth" if scaling == "depth" else "width"
+    final_step = int(df["step"].max())
+    if final_step < 1:
+        raise ValueError("coord_check frame must contain at least one post-init step (step >= 1)")
+
+    final = df[df["step"] == final_step].copy()
+    final["module_type"] = final["module"].map(_collapse_layer_name)
+    agg = final.groupby(["module_type", axis], as_index=False)[
+        ["rms", "delta_rms", "update_rms"]
+    ].mean()
+
+    axis_vals = sorted(int(v) for v in agg[axis].unique())
+    if len(axis_vals) < 2:
+        raise ValueError(f"summarize_coord_check requires at least 2 distinct {axis} values")
+    lo, hi = axis_vals[0], axis_vals[-1]
+
+    lo_bound = 1.0 / growth_flag
+    hi_bound = growth_flag
+    rows: list[CoordCheckRow] = []
+    failures: list[str] = []
+
+    for module_type, group in agg.groupby("module_type"):
+        name = str(module_type)
+        by_axis = group.set_index(axis)
+        rms_lo = float(by_axis.loc[lo, "rms"])
+        rms_hi = float(by_axis.loc[hi, "rms"])
+        rms_ratio = _safe_ratio(rms_lo, rms_hi)
+
+        delta_lo = float(by_axis.loc[lo, "delta_rms"])
+        delta_hi = float(by_axis.loc[hi, "delta_rms"])
+        delta_ratio = _safe_ratio(delta_lo, delta_hi)
+
+        upd_lo_raw = float(by_axis.loc[lo, "update_rms"])
+        upd_hi_raw = float(by_axis.loc[hi, "update_rms"])
+        if math.isnan(upd_lo_raw) or math.isnan(upd_hi_raw):
+            update_lo: float | None = None
+            update_hi: float | None = None
+            update_ratio: float | None = None
+        else:
+            update_lo = upd_lo_raw
+            update_hi = upd_hi_raw
+            update_ratio = _safe_ratio(update_lo, update_hi)
+
+        checked = scaling == "width" or name in _DEPTH_CHECKED_MODULES
+        reasons: list[str] = []
+        if checked:
+            if delta_lo <= 0.0 or delta_hi <= 0.0:
+                reasons.append(f"{name}: zero delta_rms ({delta_lo:.3g} -> {delta_hi:.3g})")
+            elif not (lo_bound <= delta_ratio <= hi_bound):
+                reasons.append(
+                    f"{name}: delta_rms ratio {delta_ratio:.2f}× outside "
+                    f"[{lo_bound:.2f}×, {hi_bound:.2f}×]"
+                )
+            if scaling == "width" and update_ratio is not None:
+                assert update_lo is not None and update_hi is not None
+                if update_lo <= 0.0 or update_hi <= 0.0:
+                    reasons.append(f"{name}: zero update_rms ({update_lo:.3g} -> {update_hi:.3g})")
+                elif not (lo_bound <= update_ratio <= hi_bound):
+                    reasons.append(
+                        f"{name}: update_rms ratio {update_ratio:.2f}× outside "
+                        f"[{lo_bound:.2f}×, {hi_bound:.2f}×]"
+                    )
+
+        failures.extend(reasons)
+        rows.append(
+            CoordCheckRow(
+                module=name,
+                rms_lo=rms_lo,
+                rms_hi=rms_hi,
+                rms_ratio=rms_ratio,
+                delta_lo=delta_lo,
+                delta_hi=delta_hi,
+                delta_ratio=delta_ratio,
+                update_lo=update_lo,
+                update_hi=update_hi,
+                update_ratio=update_ratio,
+                checked=checked,
+                flagged=bool(reasons),
+            )
+        )
+
+    def _sort_key(r: CoordCheckRow) -> tuple[bool, bool, float]:
+        worst = _deviation_from_unity(r.delta_ratio)
+        if scaling == "width" and r.update_ratio is not None:
+            worst = max(worst, _deviation_from_unity(r.update_ratio))
+        return (not r.flagged, not r.checked, -worst)
+
+    rows.sort(key=_sort_key)
+    return CoordCheckSummary(
+        scaling=scaling,
+        axis=axis,
+        lo=lo,
+        hi=hi,
+        growth_flag=growth_flag,
+        rows=rows,
+        failures=failures,
+        passed=not failures,
+    )
 
 
 # ----------------------------------------------------------------------------
