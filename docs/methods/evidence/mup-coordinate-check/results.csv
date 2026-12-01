@@ -1,7 +1,9 @@
-arm,wandb_run,job_id,commit,config,step,optimizer,scaling,mup,width_low,width_high,worst_module,worst_growth,raw
-oplm-width-mup,,36026,7150334,configs/mup-production-nogate.yaml,3,muon,width,on,384,1536,lm_head.decoder,1.51,raw/oplm_coord_check_width_muon_mup.csv
-oplm-width-control,,36026,7150334,configs/mup-production-nogate.yaml,3,muon,width,off,384,1536,lm_head.decoder,9.74,raw/oplm_coord_check_width_muon_nomup.csv
-oplm-ray-mup,,36026,7150334,configs/mup-production-nogate.yaml,3,muon,preset_ray,on,512,1280,lm_head.dense,1.23,raw/oplm_coord_check_preset_ray_muon_mup.csv
-esmc-width-mup,,33343,90e8d9a,configs/mup-esmc.yaml,3,adamw,width,on,384,1536,oplm.backbone.embed_tokens.embed_tokens,1.0,raw/esmc_coord_check_width_adamw_mup.csv
-esmc-width-control,,33343,90e8d9a,configs/mup-esmc.yaml,3,adamw,width,off,384,1536,oplm.backbone.layers.*.ffn.down_proj,20.62,raw/esmc_coord_check_width_adamw_nomup.csv
-esmc-ray-mup,,33343,90e8d9a,configs/mup-esmc.yaml,3,adamw,preset_ray,on,512,1280,lm_head.decoder,1.42,raw/esmc_coord_check_preset_ray_adamw_mup.csv
+arm,wandb_run,job_id,commit,config,step,optimizer,scaling,mup,depth_lr_exponent,axis,axis_low,axis_high,passed,worst_delta_module,worst_delta_ratio,worst_update_module,worst_update_ratio,raw
+oplm-width-mup,,14563,7e43f48,configs/oplm-production.yaml,3,muon,width,on,0.5,width,384,1536,true,lm_head.decoder,0.94,lm_head.dense,0.85,raw/oplm_coord_check_width_muon_mup.csv
+oplm-width-control,,14563,7e43f48,configs/oplm-production.yaml,3,muon,width,off,0.5,width,384,1536,false,oplm.backbone.layers.*.ffn.down_proj,8.82,oplm.backbone.layers.*.ffn.down_proj,3.91,raw/oplm_coord_check_width_muon_nomup.csv
+oplm-ray-mup,,14563,7e43f48,configs/oplm-production.yaml,3,muon,preset_ray,on,0.5,width,512,1280,true,lm_head.dense,1.10,,,raw/oplm_coord_check_preset_ray_muon_mup.csv
+oplm-depth-e0.5,,14563,7e43f48,configs/oplm-production.yaml,3,muon,depth,on,0.5,depth,16,80,true,oplm.backbone.residual_final,1.30,,,raw/oplm_coord_check_depth_muon_mup_e0.5.csv
+oplm-depth-e0.0,,14563,7e43f48,configs/oplm-production.yaml,3,muon,depth,on,0.0,depth,16,80,true,oplm.backbone.residual_final,1.74,,,raw/oplm_coord_check_depth_muon_mup_e0.csv
+esmc-width-mup,,14563,7e43f48,configs/esm-c.yaml,3,adamw,width,on,0.5,width,384,1536,true,oplm.backbone.layers.*,1.68,lm_head.decoder,1.10,raw/esmc_coord_check_width_adamw_mup.csv
+esmc-width-control,,14563,7e43f48,configs/esm-c.yaml,3,adamw,width,off,0.5,width,384,1536,false,oplm.backbone.layers.*.ffn.down_proj,26.16,oplm.backbone.layers.*.ffn.down_proj,12.55,raw/esmc_coord_check_width_adamw_nomup.csv
+esmc-ray-mup,,14563,7e43f48,configs/esm-c.yaml,3,adamw,preset_ray,on,0.5,width,512,1280,true,oplm.backbone.layers.*,0.72,,,raw/esmc_coord_check_preset_ray_adamw_mup.csv
