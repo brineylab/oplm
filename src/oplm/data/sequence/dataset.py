@@ -112,9 +112,14 @@ def _pass_seed(epoch_seed: int, pass_index: int) -> int:
     return ((epoch_seed ^ (pass_index * 0x85EB_CA6B)) + pass_index * 0xC2B2_AE35) & _MASK32
 
 
-def _shard_row_seed(epoch_seed: int, s: int) -> int:
-    """Derive a per-shard row-shuffle seed so different shards permute differently."""
-    return (epoch_seed + 1009 + s) & _MASK32
+def _unit_row_seed(epoch_seed: int, unit_idx: int) -> int:
+    """Derive a per-unit row-shuffle seed so different units permute differently."""
+    return (epoch_seed + 1009 + unit_idx) & _MASK32
+
+
+def _read_row_group_table(path: Path, rg_idx: int, columns: list[str]) -> pa.Table:
+    """Read one Parquet row group with column pruning and close the handle immediately."""
+    return pq.ParquetFile(path).read_row_group(rg_idx, columns=columns)
 
 
 def _member_index(epoch_seed: int, shard_idx: int, row_idx: int, n: int, *fold: int) -> int:
@@ -374,10 +379,60 @@ def _level_sizes(total: int, layers: Sequence[Layer], drop_remainder: bool) -> l
     return sizes
 
 
-def _survivors_before(x: int, stride: int, lengths: np.ndarray, consumed: np.ndarray) -> int:
-    """How many level indices below ``x`` survive a layer: ``x``'s index at the next level."""
-    before = (x - np.arange(stride) + stride - 1) // stride  # stripe items below x
-    return int(np.maximum(np.minimum(before, lengths) - consumed, 0).sum())
+def _stream_interval(
+    size: int, joint_index: int, stride: int, drop_remainder: bool
+) -> tuple[int, int]:
+    """Contiguous ``[start, end)`` slice of ``size`` items owned by ``joint_index``."""
+    if size <= 0 or joint_index >= stride:
+        return 0, 0
+    lengths = _stripe_lengths(size, stride, drop_remainder)
+    start = int(lengths[:joint_index].sum())
+    return start, start + int(lengths[joint_index])
+
+
+def _project_intervals_back(
+    intervals: list[tuple[int, int]],
+    size: int,
+    layer: Layer,
+    drop_remainder: bool,
+) -> list[tuple[int, int]]:
+    """Map sorted disjoint intervals in ``layer``'s output space back to its input space."""
+    if not intervals or size <= 0:
+        return []
+    lengths, used = _layer_bounds(size, layer, drop_remainder)
+    starts = np.cumsum(lengths, dtype=np.int64) - lengths
+    keep_lens = lengths - used
+
+    mapped: list[tuple[int, int]] = []
+    iv_idx = 0
+    n_iv = len(intervals)
+    out_cursor = 0
+    for r in range(len(lengths)):
+        keep_len = int(keep_lens[r])
+        if keep_len <= 0:
+            continue
+        out_lo = out_cursor
+        out_hi = out_lo + keep_len
+        out_cursor = out_hi
+        delta = int(starts[r] + used[r]) - out_lo
+
+        while iv_idx < n_iv and intervals[iv_idx][1] <= out_lo:
+            iv_idx += 1
+        while iv_idx < n_iv and intervals[iv_idx][0] < out_hi:
+            a, b = intervals[iv_idx]
+            lo = max(a, out_lo) + delta
+            hi = min(b, out_hi) + delta
+            if mapped and mapped[-1][1] == lo:
+                mapped[-1] = (mapped[-1][0], hi)
+            else:
+                mapped.append((lo, hi))
+            if b <= out_hi:
+                iv_idx += 1
+            else:
+                break
+        if iv_idx >= n_iv:
+            break
+    return mapped
 
 
 class _ChunkedListColumn:
@@ -570,14 +625,22 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
 
         self._shards: list[Path] = []
         self._rows_per_shard: list[int] = []
+        # Non-empty Parquet row-group units: (shard_idx, rg_idx, rg_row_offset, rg_rows).
+        self._units: list[tuple[int, int, int, int]] = []
         self._shard_has_weights: list[bool] = []
         self._shard_has_teacher_logits: list[bool] = []
         self._shard_has_teacher_contacts: list[bool] = []
-        for shard in shard_paths:
+        for shard_idx, shard in enumerate(shard_paths):
             pf = pq.ParquetFile(shard)
             schema_names = set(pf.schema_arrow.names)
             self._shards.append(shard)
             self._rows_per_shard.append(pf.metadata.num_rows)
+            rg_offset = 0
+            for rg_idx in range(pf.metadata.num_row_groups):
+                rg_rows = pf.metadata.row_group(rg_idx).num_rows
+                if rg_rows > 0:
+                    self._units.append((shard_idx, rg_idx, rg_offset, rg_rows))
+                rg_offset += rg_rows
             self._shard_has_weights.append(_WEIGHTS_COLUMN in schema_names)
             has_logits = TEACHER_LOGITS_COLUMN in schema_names
             has_contacts = TEACHER_CONTACTS_COLUMN in schema_names
@@ -752,21 +815,21 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
             self.stream_length(),
         )
 
-    def _shard_order(self, epoch_seed: int) -> list[int]:
-        """Return shard indices in this epoch's (optionally shuffled) order."""
-        n = len(self._shards)
+    def _unit_order(self, epoch_seed: int) -> list[int]:
+        """Return row-group unit indices in this epoch's (optionally shuffled) order."""
+        n = len(self._units)
         if not self._shuffle_shards:
             return list(range(n))
         generator = torch.Generator()
         generator.manual_seed(epoch_seed)
         return torch.randperm(n, generator=generator).tolist()
 
-    def _row_order(self, n_rows: int, epoch_seed: int, shard_idx: int) -> np.ndarray:
-        """Return row indices for one shard in this epoch's (optional) row order."""
+    def _unit_row_order(self, n_rows: int, epoch_seed: int, unit_idx: int) -> np.ndarray:
+        """Return local row indices for one unit in this epoch's (optional) row order."""
         if not self._shuffle_rows:
             return np.arange(n_rows)
         generator = torch.Generator()
-        generator.manual_seed(_shard_row_seed(epoch_seed, shard_idx))
+        generator.manual_seed(_unit_row_seed(epoch_seed, unit_idx))
         return torch.randperm(n_rows, generator=generator).numpy()
 
     def __iter__(self) -> Iterator[dict[str, object]]:
@@ -781,7 +844,7 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
         """This stream's ``pass_index``-th pass of the epoch, in that pass's own order.
 
         A source sampled above its row share in an :class:`InterleavedDataset` runs
-        out mid-epoch and is read again; each pass gets a fresh shard and row order
+        out mid-epoch and is read again; each pass gets a fresh unit and row order
         (pass 0 is the epoch's ordinary order), so repeats do not replay one sequence.
         ``layers`` are the pass's reshard layers (``None``: this epoch's own events).
         """
@@ -792,68 +855,74 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
     ) -> Iterator[dict[str, object]]:
         """Yield this (rank, worker) stream, skipping its first ``skip`` selected rows.
 
-        Each shard holds a contiguous run of global positions. Every layer removes the
-        positions its old streams consumed (and, with ``drop_remainder``, its tail); survivors
-        keep their order, so a shard's survivors are again a contiguous run at the next level.
-        At the last level a row is this stream's iff its index is ``joint_index`` mod the live
-        stride, up to :meth:`stream_length`. Unioned over every stream and layer this covers
-        each row exactly once. Selection is index arithmetic only (no ``pq.read_table``), so a
-        shard fully consumed by ``skip`` is never read. ``pass_index`` selects the order of a
-        refilled pass. With no layers this is the pre-layer stream, byte for byte.
+        Units (Parquet row groups) form a contiguous global logical order. Each reshard layer
+        removes the consumed prefix of every old worker's contiguous slice (and, with
+        ``drop_remainder``, the trailing remainder), keeping survivors in order. At the live
+        level this worker owns one contiguous slice ``[my_start + skip, my_end)``; projecting
+        that slice backward through ``layers`` yields sorted disjoint level-0 intervals so
+        unowned and skipped row groups are bypassed in O(1) with zero Parquet reads.
         """
         epoch_seed = _pass_seed(_epoch_seed(self._seed, self._epoch), pass_index)
         joint_index, stride = _joint_stripe()
         layers = self._layers(layers)
-        limit = self.stream_length(layers)
         sizes = _level_sizes(self._total_rows, layers, self._drop_remainder)
-        bounds = [
-            _layer_bounds(size, layer, self._drop_remainder)
-            for size, layer in zip(sizes[:-1], layers, strict=True)
-        ]
-        consumed = 0  # selected rows passed so far, skipped or served
+        my_start, my_end = _stream_interval(sizes[-1], joint_index, stride, self._drop_remainder)
+        if my_start + skip >= my_end:
+            return
 
-        global_idx = 0
-        remaining_skip = skip
-        for shard_idx in self._shard_order(epoch_seed):
-            if consumed >= limit:
-                return  # this stream has served its share
-            n_rows = self._rows_per_shard[shard_idx]
-            base = global_idx
-            global_idx += n_rows
+        intervals: list[tuple[int, int]] = [(my_start + skip, my_end)]
+        for size, layer in reversed(list(zip(sizes[:-1], layers, strict=True))):
+            intervals = _project_intervals_back(intervals, size, layer, self._drop_remainder)
+        if not intervals:
+            return
 
-            offsets = np.arange(n_rows)  # shard offsets still in play
-            start = base  # their first index at the current level
-            for (layer_stride, _), (lengths, used) in zip(layers, bounds, strict=True):
-                idx = np.arange(start, start + len(offsets))
-                quot = idx // layer_stride
-                rem = idx % layer_stride
-                offsets = offsets[(quot >= used[rem]) & (quot < lengths[rem])]
-                start = _survivors_before(start, layer_stride, lengths, used)
-            k = np.arange(start, start + len(offsets))
-            offsets = offsets[(k % stride == joint_index) & (k // stride < limit)]
+        base = 0
+        iv_ptr = 0
+        n_iv = len(intervals)
+        for unit_idx in self._unit_order(epoch_seed):
+            if iv_ptr >= n_iv:
+                return
+            rg_rows = self._units[unit_idx][3]
+            unit_end = base + rg_rows
+            while iv_ptr < n_iv and intervals[iv_ptr][1] <= base:
+                iv_ptr += 1
+            if iv_ptr < n_iv and intervals[iv_ptr][0] < unit_end:
+                order = self._unit_row_order(rg_rows, epoch_seed, unit_idx)
+                slices: list[np.ndarray] = []
+                while iv_ptr < n_iv and intervals[iv_ptr][0] < unit_end:
+                    g_lo, g_hi = intervals[iv_ptr]
+                    lo = max(g_lo, base) - base
+                    hi = min(g_hi, unit_end) - base
+                    slices.append(order[lo:hi])
+                    if g_hi <= unit_end:
+                        iv_ptr += 1
+                    else:
+                        break
+                selected = slices[0] if len(slices) == 1 else np.concatenate(slices)
+                yield from self._read_unit(unit_idx, selected.tolist(), epoch_seed)
+            base = unit_end
 
-            shard_count = len(offsets)
-            if shard_count == 0:
-                continue  # no rows in this shard belong to this (rank, worker)
-            consumed += shard_count
-
-            if remaining_skip >= shard_count:
-                remaining_skip -= shard_count
-                continue  # fully skipped by arithmetic — no read_table call
-
-            selected = self._row_order(n_rows, epoch_seed, shard_idx)[offsets[remaining_skip:]]
-            remaining_skip = 0
-            yield from self._read_rows(shard_idx, selected.tolist(), epoch_seed)
+    def _read_unit(
+        self, unit_idx: int, local_indices: list[int], epoch_seed: int
+    ) -> Iterator[dict[str, object]]:
+        """Read ``local_indices`` from row-group unit ``unit_idx`` (subclass override hook)."""
+        shard_idx, rg_idx, rg_row_offset, _ = self._units[unit_idx]
+        yield from self._read_rows(shard_idx, rg_idx, rg_row_offset, local_indices, epoch_seed)
 
     def _read_rows(
-        self, shard_idx: int, row_indices: list[int], epoch_seed: int
+        self,
+        shard_idx: int,
+        rg_idx: int,
+        rg_row_offset: int,
+        row_indices: list[int],
+        epoch_seed: int,
     ) -> Iterator[dict[str, object]]:
-        """Read ``row_indices`` from one shard and yield them as row dicts.
+        """Read ``row_indices`` (row-group-local) from one row group and yield row dicts.
 
         With ``sample_members`` each row is one hash-chosen member of its cluster instead.
         """
         if self._sample_members:
-            yield from self._read_members(shard_idx, row_indices, epoch_seed)
+            yield from self._read_members(shard_idx, rg_idx, rg_row_offset, row_indices, epoch_seed)
             return
         has_weights = self._load_masking_weights and self._shard_has_weights[shard_idx]
         has_logits = self._load_teacher_logits and self._shard_has_teacher_logits[shard_idx]
@@ -876,7 +945,7 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
         if read_neff_sqrt_l:
             columns.append(TEACHER_NEFF_SQRT_L_COLUMN)
 
-        table = pq.read_table(self._shards[shard_idx], columns=columns)
+        table = _read_row_group_table(self._shards[shard_idx], rg_idx, columns)
         seq_ids = table.column("sequence_id")
         sequences = table.column("sequence")
         weights = table.column(_WEIGHTS_COLUMN) if has_weights else None
@@ -885,23 +954,23 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
         neff_col = table.column(TEACHER_NEFF_COLUMN) if read_neff else None
         neff_sqrt_l_col = table.column(TEACHER_NEFF_SQRT_L_COLUMN) if read_neff_sqrt_l else None
 
-        for row_idx in row_indices:
+        for local_idx in row_indices:
             row: dict[str, object] = {
-                "sequence_id": seq_ids[row_idx].as_py(),
-                "sequence": sequences[row_idx].as_py(),
+                "sequence_id": seq_ids[local_idx].as_py(),
+                "sequence": sequences[local_idx].as_py(),
             }
             if self._load_masking_weights:
                 # Column-absent shards (and absent rows) surface None; the
                 # collator falls back to uniform weights with a one-time warning.
-                row["masking_weights"] = weights[row_idx].as_py() if weights is not None else None
+                row["masking_weights"] = weights[local_idx].as_py() if weights is not None else None
             if self._load_teacher_logits or self._load_teacher_contacts:
                 keep = has_any_teacher
                 if keep and neff_col is not None and min_neff is not None:
-                    neff = neff_col[row_idx].as_py()
+                    neff = neff_col[local_idx].as_py()
                     if neff is None or not math.isfinite(neff) or neff < min_neff:
                         keep = False
                 if keep and neff_sqrt_l_col is not None and min_neff_sqrt_l is not None:
-                    neff_sqrt_l = neff_sqrt_l_col[row_idx].as_py()
+                    neff_sqrt_l = neff_sqrt_l_col[local_idx].as_py()
                     if (
                         neff_sqrt_l is None
                         or not math.isfinite(neff_sqrt_l)
@@ -910,20 +979,25 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
                         keep = False
                 if self._load_teacher_logits:
                     row[TEACHER_LOGITS_COLUMN] = (
-                        teacher_logits_col[row_idx].as_py()
+                        teacher_logits_col[local_idx].as_py()
                         if (keep and teacher_logits_col is not None)
                         else None
                     )
                 if self._load_teacher_contacts:
                     row[TEACHER_CONTACTS_COLUMN] = (
-                        teacher_contacts_col[row_idx].as_py()
+                        teacher_contacts_col[local_idx].as_py()
                         if (keep and teacher_contacts_col is not None)
                         else None
                     )
             yield row
 
     def _read_members(
-        self, shard_idx: int, row_indices: list[int], epoch_seed: int
+        self,
+        shard_idx: int,
+        rg_idx: int,
+        rg_row_offset: int,
+        row_indices: list[int],
+        epoch_seed: int,
     ) -> Iterator[dict[str, object]]:
         """Yield one sampled sequence per cluster row, chosen by :func:`_member_index`.
 
@@ -934,12 +1008,13 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
           same coordinates.
 
         Uses :class:`_ChunkedListColumn` to read only the selected element per row without
-        materializing the rest of each list into Python objects.
+        materializing the rest of each list into Python objects, and hashes shard-global
+        ``rg_row_offset + local_idx`` so draws are invariant to row-group layout.
         """
         path = self._shards[shard_idx]
         cols = self._member_columns()
         id_col_name, seq_col_name = cols[0], cols[1]
-        table = pq.read_table(path, columns=cols)
+        table = _read_row_group_table(path, rg_idx, cols)
         id_lists = _ChunkedListColumn(table.column(id_col_name))
         seq_lists = _ChunkedListColumn(table.column(seq_col_name))
         off_lists = (
@@ -947,23 +1022,24 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
             if self._sample_members_mode == "subcluster"
             else None
         )
-        for row_idx in row_indices:
-            id_span = id_lists.span(row_idx)
-            seq_span = seq_lists.span(row_idx)
+        for local_idx in row_indices:
+            shard_row_idx = rg_row_offset + local_idx
+            id_span = id_lists.span(local_idx)
+            seq_span = seq_lists.span(local_idx)
             id_len = 0 if id_span is None else id_span[2] - id_span[1]
             seq_len = 0 if seq_span is None else seq_span[2] - seq_span[1]
             if id_span is None or seq_span is None or id_len == 0 or id_len != seq_len:
                 raise ValueError(
-                    f"{path} row {row_idx}: {id_col_name} ({id_len}) and "
+                    f"{path} row {shard_row_idx}: {id_col_name} ({id_len}) and "
                     f"{seq_col_name} ({seq_len}) must be non-empty and equal length"
                 )
             if off_lists is None:
-                j = _member_index(epoch_seed, shard_idx, row_idx, id_len)
+                j = _member_index(epoch_seed, shard_idx, shard_row_idx, id_len)
             else:
-                sub_res = off_lists.int_slice(row_idx)
+                sub_res = off_lists.int_slice(local_idx)
                 if sub_res is None:
                     raise ValueError(
-                        f"{path} row {row_idx}: {SUBCLUSTER_OFFSETS_COLUMN} None must rise "
+                        f"{path} row {shard_row_idx}: {SUBCLUSTER_OFFSETS_COLUMN} None must rise "
                         f"strictly from 0 to len({id_col_name}) = {id_len}"
                     )
                 offs, has_null = sub_res
@@ -978,12 +1054,15 @@ class ShardedProteinDataset(IterableDataset[dict[str, object]]):
                     or (n_offs > 2 and not bool(np.all(offs[:-1] < offs[1:])))
                 ):
                     raise ValueError(
-                        f"{path} row {row_idx}: {SUBCLUSTER_OFFSETS_COLUMN} {offs.tolist()} must "
-                        f"rise strictly from 0 to len({id_col_name}) = {id_len}"
+                        f"{path} row {shard_row_idx}: {SUBCLUSTER_OFFSETS_COLUMN} "
+                        f"{offs.tolist()} must rise strictly from 0 to "
+                        f"len({id_col_name}) = {id_len}"
                     )
-                k = _member_index(epoch_seed, shard_idx, row_idx, n_offs - 1)
+                k = _member_index(epoch_seed, shard_idx, shard_row_idx, n_offs - 1)
                 lo, hi = int(offs[k]), int(offs[k + 1])
-                j = lo + _member_index(epoch_seed, shard_idx, row_idx, hi - lo, _SUBCLUSTER_FOLD)
+                j = lo + _member_index(
+                    epoch_seed, shard_idx, shard_row_idx, hi - lo, _SUBCLUSTER_FOLD
+                )
             id_vals, id_lo, _ = id_span
             seq_vals, seq_lo, _ = seq_span
             row: dict[str, object] = {

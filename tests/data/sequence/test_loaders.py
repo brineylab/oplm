@@ -448,15 +448,13 @@ def test_opa_eval_ignores_extra_columns_and_train_wires_subcluster_rep(
     pq.write_table(table, eval_path)
 
     read_cols: list[list[str] | None] = []
-    real_read_table = pq.read_table
+    real_read_rg = dataset_mod._read_row_group_table
 
-    def spy_read_table(
-        source: object, *args: object, columns: list[str] | None = None, **kwargs: object
-    ) -> pa.Table:
-        read_cols.append(list(columns) if columns is not None else None)
-        return real_read_table(source, *args, columns=columns, **kwargs)
+    def spy_read_rg(path: Path, rg_idx: int, columns: list[str]) -> pa.Table:
+        read_cols.append(list(columns))
+        return real_read_rg(path, rg_idx, columns)
 
-    monkeypatch.setattr(dataset_mod.pq, "read_table", spy_read_table)
+    monkeypatch.setattr(dataset_mod, "_read_row_group_table", spy_read_rg)
 
     # Eval reads only sequence_id + sequence (ignoring c30_id and OPA list columns)
     cfg = _make_config({"opa": {"path": str(eval_path), "sample_members": "subcluster_rep"}})

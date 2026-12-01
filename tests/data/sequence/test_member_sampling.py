@@ -370,10 +370,12 @@ def _rows_worker(
         return list(ds._iter_pass(pass_index))
 
 
-def _write_opa_skewed(tmp_path: Path, *, n_shards: int = 2, rows_per_shard: int = 200) -> Path:
+def _write_opa_skewed(
+    tmp_path: Path, *, n_shards: int = 2, rows_per_shard: int = 200, row_group_size: int = 50
+) -> Path:
     """Write a synthetic OPA-schema dataset with 2 skewed subclusters (1 vs 9 members).
 
-    Written with small row groups (50 rows) so PyArrow returns multi-chunk ChunkedArrays.
+    Written with small row groups so PyArrow returns multi-row-group shards.
     """
     d = tmp_path / "opa_skewed"
     d.mkdir()
@@ -396,7 +398,7 @@ def _write_opa_skewed(tmp_path: Path, *, n_shards: int = 2, rows_per_shard: int 
             },
             schema=_OPA_SCHEMA,
         )
-        pq.write_table(table, d / f"shard-{s:05d}.parquet", row_group_size=50)
+        pq.write_table(table, d / f"shard-{s:05d}.parquet", row_group_size=row_group_size)
     return d
 
 
@@ -524,20 +526,18 @@ def test_column_pruning_per_mode(
     mode: bool | str,
     expected_cols: list[str],
 ) -> None:
-    d = _write_opa_skewed(tmp_path, n_shards=1, rows_per_shard=10)
-    seen_columns: list[list[str] | None] = []
-    real_read_table = pq.read_table
+    d = _write_opa_skewed(tmp_path, n_shards=1, rows_per_shard=10, row_group_size=4)
+    seen_columns: list[list[str]] = []
+    real_read_rg = dataset_mod._read_row_group_table
 
-    def spy_read_table(
-        source: object, *args: object, columns: list[str] | None = None, **kwargs: object
-    ) -> pa.Table:
-        seen_columns.append(list(columns) if columns is not None else None)
-        return real_read_table(source, *args, columns=columns, **kwargs)
+    def spy_read_rg(path: Path, rg_idx: int, columns: list[str]) -> pa.Table:
+        seen_columns.append(list(columns))
+        return real_read_rg(path, rg_idx, columns)
 
-    monkeypatch.setattr(dataset_mod.pq, "read_table", spy_read_table)
+    monkeypatch.setattr(dataset_mod, "_read_row_group_table", spy_read_rg)
     rows = _rows(ShardedProteinDataset(d, sample_members=mode))
     assert len(rows) == 10
-    assert seen_columns == [expected_cols]
+    assert seen_columns == [expected_cols] * 3
 
 
 @pytest.mark.parametrize("mode", ["subcluster_rep", "subcluster"])
@@ -663,4 +663,66 @@ def test_mismatched_subcluster_rep_lists_raise(
     pq.write_table(table, path)
     ds = ShardedProteinDataset(path, shuffle_rows=False, sample_members="subcluster_rep")
     with pytest.raises(ValueError, match=r"bad\.parquet.*row 1.*subcluster_rep_ids"):
+        _rows(ds)
+
+
+@pytest.mark.parametrize("mode", [False, "uniform", "subcluster_rep", "subcluster"])
+def test_member_sampling_invariant_to_row_group_size(tmp_path: Path, mode: bool | str) -> None:
+    """Member draws hash shard-global row indices, so draws match regardless of row_group_size."""
+    table = pa.table(
+        {
+            "sequence_id": [f"r{i:02d}_rep" for i in range(12)],
+            "sequence": [f"ACDE{'G' * (i + 1)}" for i in range(12)],
+            SUBCLUSTER_REP_IDS_COLUMN: [[f"r{i:02d}_k{k}" for k in range(3)] for i in range(12)],
+            SUBCLUSTER_REP_SEQUENCES_COLUMN: [["ACDE", "FGHI", "KLMN"] for _ in range(12)],
+            MEMBER_IDS_COLUMN: [
+                [f"r{i:02d}_k{k}m{j}" for k in range(3) for j in range(2)] for i in range(12)
+            ],
+            MEMBER_SEQUENCES_COLUMN: [
+                ["ACDE", "ACDF", "FGHI", "FGHK", "KLMN", "KLMP"] for _ in range(12)
+            ],
+            SUBCLUSTER_OFFSETS_COLUMN: [[0, 2, 4, 6]] * 12,
+            "n_members": [6] * 12,
+            "n_subclusters": [3] * 12,
+        },
+        schema=_OPA_SCHEMA,
+    )
+    p_multi = tmp_path / "multi_rg.parquet"
+    p_single = tmp_path / "single_rg.parquet"
+    pq.write_table(table, p_multi, row_group_size=3)
+    pq.write_table(table, p_single, row_group_size=100)
+
+    ds_multi = ShardedProteinDataset(p_multi, seed=11, sample_members=mode)
+    ds_single = ShardedProteinDataset(p_single, seed=11, sample_members=mode)
+    ds_multi.set_epoch(2)
+    ds_single.set_epoch(2)
+    map_multi = {str(r["sequence_id"]).split("_", 1)[0]: r for r in _rows(ds_multi)}
+    map_single = {str(r["sequence_id"]).split("_", 1)[0]: r for r in _rows(ds_single)}
+    assert map_multi == map_single
+
+
+def test_member_sampling_error_reports_shard_global_row_index(tmp_path: Path) -> None:
+    """Validation errors inside a non-zero row group report the shard-global row index."""
+    offsets = [[0, 2, 4]] * 6
+    offsets[4] = [0, 3, 2]  # bad non-monotonic offsets on shard row 4 (local row 1 of RG 1)
+    table = pa.table(
+        {
+            "sequence_id": [f"r{i}" for i in range(6)],
+            "sequence": ["ACDE"] * 6,
+            SUBCLUSTER_REP_IDS_COLUMN: [["k0", "k1"]] * 6,
+            SUBCLUSTER_REP_SEQUENCES_COLUMN: [["AC", "DE"]] * 6,
+            MEMBER_IDS_COLUMN: [["m0", "m1", "m2", "m3"]] * 6,
+            MEMBER_SEQUENCES_COLUMN: [["AC", "AD", "DE", "DF"]] * 6,
+            SUBCLUSTER_OFFSETS_COLUMN: offsets,
+            "n_members": [4] * 6,
+            "n_subclusters": [2] * 6,
+        },
+        schema=_OPA_SCHEMA,
+    )
+    path = tmp_path / "bad_rg1.parquet"
+    pq.write_table(table, path, row_group_size=3)
+    ds = ShardedProteinDataset(
+        path, shuffle_shards=False, shuffle_rows=False, sample_members="subcluster"
+    )
+    with pytest.raises(ValueError, match=r"bad_rg1\.parquet row 4:"):
         _rows(ds)

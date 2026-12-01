@@ -74,24 +74,24 @@ def _consume(streams: list[list[str]], rows: Sequence[int]) -> list[str]:
     return [row for stream, n in zip(streams, rows, strict=True) for row in stream[:n]]
 
 
-# Captured from the pre-layer `_iter_stream(0)` (seed 7, epoch 2, drop_remainder=False) as indices
-# into `records`: (stride, joint_index) -> stream. drop_remainder=True serves the first
-# `97 // stride` of each.
+# Captured from the pre-layer single-stream `_iter_stream(0)` (seed 7, epoch 2,
+# drop_remainder=False) as indices into `records`. Multi-stream contiguous slices partition this
+# exact order into contiguous chunks `[start : start + length]`.
+_FULL_STREAM = [
+    85, 90, 75, 86, 87, 79, 77, 81, 94, 84, 93, 80, 95, 88, 76, 82, 83, 91, 78, 89, 92,
+    96, 59, 65, 56, 69, 51, 72, 62, 68, 55, 60, 53, 63, 50, 73, 61, 57, 54, 67, 70, 74,
+    71, 64, 58, 66, 52, 8, 17, 6, 4, 5, 24, 10, 9, 0, 14, 19, 2, 1, 21, 11, 3, 20, 23,
+    16, 13, 12, 18, 7, 22, 15, 26, 39, 29, 36, 25, 37, 45, 34, 30, 35, 44, 38, 28, 43,
+    48, 49, 46, 41, 47, 31, 27, 33, 42, 32, 40,
+]  # fmt: skip
+
 _TODAYS_STREAMS = {
-    (1, 0): [85, 90, 75, 86, 87, 79, 77, 81, 94, 84, 93, 80, 95, 88, 76, 82, 83, 91, 78, 89, 92,
-             96, 59, 65, 56, 69, 51, 72, 62, 68, 55, 60, 53, 63, 50, 73, 61, 57, 54, 67, 70, 74,
-             71, 64, 58, 66, 52, 8, 17, 6, 4, 5, 24, 10, 9, 0, 14, 19, 2, 1, 21, 11, 3, 20, 23,
-             16, 13, 12, 18, 7, 22, 15, 26, 39, 29, 36, 25, 37, 45, 34, 30, 35, 44, 38, 28, 43,
-             48, 49, 46, 41, 47, 31, 27, 33, 42, 32, 40],
-    (3, 0): [85, 86, 77, 84, 95, 82, 78, 96, 56, 72, 55, 63, 61, 67, 71, 66, 17, 5, 9, 19, 21,
-             20, 13, 7, 26, 36, 45, 35, 28, 49, 47, 33, 40],
-    (3, 2): [75, 79, 94, 80, 76, 91, 92, 65, 51, 68, 53, 73, 54, 74, 58, 8, 4, 10, 14, 1, 3, 16,
-             18, 15, 29, 37, 30, 38, 48, 41, 27, 32],
-    (4, 0): [85, 87, 94, 95, 83, 92, 56, 62, 53, 61, 70, 58, 17, 24, 14, 21, 23, 18, 26, 25, 30,
-             28, 46, 27, 40],
-    (4, 3): [86, 81, 80, 82, 89, 65, 72, 60, 73, 67, 64, 8, 5, 0, 1, 20, 12, 15, 36, 34, 38, 49,
-             31, 32],
-}  # fmt: skip
+    (1, 0): _FULL_STREAM,
+    (3, 0): _FULL_STREAM[0:33],
+    (3, 2): _FULL_STREAM[65:97],
+    (4, 0): _FULL_STREAM[0:25],
+    (4, 3): _FULL_STREAM[73:97],
+}
 
 
 @pytest.mark.parametrize("drop_remainder", [False, True])
@@ -107,7 +107,8 @@ def test_no_reshards_matches_todays_stream(
         rank, worker, workers = (joint // 2, joint % 2, 2) if stride == 4 else (joint, 0, 1)
         ids = _stream(ds, rank, stride // workers, worker, workers)
         if drop_remainder:
-            expected = expected[: _N_ROWS // stride]
+            n = _N_ROWS // stride
+            expected = _FULL_STREAM[joint * n : (joint + 1) * n]
         assert [index[i] for i in ids] == expected
 
 
@@ -371,3 +372,36 @@ def test_layered_resume_without_sources_raises(tmp_path: Path) -> None:
     mix.set_resume_rows([4])
     with pytest.raises(ValueError, match="needs per-source positions"):
         _mix_stream(mix, 0, 1)
+
+
+def test_reshard_multiple_surviving_intervals_in_single_row_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multiple surviving reshard intervals inside one row group read that RG only once."""
+    shard_dir = tmp_path / "one_rg"
+    shard_dir.mkdir()
+    recs = [(f"id{i:02d}", "ACDEF") for i in range(20)]
+    write_sequence_shards(shard_dir, recs, n_shards=1, row_group_size=20)
+
+    ds = ShardedProteinDataset(shard_dir, seed=5, drop_remainder=False)
+    full = _stream(ds, 0, 1)
+    old_streams = _streams(ds, 4)
+    consumed_counts = [2, 1, 3, 0]
+    consumed = set(_consume(old_streams, consumed_counts))
+    expected_remaining = [rid for rid in full if rid not in consumed]
+
+    ds.set_reshards([Reshard(stride=4, epochs=[0] * 4, rows=consumed_counts)])
+    real_read = dataset_mod._read_row_group_table
+    calls = 0
+
+    def spy_read(path: Path, rg_idx: int, columns: list[str]) -> object:
+        nonlocal calls
+        calls += 1
+        return real_read(path, rg_idx, columns)
+
+    monkeypatch.setattr(dataset_mod, "_read_row_group_table", spy_read)
+    w0 = _stream(ds, 0, 2)
+    assert calls == 1  # single RG read once even though 3 disjoint surviving intervals overlap it
+    w1 = _stream(ds, 1, 2)
+    assert calls == 2
+    assert w0 + w1 == expected_remaining

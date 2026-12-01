@@ -630,3 +630,120 @@ def test_dataset_load_teacher_contacts_shared_neff_gate_and_guards(tmp_path: Pat
             ValueError, match="incompatible with shards containing 'teacher_contacts'"
         ):
             ShardedProteinDataset(bad_members, sample_members=mode, load_teacher_contacts=True)
+
+
+# --------------------------------------------------------------------------- #
+# Row-group streaming & contiguous worker partitioning
+# --------------------------------------------------------------------------- #
+
+
+def test_row_group_contiguous_read_amplification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contiguous partitioning + row-group reads eliminate O(stride) shard read amplification."""
+    shard_dir = tmp_path / "rg_shards"
+    shard_dir.mkdir()
+    records = [(f"r{i:03d}", "ACDEFGHIKL"[: 4 + (i % 6)]) for i in range(160)]
+    write_sequence_shards(shard_dir, records, n_shards=4, row_group_size=10)
+
+    calls: list[tuple[str, int]] = []
+    real_read = dataset_mod._read_row_group_table
+
+    def spy_read(path: Path, rg_idx: int, columns: list[str]) -> pa.Table:
+        calls.append((path.name, rg_idx))
+        return real_read(path, rg_idx, columns)
+
+    monkeypatch.setattr(dataset_mod, "_read_row_group_table", spy_read)
+
+    collected: list[str] = []
+    world_size, num_workers = 4, 2
+    stride = world_size * num_workers
+    for rank in range(world_size):
+        for worker in range(num_workers):
+            before = len(calls)
+            _set_context(monkeypatch, rank, world_size, worker, num_workers)
+            ds = ShardedProteinDataset(shard_dir, seed=7)
+            ds.set_epoch(1)
+            collected.extend(_ids(ds))
+            assert len(calls) - before <= 3  # 20 rows / 10 per RG -> at most 3 overlapping RGs
+
+    assert len(collected) == 160
+    assert sorted(collected) == sorted(r[0] for r in records)
+    assert len(calls) <= 16 + stride - 1  # ~1x read amp, not 8x * 4 shards
+
+
+@pytest.mark.parametrize("drop_remainder", [False, True])
+def test_stride_exceeds_row_groups_and_total_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drop_remainder: bool
+) -> None:
+    """When stride > num_row_groups (and > total_rows), idle workers do zero Parquet reads."""
+    shard_dir = tmp_path / f"small_drop_{drop_remainder}"
+    shard_dir.mkdir()
+    records = [(f"s{i}", "ACDEF") for i in range(5)]
+    write_sequence_shards(shard_dir, records, n_shards=1, row_group_size=3)
+
+    real_read = dataset_mod._read_row_group_table
+    collected: list[str] = []
+    for rank in range(8):
+        worker_calls = 0
+
+        def spy_read(path: Path, rg_idx: int, columns: list[str]) -> pa.Table:
+            nonlocal worker_calls
+            worker_calls += 1
+            return real_read(path, rg_idx, columns)
+
+        monkeypatch.setattr(dataset_mod, "_read_row_group_table", spy_read)
+        _set_context(monkeypatch, rank, 8, 0, 1)
+        ds = ShardedProteinDataset(shard_dir, seed=0, drop_remainder=drop_remainder)
+        rows = _ids(ds)
+        assert len(rows) == ds.stream_length()
+        if ds.stream_length() == 0:
+            assert worker_calls == 0
+        collected.extend(rows)
+
+    if drop_remainder:
+        assert collected == []
+    else:
+        assert sorted(collected) == [f"s{i}" for i in range(5)]
+
+
+def test_empty_shard_and_empty_row_group_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Zero-row shards and zero-row row groups omit units and are never read."""
+    shard_dir = tmp_path / "with_empties"
+    shard_dir.mkdir()
+    schema = pa.schema([("sequence_id", pa.large_string()), ("sequence", pa.large_string())])
+    # Shard 0: completely empty (0 rows)
+    pq.write_table(
+        pa.table(
+            {
+                "sequence_id": pa.array([], pa.large_string()),
+                "sequence": pa.array([], pa.large_string()),
+            }
+        ),
+        shard_dir / "shard_000.parquet",
+    )
+    # Shard 1: non-empty RG 0, empty RG 1 (0 rows), non-empty RG 2
+    with pq.ParquetWriter(shard_dir / "shard_001.parquet", schema) as writer:
+        writer.write_table(
+            pa.table({"sequence_id": ["a", "b"], "sequence": ["AC", "DE"]}, schema=schema)
+        )
+        writer.write_table(pa.table({"sequence_id": [], "sequence": []}, schema=schema))
+        writer.write_table(
+            pa.table({"sequence_id": ["c", "d"], "sequence": ["FG", "HI"]}, schema=schema)
+        )
+
+    calls: list[tuple[str, int]] = []
+    real_read = dataset_mod._read_row_group_table
+
+    def spy_read(path: Path, rg_idx: int, columns: list[str]) -> pa.Table:
+        calls.append((path.name, rg_idx))
+        return real_read(path, rg_idx, columns)
+
+    monkeypatch.setattr(dataset_mod, "_read_row_group_table", spy_read)
+    ds = ShardedProteinDataset(shard_dir, shuffle_shards=False, shuffle_rows=False)
+    assert len(ds) == 4
+    assert _ids(ds) == ["a", "b", "c", "d"]
+    assert all(name == "shard_001.parquet" for name, _ in calls)
+    assert len(calls) == 2

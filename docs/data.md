@@ -611,22 +611,26 @@ packing the `k = 1` upper triangle (`0` where `orig_j - orig_i < contact_min_sep
 the sorted `int32` original residue indices as a 6th tuple element on `teacher_contact_meta`.
 Evaluation dataloaders never load teacher logits or contacts.
 
-Only the needed columns are read (`pq.read_table(columns=[...])`). There is no
+Only the needed columns are read, one row group at a time
+(`ParquetFile.read_row_group(rg_idx, columns=[...])`). There is no
 HuggingFace `datasets` integration; parquet is the only on-disk format.
 
 `ShardedProteinDataset` is an `IterableDataset` (streaming, not map-style). It
-discovers shards and their row counts from parquet metadata at construction (no
-data loaded), shuffles per epoch via `set_epoch(epoch)` with two independent
-granularities (shard order and within-shard row order), and stripes rows across
-the joint `(world_rank, worker_id)` index so every rank/worker sees a disjoint,
-gap-free slice independent of launcher behavior. `InterleavedDataset` mixes
-multiple sources by sampling fraction (normalized to 1.0); exhausted sources
-re-initialize so unequal sizes keep mixing at the target ratio. With
-`data.reshuffle_on_refill` (the default) each such refill reads the source in a fresh
-order, so an oversampled source is not replayed as the same sequence of rows. With
-`data.drop_last` (the default) every `(rank, worker)` stream gets the same number of
-rows per epoch and partial batches are dropped, so all ranks run the same number of
-full batches per epoch.
+discovers shards and their non-empty row groups from parquet footer metadata at
+construction (no data loaded), shuffles per epoch via `set_epoch(epoch)` at two
+independent granularities (row-group order across shards, and within-row-group
+row order), and partitions the surviving logical stream into disjoint, gap-free
+**contiguous slices** across the joint `(world_rank, worker_id)` index
+independent of launcher behavior. Each worker therefore reads only the row
+groups overlapping its slice (rather than every worker reading every shard),
+keeping read amplification near `1×` and bounding per-worker memory to a single
+row group. `InterleavedDataset` mixes multiple sources by sampling fraction
+(normalized to 1.0); exhausted sources re-initialize so unequal sizes keep
+mixing at the target ratio. With `data.reshuffle_on_refill` (the default) each
+such refill reads the source in a fresh order, so an oversampled source is not
+replayed as the same sequence of rows. With `data.drop_last` (the default) every
+`(rank, worker)` stream gets the same number of rows per epoch and partial
+batches are dropped, so all ranks run the same number of full batches per epoch.
 
 ## Tokenizer
 
@@ -795,11 +799,12 @@ below only load. The harness gets all its data through `oplm.data`; there is no
 
 ## Why the data is shuffled
 
-Shuffling in the loader is per shard: every rank and worker reads the same shard at
-the same time, so each training batch comes from one shard per source for many
-consecutive steps. That is only iid if each shard is a random sample of its source.
-Data written in a sorted or clustered order (for example, by cluster) must be
-shuffled globally across shards before training.
+Shuffling in the loader is per row group: each `(rank, worker)` reads a
+contiguous slice of row groups independently, so different ranks read distinct
+row groups concurrently while each worker stays inside one row group for many
+consecutive steps. That is only iid if each row group is a random sample of its
+source. Data written in a sorted or clustered order (for example, by cluster)
+must be shuffled globally across shards before training.
 
 The late-loss investigation found why: the loss jump at epoch boundaries was
 train-loss flattery, not harder data. Cluster-ordered deepclust70 shards, read in
