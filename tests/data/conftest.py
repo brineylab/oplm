@@ -73,6 +73,7 @@ def write_sequence_shards(
     id_prefix: str = "",
     with_weights: bool = False,
     weights_fn: Callable[[str], list[float]] | None = None,
+    row_group_size: int | None = None,
 ) -> Path:
     """Write ``records`` as ``n_shards`` parquet shards under ``directory``.
 
@@ -111,7 +112,11 @@ def write_sequence_shards(
             columns["masking_weights"] = pa.array(
                 [weights_fn(seq) for seq in seqs], type=pa.list_(pa.float64())
             )
-        pq.write_table(pa.table(columns), directory / f"shard_{shard_idx:03d}.parquet")
+        pq.write_table(
+            pa.table(columns),
+            directory / f"shard_{shard_idx:03d}.parquet",
+            row_group_size=row_group_size,
+        )
     return directory
 
 

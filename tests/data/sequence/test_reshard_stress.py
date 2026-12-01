@@ -48,8 +48,8 @@ def mix_root(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, list[Count
     recs = _load_real_records(_N)
     (root / "a").mkdir()
     (root / "b").mkdir()
-    write_sequence_shards(root / "a", recs[:37], n_shards=3, id_prefix="a:")
-    write_sequence_shards(root / "b", recs[37:], n_shards=4, id_prefix="b:")
+    write_sequence_shards(root / "a", recs[:37], n_shards=3, id_prefix="a:", row_group_size=7)
+    write_sequence_shards(root / "b", recs[37:], n_shards=4, id_prefix="b:", row_group_size=7)
     ids = [Counter(f"a:{r}" for r, _ in recs[:37]), Counter(f"b:{r}" for r, _ in recs[37:])]
     return root, ids
 

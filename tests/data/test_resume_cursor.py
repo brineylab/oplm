@@ -14,7 +14,6 @@ import dataclasses
 import logging
 from typing import TYPE_CHECKING
 
-import pyarrow.parquet as pq
 import pytest
 from torch.utils.data import DataLoader
 
@@ -61,11 +60,11 @@ def test_resumed_stream_is_baseline_suffix(sequence_shards: Path) -> None:
     baseline = _ids(baseline_ds)
     stream_len = len(baseline)
 
-    # shard0_len: number of rows the (rank=0, worker=0) stream draws from the
-    # first shard in this epoch's shuffled shard order.
+    # unit0_len: number of rows the (rank=0, worker=0) stream draws from the
+    # first unit in this epoch's shuffled order.
     epoch_seed = dataset_mod._epoch_seed(0, 0)
-    shard_order = baseline_ds._shard_order(epoch_seed)
-    n_rows0 = baseline_ds._rows_per_shard[shard_order[0]]
+    unit_order = baseline_ds._unit_order(epoch_seed)
+    n_rows0 = baseline_ds._units[unit_order[0]][3]
     shard0_len = len(range(0, n_rows0, 1))  # stride=1 in this single-process context
 
     for skip in {0, 1, shard0_len, shard0_len + 3, stream_len + 2}:
@@ -140,17 +139,17 @@ def test_skip_avoids_reading_fully_skipped_shards(
     ds.set_epoch(0)
 
     epoch_seed = dataset_mod._epoch_seed(0, 0)
-    shard_order = ds._shard_order(epoch_seed)
-    shard0_len = ds._rows_per_shard[shard_order[0]]
+    unit_order = ds._unit_order(epoch_seed)
+    shard0_len = ds._units[unit_order[0]][3]
 
-    # Land the skip 1 row into shard 2 (index 1 in shard_order).
+    # Land the skip 1 row into shard 2 (index 1 in unit_order).
     skip = shard0_len + 1
     _arm_skip(ds, skip)
 
     calls = 0
-    original = pq.read_table
+    original = dataset_mod._read_row_group_table
 
-    def _counting_read_table(*args: object, **kwargs: object) -> object:
+    def _counting_read_rg(*args: object, **kwargs: object) -> object:
         nonlocal calls
         calls += 1
         return original(*args, **kwargs)  # type: ignore[arg-type]
@@ -158,13 +157,40 @@ def test_skip_avoids_reading_fully_skipped_shards(
     import pytest as _pytest  # local import to avoid polluting module namespace
 
     monkeypatch = _pytest.MonkeyPatch()
-    monkeypatch.setattr(dataset_mod.pq, "read_table", _counting_read_table)
+    monkeypatch.setattr(dataset_mod, "_read_row_group_table", _counting_read_rg)
     try:
         list(ds)
     finally:
         monkeypatch.undo()
 
     assert calls == 2
+
+
+def test_mid_shard_skip_never_reads_skipped_row_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Skipping past RG 0 of a multi-RG shard never reads RG 0."""
+    shard_dir = tmp_path / "multi_rg_skip"
+    shard_dir.mkdir()
+    records = [(f"r{i:02d}", "ACDEF") for i in range(30)]
+    from tests.data.conftest import write_sequence_shards
+
+    write_sequence_shards(shard_dir, records, n_shards=1, row_group_size=10)
+    ds = ShardedProteinDataset(shard_dir, seed=0, shuffle_shards=False, shuffle_rows=False)
+    ds.set_epoch(0)
+    _arm_skip(ds, 12)
+
+    seen_rgs: list[int] = []
+    real_read = dataset_mod._read_row_group_table
+
+    def spy_read(path: Path, rg_idx: int, columns: list[str]) -> object:
+        seen_rgs.append(rg_idx)
+        return real_read(path, rg_idx, columns)
+
+    monkeypatch.setattr(dataset_mod, "_read_row_group_table", spy_read)
+    rows = _ids(ds)
+    assert rows == [f"r{i:02d}" for i in range(12, 30)]
+    assert seen_rgs == [1, 2]
 
 
 # --------------------------------------------------------------------------- #
