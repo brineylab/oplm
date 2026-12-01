@@ -217,6 +217,8 @@ class FoldTask:
             atoms_per_token_budget=run.atoms_per_token_budget,
             atom_pad_multiple=atom_pad_multiple,
         )
+        from oplm.training.straggler import enable_worker_gc
+
         num_workers = cfg.data.num_workers
         return DataLoader(
             dataset,
@@ -225,6 +227,7 @@ class FoldTask:
             num_workers=num_workers,
             pin_memory=cfg.data.pin_memory,
             prefetch_factor=cfg.data.prefetch_factor if num_workers > 0 else None,
+            worker_init_fn=enable_worker_gc if num_workers > 0 else None,
         )
 
     def step(self, model: nn.Module, batch: Any) -> StepResult:

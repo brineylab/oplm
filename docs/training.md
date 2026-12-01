@@ -586,6 +586,28 @@ process spent blocked on the DataLoader; near 0 unless data loading starves the 
 and under Muon `train/lr_adamw` (the auxiliary AdamW optimizer's first group —
 `train/lr` is the Muon LR).
 
+**Straggler and host-memory diagnostics (`perf/*`, always on)** — every `train.log_every`
+steps, the trainer reduces window maxima and minima across all ranks (no added CUDA
+synchronizations) and logs: `perf/gc_max_s` and `perf/gc_gen2_max_s` (worst single-step
+Python GC and Gen-2 GC pause on any rank), `perf/gc_gen2_collected` (max Gen-2 collected
+objects across ranks), `perf/data_wait_max_s` (worst single-step DataLoader wait on any
+rank), `perf/phase_skew_max_s` (max cross-rank skew across unsynced work phases
+`data_wait`, `forward`, `backward`, `optimizer`) and `perf/sync_skew_max_s` (max
+cross-rank skew across barrier-wait phases `clip`, `sync`), `perf/rss_rank0_gb` /
+`perf/rss_min_gb` / `perf/rss_max_gb` (main-process resident memory in GiB), and on CUDA
+`perf/cuda_alloc_retries` (max `num_alloc_retries` delta) and
+`perf/cuda_host_allocated_max_gb` (max `CachingHostAllocator` active + cached pinned pool
+in GiB). Past `train.throughput_warmup_steps`, windows with significant GC, allocator
+retries, or phase skew also emit a single `straggler outlier` `INFO` log line naming the
+offending phase and rank.
+
+**Rank-synchronized cyclic GC (`train.gc_collect_every=N`, off by default)** — on large
+multi-node runs, independent CPython Gen-2 collections drift out of phase across ranks and
+stall collectives. Setting `train.gc_collect_every=N` disables automatic cyclic GC in the
+training process (while keeping automatic GC enabled in `DataLoader` workers) and runs
+`gc.collect(1)` every `N` optimizer steps plus full `gc.collect(2)` at eval/checkpoint
+steps and every `10 * N` steps, outside the throughput timer (logged as `perf/gc_sync_s`).
+
 **Weight-norm diagnostics** (`train.weight_diag_every=N`, off by default): every N
 optimizer steps, `diag/weight_rms/<group>` (pooled RMS of the group's weights) and
 `diag/update_ratio/<group>` (that step's update RMS divided by the weight RMS — the

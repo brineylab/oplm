@@ -122,6 +122,10 @@ train:
   compile_dynamic: true   # true | false | null(auto) — torch.compile dynamic flag
   throughput_warmup_steps: 50
   peak_tflops: null   # set device peak (TFLOPs) to log MFU
+  # Disable automatic Python cyclic GC in the training process and run rank-synchronized
+  # gc.collect(1) every N optimizer steps (plus full gc.collect() at eval/checkpoint
+  # boundaries and every 10*N steps). null leaves automatic GC untouched.
+  gc_collect_every: null
 
   # Training-stability diagnostics (see docs/mup-lr.md, "Stability diagnostics").
   # When true, logs the pre-clip global grad norm every training log and runs an

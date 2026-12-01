@@ -32,6 +32,7 @@ from oplm.data.sequence.batching import TokenBatcher
 from oplm.data.sequence.collate import MLMCollator
 from oplm.data.sequence.dataset import InterleavedDataset, ShardedProteinDataset
 from oplm.data.tokenizer import get_tokenizer
+from oplm.training.straggler import enable_worker_gc
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -258,6 +259,7 @@ def _build_dataloader(
             num_workers=num_workers,
             pin_memory=cfg.data.pin_memory,
             prefetch_factor=cfg.data.prefetch_factor if num_workers > 0 else None,
+            worker_init_fn=enable_worker_gc if num_workers > 0 else None,
             drop_last=drop_last,
         ),
     )
