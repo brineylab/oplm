@@ -123,9 +123,10 @@ train:
   throughput_warmup_steps: 50
   peak_tflops: null   # set device peak (TFLOPs) to log MFU
   # Disable automatic Python cyclic GC in the training process and run rank-synchronized
-  # gc.collect(1) every N optimizer steps (plus full gc.collect() at eval/checkpoint
-  # boundaries and every 10*N steps). null leaves automatic GC untouched.
-  gc_collect_every: null
+  # gc.collect(1) every N optimizer steps (plus full gc.collect(2) at eval/checkpoint
+  # boundaries and every 10*N steps). Verified at 500 on 32-node B200 DDP (#161); null
+  # leaves automatic GC untouched (and remains bare TrainConfig()'s fallback).
+  gc_collect_every: 500
 
   # Training-stability diagnostics (see docs/mup-lr.md, "Stability diagnostics").
   # When true, logs the pre-clip global grad norm every training log and runs an

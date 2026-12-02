@@ -1282,6 +1282,7 @@ class Trainer:
                         if self._window_gc_sync_max_s is None
                         else max(self._window_gc_sync_max_s, sync_gc_dt)
                     )
+                    self.accelerator.wait_for_everyone()
 
                 # Restart the step timer AFTER eval/checkpoint/sync-GC so their wall time
                 # is excluded from the next step's measurement.

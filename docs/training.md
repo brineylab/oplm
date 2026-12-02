@@ -601,12 +601,15 @@ in GiB). Past `train.throughput_warmup_steps`, windows with significant GC, allo
 retries, or phase skew also emit a single `straggler outlier` `INFO` log line naming the
 offending phase and rank.
 
-**Rank-synchronized cyclic GC (`train.gc_collect_every=N`, off by default)** — on large
-multi-node runs, independent CPython Gen-2 collections drift out of phase across ranks and
-stall collectives. Setting `train.gc_collect_every=N` disables automatic cyclic GC in the
-training process (while keeping automatic GC enabled in `DataLoader` workers) and runs
-`gc.collect(1)` every `N` optimizer steps plus full `gc.collect(2)` at eval/checkpoint
-steps and every `10 * N` steps, outside the throughput timer (logged as `perf/gc_sync_s`).
+**Rank-synchronized cyclic GC (`train.gc_collect_every`, `500` by default)** — on large
+multi-node compiled DDP runs, automatic CPython Gen-2 collections pause individual ranks for
+~`0.6–1.2s` mid-forward and drift out of phase across ranks, stalling bucket all-reduces in
+periodic waves and lifting the step-time floor ([methods/evidence/synchronized-gc](methods/evidence/synchronized-gc/README.md)).
+With `train.gc_collect_every=N` (`500` in `src/oplm/configs/train/base.yaml`; `null` leaves
+automatic GC untouched), the trainer disables automatic cyclic GC in the main process (keeping
+automatic GC enabled in `DataLoader` workers) and runs `gc.collect(1)` every `N` optimizer
+steps plus full `gc.collect(2)` at eval/checkpoint steps and every `10 * N` steps, followed by
+a process-group barrier outside the throughput timer (`perf/gc_sync_s`).
 
 **Weight-norm diagnostics** (`train.weight_diag_every=N`, off by default): every N
 optimizer steps, `diag/weight_rms/<group>` (pooled RMS of the group's weights) and

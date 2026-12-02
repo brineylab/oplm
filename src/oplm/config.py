@@ -221,7 +221,8 @@ class TrainConfig:
     profile_steps: int = 20
     # Opt-in rank-synchronized Python cyclic GC cadence (optimizer steps): disables
     # automatic GC in the training process and runs gc.collect(1) every N steps plus
-    # full gc.collect(2) at eval/checkpoint boundaries and every 10*N steps. None = off.
+    # full gc.collect(2) at eval/checkpoint boundaries and every 10*N steps. None = off
+    # (bare TrainConfig() fallback; configs/train/base.yaml sets 500).
     gc_collect_every: int | None = None
 
     def __post_init__(self) -> None:

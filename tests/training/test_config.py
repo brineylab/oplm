@@ -437,6 +437,7 @@ _TRAIN_PRODUCTION_OVERRIDES = {
     "adamw_lr_mult",
     "embedding_weight_decay",
     "weight_decay_to_init",
+    "gc_collect_every",
 }
 
 
@@ -1075,8 +1076,9 @@ def test_validate_distill_compat_contact_layers_depth() -> None:
 
 
 def test_gc_collect_every_validation() -> None:
-    assert load_config([]).train.gc_collect_every is None
-    assert load_config(["train.gc_collect_every=500"]).train.gc_collect_every == 500
+    assert load_config([]).train.gc_collect_every == 500
+    assert load_config(["train.gc_collect_every=null"]).train.gc_collect_every is None
+    assert TrainConfig().gc_collect_every is None
     assert TrainConfig(gc_collect_every=500).gc_collect_every == 500
     for bad in (0, -10, True, False, 1.5):
         with pytest.raises(ValueError, match="gc_collect_every"):
