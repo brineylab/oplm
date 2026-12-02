@@ -9,6 +9,7 @@ process environment or filesystem home. Not marked slow — pure, sub-millisecon
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 from oplm.train import _bootstrap_training_environment
@@ -85,3 +86,23 @@ def test_triton_cache_dir_falls_back_to_tmp(tmp_path: Path) -> None:
     expected = tmp_root / "oplm-triton-cache" / "autotune"
     assert result == expected
     assert expected.is_dir()
+
+
+def test_bootstrap_configures_rank0_info_and_worker_warning(tmp_path: Path) -> None:
+    """Rank 0 defaults to INFO, non-zero ranks to WARNING, and existing handlers stay untouched."""
+    r0 = logging.Logger("isolated_rank0")
+    _bootstrap_training_environment({"RANK": "0"}, home_dir=tmp_path, root_logger=r0)
+    assert r0.level == logging.INFO
+    assert len(r0.handlers) == 1
+
+    r3 = logging.Logger("isolated_rank3")
+    _bootstrap_training_environment({"RANK": "3"}, home_dir=tmp_path, root_logger=r3)
+    assert r3.level == logging.WARNING
+    assert len(r3.handlers) == 1
+
+    preconfigured = logging.Logger("isolated_preconfigured", level=logging.ERROR)
+    sentinel = logging.NullHandler()
+    preconfigured.addHandler(sentinel)
+    _bootstrap_training_environment({"RANK": "0"}, home_dir=tmp_path, root_logger=preconfigured)
+    assert preconfigured.level == logging.ERROR
+    assert preconfigured.handlers == [sentinel]

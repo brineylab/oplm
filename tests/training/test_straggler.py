@@ -385,8 +385,17 @@ def test_trainer_emits_perf_metrics_and_sync_gc(
     )
     rec = FullRecordingCallback()
     trainer = Trainer(cfg, callbacks=[rec])
+    orig_wait = trainer.accelerator.wait_for_everyone
+    wait_steps: list[int] = []
+
+    def _record_wait() -> None:
+        wait_steps.append(trainer.global_step)
+        orig_wait()
+
+    monkeypatch.setattr(trainer.accelerator, "wait_for_everyone", _record_wait)
     trainer.train()
 
+    assert wait_steps == [2, 4]
     assert gc.isenabled() is True
     assert list(gc.callbacks) == callbacks_before
 

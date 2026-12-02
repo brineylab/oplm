@@ -66,13 +66,31 @@ def _set_deepspeed_logger_enabled(enabled: bool) -> None:
     logger.disabled = not enabled
 
 
+def _configure_logging(
+    env: MutableMapping[str, str],
+    *,
+    root_logger: logging.Logger | None = None,
+) -> None:
+    target = root_logger if root_logger is not None else logging.getLogger()
+    if target.handlers:
+        return
+    rank = env.get("RANK", env.get("SLURM_PROCID", "0"))
+    level = logging.INFO if rank == "0" else logging.WARNING
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    target.addHandler(handler)
+    target.setLevel(level)
+
+
 def _bootstrap_training_environment(
     env: MutableMapping[str, str] | None = None,
     *,
     home_dir: Path | None = None,
     tmp_dir: Path | None = None,
+    root_logger: logging.Logger | None = None,
 ) -> Path:
     runtime_env = os.environ if env is None else env
+    _configure_logging(runtime_env, root_logger=root_logger)
     deepspeed_enabled = _env_flag_is_enabled(runtime_env.get(_DEEPSPEED_OPT_IN_ENV))
 
     if not deepspeed_enabled:
