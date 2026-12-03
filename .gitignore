@@ -175,6 +175,7 @@ cython_debug/
 .worktrees/
 
 # Local agent execution state
+.claude/
 .superpowers/
 
 # PyPI configuration file
