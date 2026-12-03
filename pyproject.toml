@@ -96,9 +96,9 @@ dev = [
 oplm = "oplm.cli:app"
 
 [project.urls]
-Homepage = "https://github.com/briney/oplm"
-Repository = "https://github.com/briney/oplm"
-Issues = "https://github.com/briney/oplm/issues"
+Homepage = "https://github.com/brineylab/oplm"
+Repository = "https://github.com/brineylab/oplm"
+Issues = "https://github.com/brineylab/oplm/issues"
 
 [tool.hatch.version]
 source = "vcs"

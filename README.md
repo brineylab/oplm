@@ -98,7 +98,7 @@ described in [docs/architecture.md](docs/architecture.md). Contributors start wi
 
 ## Citation
 
-A paper is coming. Until then, cite the repository URL, https://github.com/briney/oplm, and the
+A paper is coming. Until then, cite the repository URL, https://github.com/brineylab/oplm, and the
 commit you used.
 
 ## License

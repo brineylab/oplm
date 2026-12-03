@@ -75,8 +75,8 @@ export WANDB_MODE=offline
 
 if [ -z "$REPO" ]; then
   REPO="$JOB_WORK_DIR/oplm"
-  log "cloning https://github.com/briney/oplm.git@$GIT_REF -> $REPO"
-  git clone --quiet --branch "$GIT_REF" https://github.com/briney/oplm.git "$REPO"
+  log "cloning https://github.com/brineylab/oplm.git@$GIT_REF -> $REPO"
+  git clone --quiet --branch "$GIT_REF" https://github.com/brineylab/oplm.git "$REPO"
 fi
 cd "$REPO"
 git rev-parse HEAD > "$RESULTS/git-rev.txt"

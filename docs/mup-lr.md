@@ -561,12 +561,12 @@ The mechanics of running a decay off a stable-phase checkpoint are in
   See [training.md, *Optimizer and schedule*](training.md#optimizer-and-schedule).
 - **`train.adamw_lr_mult`** was carried over from earlier 170M runs at a smaller batch (AdamW-side
   LR ÷3 against ÷10, first set up as branches in the late-loss investigation,
-  [LATE_LOSS_INVESTIGATION.md](https://github.com/briney/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/docs/LATE_LOSS_INVESTIGATION.md));
+  [LATE_LOSS_INVESTIGATION.md](https://github.com/brineylab/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/docs/LATE_LOSS_INVESTIGATION.md));
   it was held fixed and not re-tuned at 4,194,304 tokens per step.
 - **AdamW-only μP** is the ESM-C comparison recipe in `src/oplm/configs/train/esm-c.yaml`, not the
   production optimizer.
 - The batch-mode funnel this replaces (proxy batch of 2,048 sequences, a depth-ray `transfer`, a
   batch `bridge` and a second replicate) is in
-  [LR_SWEEP.md](https://github.com/briney/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/docs/LR_SWEEP.md),
+  [LR_SWEEP.md](https://github.com/brineylab/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/docs/LR_SWEEP.md),
   and the earlier μP write-up in
-  [MUP.md](https://github.com/briney/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/docs/MUP.md).
+  [MUP.md](https://github.com/brineylab/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/docs/MUP.md).

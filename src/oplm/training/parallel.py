@@ -62,7 +62,7 @@ so an HSDP checkpoint loads under DDP and vice versa.
    it -- but the composition of sharded NS with bf16 compute is unproven at scale. Watch
    the first real Muon+HSDP run's loss curve against a DDP control. The batched,
    rank-distributed ``oplm.training.optim.Muon`` is DDP-only (it needs full replicated
-   matrices); an HSDP version is briney/oplm#128.
+   matrices); an HSDP version is brineylab/oplm#128.
 """
 
 from __future__ import annotations

@@ -384,7 +384,7 @@ with the `split` column), `targets/*.json` (held-out target lists), `checksums.t
 Splits: {splits}
 
 Load with `oplm.fold.data.dataset.StructureDataset(path, split="train", crop_size=384)`;
-see `docs/FOLD.md` in https://github.com/briney/oplm.
+see `docs/FOLD.md` in https://github.com/brineylab/oplm.
 """
 
 

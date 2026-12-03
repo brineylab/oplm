@@ -308,7 +308,7 @@ def stream_replay(
     an epoch through that compiled step mid-run.
 
     Background, the late-loss investigation:
-    https://github.com/briney/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/docs/LATE_LOSS_INVESTIGATION.md
+    https://github.com/brineylab/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/docs/LATE_LOSS_INVESTIGATION.md
     """
     import csv
 

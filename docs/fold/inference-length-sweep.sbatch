@@ -36,7 +36,7 @@ srun --export=ALL \
     export TRITON_CACHE_DIR="$JOB_WORK_DIR/triton" TORCHINDUCTOR_CACHE_DIR="$JOB_WORK_DIR/inductor"
     export CUEQ_TRITON_CACHE_DIR="$JOB_WORK_DIR/cueq" OMP_NUM_THREADS=8
     export UV_PYTHON_INSTALL_DIR=/mnt/data/${SLURM_JOB_USER}/fold-lensweep/uv-python
-    git clone --quiet https://github.com/briney/oplm oplm-src
+    git clone --quiet https://github.com/brineylab/oplm oplm-src
     git -C oplm-src checkout --quiet "$OPLM_REF"
     cd oplm-src
     python -m pip install --quiet uv

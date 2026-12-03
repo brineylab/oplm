@@ -37,7 +37,7 @@ srun --export=ALL \
     unset PYTHONPATH
     # The checkout supplies tests/ and is the installed package (editable), so tests and bench
     # exercise exactly $OPLM_REF.
-    git clone https://github.com/briney/oplm oplm-src
+    git clone https://github.com/brineylab/oplm oplm-src
     git -C oplm-src checkout "$OPLM_REF"
     cd oplm-src
     pip install -e ".[train,dev]"

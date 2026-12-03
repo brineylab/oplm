@@ -53,7 +53,7 @@ console = Console()
 # down, so both observed winners sit interior with headroom below and 0.0063 remains an upper
 # guard. The token-mode refresh passes --lrs to coarse instead (docs/mup-lr.md, "Commands").
 # The batch-mode history is in
-# https://github.com/briney/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/docs/LR_SWEEP.md
+# https://github.com/brineylab/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/docs/LR_SWEEP.md
 SMOKE_LRS = (0.0004, 0.0016, 0.0063)
 COARSE_LRS = (0.0004, 0.00063, 0.001, 0.0016, 0.0025, 0.004, 0.0063)
 OUTPUT_MULTS = (0.5, 1.0, 2.0)
@@ -68,7 +68,7 @@ DEPTH_REFERENCE_LAYERS = 24
 # scaling. The phase verifies that the exponent-corrected LR optimum stays centered as depth
 # varies, rather than sweeping the exponent itself. The exponent's derivation is in
 # docs/mup-lr.md, "Depth correction"; the depth-ray check is described in
-# https://github.com/briney/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/docs/LR_SWEEP.md.
+# https://github.com/brineylab/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/docs/LR_SWEEP.md.
 TRANSFER_DEPTHS = (12, 24, 48)
 TRANSFER_LR_MULTS = (0.625, 1.0, 1.6)
 TRANSFER_DEPTH_EXPONENT = 0.5

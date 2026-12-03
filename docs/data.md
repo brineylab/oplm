@@ -812,4 +812,4 @@ lockstep, gave batches of near-duplicate sequences, so training loss in the firs
 epoch was flattered and then jumped when the order changed. It was resolved by
 replacing deepclust70 `train/` with a globally shuffled copy (2026-10-20). The full
 record is
-[LATE_LOSS_INVESTIGATION.md](https://github.com/briney/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/docs/LATE_LOSS_INVESTIGATION.md).
+[LATE_LOSS_INVESTIGATION.md](https://github.com/brineylab/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/docs/LATE_LOSS_INVESTIGATION.md).

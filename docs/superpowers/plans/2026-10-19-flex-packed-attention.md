@@ -606,9 +606,9 @@ mkdir -p "$RESULTS" "$JOB_WORK_DIR"
 INNER="$RESULTS/run-inner.sh"
 cat > "$INNER" <<'EOF'
 set -euo pipefail
-python -m pip install --quiet "oplm[train] @ git+https://github.com/briney/oplm@$GIT_REF"
+python -m pip install --quiet "oplm[train] @ git+https://github.com/brineylab/oplm@$GIT_REF"
 for script in attention_width_bench.py packing_memory.py; do
-  curl -sSfL "https://raw.githubusercontent.com/briney/oplm/$GIT_REF/docs/perf/$script" \
+  curl -sSfL "https://raw.githubusercontent.com/brineylab/oplm/$GIT_REF/docs/perf/$script" \
     -o "$RESULTS/$script"
 done
 python -m pip freeze | grep -i -E '^(oplm|torch|triton)' > "$RESULTS/pip-freeze.txt"

@@ -113,7 +113,7 @@ The README is for people using the models; the docs under `docs/` hold the detai
 
 - Update the home doc in the same PR as the behavior change.
 - Superseded material is deleted and, where evidence is needed, cited at a pinned commit
-  (`https://github.com/briney/oplm/blob/<sha>/<path>`). There is no archive folder.
+  (`https://github.com/brineylab/oplm/blob/<sha>/<path>`). There is no archive folder.
 - Cite other docs by heading name ("training.md, *Checkpointing and resume*"), never by section
   number. Mark missing content with `> **Pending:** <what is missing> (waiting on <issue or run>).`
 - `docs/methods/` holds the justification and results for every production choice, for the

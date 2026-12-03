@@ -50,7 +50,7 @@ export OMP_NUM_THREADS=8
 python -m pip install --quiet uv
 python -m uv venv --allow-existing --seed --python 3.12 "$VENV"
 python -m uv pip install --quiet --python "$VENV/bin/python" \
-  "oplm[train,fold,esmc] @ git+https://github.com/briney/oplm@$GIT_REF"
+  "oplm[train,fold,esmc] @ git+https://github.com/brineylab/oplm@$GIT_REF"
 python -m uv pip check --python "$VENV/bin/python" || { echo "install broken" >> "$RESULTS/status.txt"; exit 1; }
 # Before activating: the venv's own python has no uv module.
 python -m uv pip freeze --python "$VENV/bin/python" | grep -i -E '^(oplm|esm|torch|transformers|accelerate|cuequivariance)' > "$RESULTS/pip-freeze.txt"

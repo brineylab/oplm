@@ -99,7 +99,7 @@ file list.
    up into the topic docs, then delete it.
 2. **Docs in the tree describe `main` today.** Superseded work is deleted. When a method doc's
    "why" section needs evidence, it links to the file on GitHub at a fixed commit
-   (`https://github.com/briney/oplm/blob/<sha>/docs/…`), so the link survives the deletion.
+   (`https://github.com/brineylab/oplm/blob/<sha>/docs/…`), so the link survives the deletion.
 3. **Docs point to configs instead of copying numbers.** Recipe docs name the shipped YAML
    (`src/oplm/configs/train/base.yaml`, `configs/model/presets/*.yaml`, `configs/data/base.yaml`)
    and the fields that matter. They don't transcribe values. Derived quantities (tokens per step,
@@ -227,7 +227,7 @@ comparison, the looped stage, the research architecture toggles) stay documented
 docs (`config.md`, `architecture.md`, `training.md`) and are kept off the reproduce path. When it's
 unclear whether something is final or superseded, ask the user rather than guess.
 
-## Pending until the long runs finish (briney/oplm#55, #58)
+## Pending until the long runs finish (brineylab/oplm#55, #58)
 
 These sections get written with an explicit "pending" marker that says what result they're
 waiting for:

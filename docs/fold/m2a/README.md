@@ -124,7 +124,7 @@ write access (the upload state in `.cache/huggingface/` made it resumable).
 
 ## Clean-environment load
 
-Fresh `uv venv --python 3.11` with `oplm[fold] @ git+https://github.com/briney/oplm@e0ea2fd…`
+Fresh `uv venv --python 3.11` with `oplm[fold] @ git+https://github.com/brineylab/oplm@e0ea2fd…`
 (no checkout of this repository on its path), then
 `hf download brineylab/oplmfold-training-data --repo-type dataset --revision wwpdb-2026-10-12
 --include "wwpdb/2026-10-12/*"` (37 GiB, 82 shards) and a batch of 4 (`clean-env.log`):

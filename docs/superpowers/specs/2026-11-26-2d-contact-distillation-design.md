@@ -1,7 +1,7 @@
 # 2D Contact-Pair Distillation from MSA Pairformer into OPLM
 
 **Date:** 2026-11-26  
-**Board card:** [#138](https://github.com/briney/oplm/issues/138)  
+**Board card:** [#138](https://github.com/brineylab/oplm/issues/138)  
 **Status:** Ready for approval (builder-checked)
 
 ---

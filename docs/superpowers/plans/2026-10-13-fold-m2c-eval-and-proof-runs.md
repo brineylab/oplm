@@ -2262,7 +2262,7 @@ slurm:
     python -m pip install --quiet uv &&
     python -m uv venv --allow-existing --seed --python 3.12 /mnt/data/briney/fold-m2c/venv-w128 &&
     python -m uv pip install --quiet --python /mnt/data/briney/fold-m2c/venv-w128/bin/python
-    "oplm[train,fold,esmc] @ git+https://github.com/briney/oplm@fold-m2c-runs" &&
+    "oplm[train,fold,esmc] @ git+https://github.com/brineylab/oplm@fold-m2c-runs" &&
     python -m uv pip check --python /mnt/data/briney/fold-m2c/venv-w128/bin/python &&
     source /mnt/data/briney/fold-m2c/venv-w128/bin/activate
 ```
@@ -2331,7 +2331,7 @@ export OMP_NUM_THREADS=8
 python -m pip install --quiet uv
 python -m uv venv --allow-existing --seed --python 3.12 "$VENV"
 python -m uv pip install --quiet --python "$VENV/bin/python" \
-  "oplm[train,fold,esmc] @ git+https://github.com/briney/oplm@$GIT_REF"
+  "oplm[train,fold,esmc] @ git+https://github.com/brineylab/oplm@$GIT_REF"
 python -m uv pip check --python "$VENV/bin/python" || { echo "install broken" >> "$RESULTS/status.txt"; exit 1; }
 source "$VENV/bin/activate"
 python -m uv pip freeze | grep -i -E '^(oplm|esm|torch|transformers|accelerate|cuequivariance)' > "$RESULTS/pip-freeze.txt"

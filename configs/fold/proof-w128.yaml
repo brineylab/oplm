@@ -88,6 +88,6 @@ slurm:
     python -m pip install --quiet uv &&
     python -m uv venv --allow-existing --seed --python 3.12 /tmp/oplm-fold-m2c/venv-w128 &&
     python -m uv pip install --quiet --python /tmp/oplm-fold-m2c/venv-w128/bin/python
-    "oplm[train,fold,esmc] @ git+https://github.com/briney/oplm@fold-m2c-runs" &&
+    "oplm[train,fold,esmc] @ git+https://github.com/brineylab/oplm@fold-m2c-runs" &&
     python -m uv pip check --python /tmp/oplm-fold-m2c/venv-w128/bin/python &&
     source /tmp/oplm-fold-m2c/venv-w128/bin/activate

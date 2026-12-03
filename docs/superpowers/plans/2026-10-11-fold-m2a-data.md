@@ -2967,7 +2967,7 @@ with the `split` column), `targets/*.json` (held-out target lists), `checksums.t
 Splits: {splits}
 
 Load with `oplm.fold.data.dataset.StructureDataset(path, split="train", crop_size=384)`;
-see `docs/FOLD.md` in https://github.com/briney/oplm.
+see `docs/FOLD.md` in https://github.com/brineylab/oplm.
 """
 
 
@@ -3801,7 +3801,7 @@ tag and resulting revision sha (`hf repo info <repo> --repo-type dataset` or the
 - [ ] **Step 6: Clean-environment load**
 
 ```bash
-uv venv --python 3.11 /tmp/oplm-clean && uv pip install --python /tmp/oplm-clean/bin/python "oplm[fold] @ git+https://github.com/briney/oplm@$(git rev-parse HEAD)"
+uv venv --python 3.11 /tmp/oplm-clean && uv pip install --python /tmp/oplm-clean/bin/python "oplm[fold] @ git+https://github.com/brineylab/oplm@$(git rev-parse HEAD)"
 hf download <namespace>/<dataset> --repo-type dataset --revision v1-<snapshot> --local-dir /tmp/pdb-check 2>&1 | tail -2
 /tmp/oplm-clean/bin/python - <<'EOF' 2>&1 | tee docs/fold/m2a/clean-env.log
 from functools import partial

@@ -1,6 +1,6 @@
 # 2D Contact Distillation: Random Residue Subsampling (`distill.contact_max_residues`)
 
-**Issue:** [#155](https://github.com/briney/oplm/issues/155)
+**Issue:** [#155](https://github.com/brineylab/oplm/issues/155)
 **Size:** Small change
 
 ## Intent & Why

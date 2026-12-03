@@ -51,7 +51,7 @@ Equivalence, `eval/uniref70/loss`:
 
 W&B project `thebrineylab/oplm-profile`. Cluster outputs under
 `/mnt/home/briney/projects/oplm/mup_redo/distmuon-gates/`, submitted by `distmuon-gates.sh` in the
-parent directory. Discussion: briney/oplm#53 and PR #129.
+parent directory. Discussion: brineylab/oplm#53 and PR #129.
 
 ## Caveats
 

@@ -1,6 +1,6 @@
 # Batched + distributed Muon (DDP) — design
 
-Card: briney/oplm#53. Date: 2026-11-15.
+Card: brineylab/oplm#53. Date: 2026-11-15.
 
 ## Intent
 

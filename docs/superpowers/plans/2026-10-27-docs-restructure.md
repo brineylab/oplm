@@ -21,7 +21,7 @@ rules, readers and "what counts as final" section are requirements of every task
 
 - Rule 1: one fact, one home. Other docs link to that home and don't restate it.
 - Rule 2: docs in the tree describe `main` today. Deleted docs are cited at
-  `https://github.com/briney/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/<path>`
+  `https://github.com/brineylab/oplm/blob/7db9c1bf0155fc9b4c05c8b358b3cf4cd6648f2c/<path>`
   (main at the time of the design). Use exactly this SHA.
 - Rule 3: docs point to configs instead of copying numbers. Name the YAML file and the field
   (`train.lr` in `src/oplm/configs/train/base.yaml`). Derived numbers state their formula.

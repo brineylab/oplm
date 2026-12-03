@@ -66,7 +66,7 @@ W&B project `thebrineylab/oplm_mini-prod` (`1fzs5cby` and `ogpyazen`). Cluster c
 under `/mnt/data/briney/oplm-runs/gc-verify-161/` on `coreweave-alava`; Slurm logs at
 `/mnt/home/briney/logs/gc-verify-1B-arm1-baseline_38646.{out,err}` and
 `/mnt/home/briney/logs/gc-verify-1B-arm2-gc500_38647.{out,err}`. Mechanism:
-[training.md](../../../training.md), *Logging and monitoring*. Discussion: briney/oplm#161 and
+[training.md](../../../training.md), *Logging and monitoring*. Discussion: brineylab/oplm#161 and
 PR #162.
 
 ## Caveats
