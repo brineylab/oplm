@@ -52,6 +52,22 @@ __all__ = [
 ]
 
 _LM_RUN_FIELDS = ("lm_name_or_path", "lm_revision", "lm_max_chain_length")
+_STAGE_MUTABLE_FIELDS = (
+    "attention_backend",
+    "trimul_chunk_size",
+    "pair_dropout",
+    "trunk_dropout",
+    "lm_input_mask_fraction",
+    "recurrence_poisson_mean",
+    "recurrence_min_loops",
+    "recurrence_max_loops",
+    "recurrence_grad_loops",
+    "inference_num_loops",
+    "inference_num_steps",
+    "inference_num_samples",
+    "train_noise_log_mean",
+    "train_noise_log_std",
+)
 _MASK32 = 0xFFFF_FFFF
 
 
@@ -120,18 +136,21 @@ def load_initial_head(source: Path | str, target: FoldConfig) -> OplmForFolding:
     """Load every head tensor from a saved ``hf/`` or ``hf_ema/`` export (``train.init_from``).
 
     The saved architecture must equal ``target`` field for field, except the LM identity fields
-    (``lm_name_or_path``, ``lm_revision``, ``lm_max_chain_length``), which the run owns and which
-    are written onto the loaded config.
+    (``lm_name_or_path``, ``lm_revision``, ``lm_max_chain_length``) and stage-mutable training/
+    runtime hyperparameters (:data:`_STAGE_MUTABLE_FIELDS`), which the new stage owns and which
+    are applied before constructing the model so submodule attributes (e.g. dropout, chunk size)
+    reflect the new stage.
 
     Raises:
         ValueError: An architecture field differs, or tensors are missing or unexpected.
     """
     path = resolve_initialization_source(str(source))
     saved = FoldConfig.from_pretrained(path, local_files_only=True)
+    mutable = set(_LM_RUN_FIELDS) | set(_STAGE_MUTABLE_FIELDS)
     architecture = [
         name
         for name, p in inspect.signature(FoldConfig.__init__).parameters.items()
-        if p.kind == p.KEYWORD_ONLY and name not in _LM_RUN_FIELDS
+        if p.kind == p.KEYWORD_ONLY and name not in mutable
     ]
     differences = [
         f"{k} (saved={getattr(saved, k)!r}, run={getattr(target, k)!r})"
@@ -142,6 +161,10 @@ def load_initial_head(source: Path | str, target: FoldConfig) -> OplmForFolding:
         raise ValueError(
             "init_from head does not match the run's fold.model: " + "; ".join(differences)
         )
+    # Apply stage-mutable fields before construction so submodules (e.g. dropout, trimul chunking)
+    # initialize with the new stage's settings.
+    for name in _STAGE_MUTABLE_FIELDS:
+        setattr(saved, name, getattr(target, name))
     # ``from_pretrained`` would auto-load the LM named by the saved config; the run attaches its
     # own, so clear the name (an unset name attaches nothing) and write the run's identity below.
     saved.lm_name_or_path = None
@@ -192,6 +215,7 @@ class FoldTask:
         )
         model.attach_lm(lm, name_or_path=run.lm, revision=run.lm_revision)
         model.train()
+        model.set_freeze_trunk(run.freeze_trunk)
         model.gradient_checkpointing_enable()
         self.settings = TrainSettings(
             diffusion_samples=run.diffusion_samples,
@@ -205,6 +229,7 @@ class FoldTask:
                 pae=run.loss_pae,
             ),
             min_distillation_plddt=run.min_distillation_plddt,
+            freeze_trunk=run.freeze_trunk,
         )
         self._seed = cfg.train.seed
         self._accum = cfg.train.gradient_accumulation_steps

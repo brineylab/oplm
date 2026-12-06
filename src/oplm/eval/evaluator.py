@@ -82,6 +82,7 @@ class Evaluator:
             return {}
         # Return the eager model without stripping DDP from the live compile wrapper.
         unwrapped = accelerator.unwrap_model(model, keep_torch_compile=False)
+        was_training = getattr(unwrapped, "training", True)
         unwrapped.eval()
         metrics: dict[str, float] = {}
         try:
@@ -89,7 +90,10 @@ class Evaluator:
                 for key, value in task.evaluate(unwrapped, accelerator).items():
                     metrics[f"eval/{task.name}/{key}"] = value
         finally:
-            unwrapped.train()
+            if was_training:
+                unwrapped.train()
+            else:
+                unwrapped.eval()
         return metrics
 
     @property

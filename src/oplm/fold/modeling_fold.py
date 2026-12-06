@@ -28,6 +28,7 @@ milestone.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -148,6 +149,7 @@ class TrainSettings:
     confidence_rollout_steps: int = 20
     weights: LossWeights = LossWeights()
     min_distillation_plddt: float = 0.7
+    freeze_trunk: bool = False
 
     def __post_init__(self) -> None:
         if self.diffusion_samples < 1 or self.confidence_rollout_steps < 1:
@@ -159,6 +161,8 @@ class TrainSettings:
             or not 0.0 <= self.min_distillation_plddt <= 1.0
         ):
             raise ValueError("min_distillation_plddt must be in [0, 1]")
+        if not isinstance(self.freeze_trunk, bool):
+            raise ValueError("freeze_trunk must be a bool")
 
 
 @dataclass
@@ -218,6 +222,17 @@ def _constant(value: Tensor) -> Callable[[int], Tensor]:
     return lambda _t: value
 
 
+_FROZEN_TRUNK_SUBMODULES = (
+    "input_embedder",
+    "language_model",
+    "lm_encoder",
+    "folding_trunk",
+    "parcae",
+    "distogram_head",
+    "structure_head",
+)
+
+
 class OplmForFolding(OplmFoldPreTrainedModel):
     """Frozen LM -> shim -> recurrent pair trunk -> distogram, diffusion and confidence heads."""
 
@@ -232,6 +247,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         self.distogram_head = nn.Linear(config.pair_width, config.distogram_bins, bias=True)
         self.structure_head = StructureHead(config)
         self.confidence_head = ConfidenceHead(config)
+        self._freeze_trunk = False
         object.__setattr__(self, "_lm", None)  # bypass nn.Module registration (spec §6.6)
         self.post_init()
 
@@ -285,10 +301,20 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         if revision is not None:
             self.config.lm_revision = revision
 
+    def set_freeze_trunk(self, enabled: bool = True) -> None:
+        """Freeze every non-confidence submodule and keep it in eval mode across ``train()``."""
+        self._freeze_trunk = bool(enabled)
+        for name, param in self.named_parameters():
+            param.requires_grad_(not self._freeze_trunk or name.startswith("confidence_head."))
+        self.train(self.training)
+
     def train(self, mode: bool = True) -> OplmForFolding:
         super().train(mode)
         if self._lm is not None:
             self._lm.eval()
+        if self._freeze_trunk:
+            for attr in _FROZEN_TRUNK_SUBMODULES:
+                getattr(self, attr).eval()
         return self
 
     def __deepcopy__(self, memo: dict[int, Any]) -> OplmForFolding:
@@ -369,8 +395,9 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             RuntimeError: No LM is attached and ``lm_hidden_states`` is ``None``.
         """
         cfg = self.config
+        freeze = self._freeze_trunk or (train is not None and train.freeze_trunk)
         f = features.to(self.device)
-        if self.training:
+        if self.training and not freeze:
             f = mask_lm_inputs(f, cfg.lm_input_mask_fraction, cfg.lm_mask_token_id)
         if lm_hidden_states is None:
             if self._lm is None:
@@ -399,38 +426,42 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         )
         pair_mask = f.token_mask[:, :, None].float() * f.token_mask[:, None, :].float()
 
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=on_cuda):
-            emb = self.input_embedder(f, block_mask=atom_block_mask)
-            lm_z = self.language_model(lm_hidden_states)
-            if z0 is None:
-                z0 = self.parcae.init_state(emb.z_init, generator=generator)
-            drop = cfg.pair_dropout if self.training else 0.0
-            if drop == 0 and not torch.is_grad_enabled():
-                # Loop-invariant without dropout or gradients: encode once and free the LM pair.
-                inject = _constant(
-                    emb.z_init + self.lm_encoder(lm_z.to(emb.z_init.dtype), pair_mask)
+        trunk_grad = torch.no_grad() if freeze else contextlib.nullcontext()
+        with trunk_grad:
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=on_cuda):
+                emb = self.input_embedder(f, block_mask=atom_block_mask)
+                lm_z = self.language_model(lm_hidden_states)
+                if z0 is None:
+                    z0 = self.parcae.init_state(emb.z_init, generator=generator)
+                drop = cfg.pair_dropout if (self.training and not freeze) else 0.0
+                if drop == 0 and not torch.is_grad_enabled():
+                    # Loop-invariant without dropout or gradients: encode once and free the LM pair.
+                    inject = _constant(
+                        emb.z_init + self.lm_encoder(lm_z.to(emb.z_init.dtype), pair_mask)
+                    )
+                    del lm_z
+                else:
+
+                    def inject(_t: int) -> Tensor:
+                        lm_t = F.dropout(lm_z, drop, training=True) if drop > 0 else lm_z
+                        return emb.z_init + self.lm_encoder(lm_t.to(emb.z_init.dtype), pair_mask)
+
+                z = self.parcae.run(
+                    self.folding_trunk,
+                    inject,
+                    z0=z0.to(emb.z_init.dtype),
+                    pair_mask=pair_mask,
+                    num_loops=loops,
+                    grad_loops=cfg.recurrence_grad_loops
+                    if (self.training and not freeze)
+                    else None,
                 )
-                del lm_z
-            else:
-
-                def inject(_t: int) -> Tensor:
-                    lm_t = F.dropout(lm_z, drop, training=True) if drop > 0 else lm_z
-                    return emb.z_init + self.lm_encoder(lm_t.to(emb.z_init.dtype), pair_mask)
-
-            z = self.parcae.run(
-                self.folding_trunk,
-                inject,
-                z0=z0.to(emb.z_init.dtype),
-                pair_mask=pair_mask,
-                num_loops=loops,
-                grad_loops=cfg.recurrence_grad_loops if self.training else None,
-            )
-            del inject, z0  # the injection and the initial state are not read again
-            z = self.parcae.readout(z, pair_mask)
-        z = z.float()
-        # accelerate's outer autocast would otherwise make these logits bf16 (spec §5.4: fp32)
-        with fp32_autocast_off(self.device):
-            distogram_logits = symmetrized_distogram(self.distogram_head, z)
+                del inject, z0  # the injection and the initial state are not read again
+                z = self.parcae.readout(z, pair_mask)
+            z = z.float()
+            # accelerate's outer autocast would otherwise make these logits bf16 (spec §5.4: fp32)
+            with fp32_autocast_off(self.device):
+                distogram_logits = symmetrized_distogram(self.distogram_head, z)
         if targets is not None:
             return self._train_branch(
                 f, targets, train or TrainSettings(), emb, z, distogram_logits, loops, generator
@@ -495,71 +526,79 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 ~t.is_distillation[:, None] | (t.plddt >= s.min_distillation_plddt)
             )
             supervise_resolved = ~t.is_distillation
-            disto = distogram_loss(
-                distogram_logits,
-                t.coords,
-                coord_mask,
-                f.token_mask,
-                f.distogram_atom_idx,
-                min_dist=cfg.distogram_min_dist,
-                max_dist=cfg.distogram_max_dist,
-            )
-            base = self.structure_head.prepare(
-                s_inputs=emb.s_inputs,
-                z_trunk=z,
-                relpos=emb.relpos,
-                atom_features=emb.atom_features,
-                rope=emb.rope,
-                atom_mask=f.atom_mask,
-                atom_to_token=f.atom_to_token,
-                token_mask=f.token_mask,
-                num_samples=1,
-            )
-            # Diffusion: S samples per example, rows b·S + j; one denoiser call per microbatch
-            # of samples, checkpointed so only one chunk's activations are live at a time.
-            S = s.diffusion_samples
-            micro = S if s.diffusion_microbatch is None else min(s.diffusion_microbatch, S)
-            x_gt = t.coords.float().repeat_interleave(S, 0)
-            res_s = coord_mask.repeat_interleave(S, 0)
-            w_s = res_s.float()
-            x_aug = mask_unresolved_coords(center_random_augmentation(x_gt, w_s), res_s)
-            sigma = cfg.sigma_data * torch.exp(
-                cfg.train_noise_log_mean
-                + cfg.train_noise_log_std * torch.randn(B * S, device=device)
-            )
-            x_noisy = x_aug + sigma[:, None, None] * torch.randn_like(x_aug)
-            x_den = torch.zeros_like(x_noisy)
-            use_ckpt = self.training and torch.is_grad_enabled() and micro < S
-            for start in range(0, S, micro):
-                m = min(micro, S - start)
-                inp = self.structure_head.expand(base, m)
-                index = (
-                    torch.arange(B, device=device)[:, None] * S
-                    + torch.arange(start, start + m, device=device)[None]
-                ).reshape(-1)
-
-                def run(x: Tensor, tt: Tensor, inp: DenoiserInputs = inp) -> Tensor:
-                    return self.structure_head.denoise(x, tt, inp)
-
-                pred = (
-                    checkpoint(run, x_noisy[index], sigma[index], use_reentrant=False)
-                    if use_ckpt
-                    else run(x_noisy[index], sigma[index])
+            freeze = self._freeze_trunk or s.freeze_trunk
+            with torch.no_grad() if freeze else contextlib.nullcontext():
+                disto = distogram_loss(
+                    distogram_logits,
+                    t.coords,
+                    coord_mask,
+                    f.token_mask,
+                    f.distogram_atom_idx,
+                    min_dist=cfg.distogram_min_dist,
+                    max_dist=cfg.distogram_max_dist,
                 )
-                x_den = x_den.index_put((index,), pred)
-            x_aug_sym = resolve_symmetric_atoms(
-                x_den,
-                x_aug,
-                res_s,
-                f.res_type,
-                f.token_mask,
-                f.atom_to_token,
-                f.atom_mask,
-            )
-            mse = diffusion_mse(x_den, x_aug_sym, w_s)
-            lddt = smooth_lddt(x_den, x_aug_sym, res_s)
-            diffusion_term = (edm_weight(sigma, cfg.sigma_data) * mse).mean()
-            lddt_term = lddt.mean()
+                base = self.structure_head.prepare(
+                    s_inputs=emb.s_inputs,
+                    z_trunk=z,
+                    relpos=emb.relpos,
+                    atom_features=emb.atom_features,
+                    rope=emb.rope,
+                    atom_mask=f.atom_mask,
+                    atom_to_token=f.atom_to_token,
+                    token_mask=f.token_mask,
+                    num_samples=1,
+                )
+            if freeze:
+                diffusion_term = z.new_zeros(())
+                lddt_term = z.new_zeros(())
+                sigma_mean = 0.0
+            else:
+                # Diffusion: S samples per example, rows b·S + j; one denoiser call per microbatch
+                # of samples, checkpointed so only one chunk's activations are live at a time.
+                S = s.diffusion_samples
+                micro = S if s.diffusion_microbatch is None else min(s.diffusion_microbatch, S)
+                x_gt = t.coords.float().repeat_interleave(S, 0)
+                res_s = coord_mask.repeat_interleave(S, 0)
+                w_s = res_s.float()
+                x_aug = mask_unresolved_coords(center_random_augmentation(x_gt, w_s), res_s)
+                sigma = cfg.sigma_data * torch.exp(
+                    cfg.train_noise_log_mean
+                    + cfg.train_noise_log_std * torch.randn(B * S, device=device)
+                )
+                x_noisy = x_aug + sigma[:, None, None] * torch.randn_like(x_aug)
+                x_den = torch.zeros_like(x_noisy)
+                use_ckpt = self.training and torch.is_grad_enabled() and micro < S
+                for start in range(0, S, micro):
+                    m = min(micro, S - start)
+                    inp = self.structure_head.expand(base, m)
+                    index = (
+                        torch.arange(B, device=device)[:, None] * S
+                        + torch.arange(start, start + m, device=device)[None]
+                    ).reshape(-1)
+
+                    def run(x: Tensor, tt: Tensor, inp: DenoiserInputs = inp) -> Tensor:
+                        return self.structure_head.denoise(x, tt, inp)
+
+                    pred = (
+                        checkpoint(run, x_noisy[index], sigma[index], use_reentrant=False)
+                        if use_ckpt
+                        else run(x_noisy[index], sigma[index])
+                    )
+                    x_den = x_den.index_put((index,), pred)
+                x_aug_sym = resolve_symmetric_atoms(
+                    x_den,
+                    x_aug,
+                    res_s,
+                    f.res_type,
+                    f.token_mask,
+                    f.atom_to_token,
+                    f.atom_mask,
+                )
+                mse = diffusion_mse(x_den, x_aug_sym, w_s)
+                lddt = smooth_lddt(x_den, x_aug_sym, res_s)
+                diffusion_term = (edm_weight(sigma, cfg.sigma_data) * mse).mean()
+                lddt_term = lddt.mean()
+                sigma_mean = sigma.mean().item()
             # Confidence: a no-grad rollout, then the head on detached trunk outputs.
             with torch.no_grad():
                 rollout = self.structure_head.sample(
@@ -617,12 +656,15 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 res, supervise_resolved.repeat_interleave(res.shape[0] // B, 0), (0,)
             )
             confidence = plddt.mean() + pde.mean() + res_term + w.pae * pae.mean()
-            loss = (
-                w.diffusion_mse * diffusion_term
-                + w.smooth_lddt * lddt_term
-                + w.distogram * disto.mean()
-                + w.confidence * confidence
-            )
+            if freeze:
+                loss = w.confidence * confidence
+            else:
+                loss = (
+                    w.diffusion_mse * diffusion_term
+                    + w.smooth_lddt * lddt_term
+                    + w.distogram * disto.mean()
+                    + w.confidence * confidence
+                )
         metrics = {
             "diffusion_mse": diffusion_term.item(),
             "smooth_lddt": lddt_term.item(),
@@ -633,7 +675,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             "pae": pae.mean().item(),
             "resolved": res_term.item(),
             "loops": float(loops),
-            "sigma_mean": sigma.mean().item(),
+            "sigma_mean": sigma_mean,
         }
         # chains == B: milestone-2 examples are single-chain, so one example is one chain
         return FoldTrainOutput(loss=loss, metrics=metrics, tokens=int(f.token_mask.sum()), chains=B)
