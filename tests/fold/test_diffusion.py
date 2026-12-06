@@ -381,3 +381,30 @@ def test_pair_conditioning_row_chunks_match_the_whole_call_without_grad() -> Non
     z, relpos = torch.randn(2, 7, 7, 32), torch.randn(2, 7, 7, 32)
     with torch.no_grad():
         torch.testing.assert_close(chunked.pair(z, relpos), whole.pair(z, relpos))
+
+
+def test_mask_unresolved_coords_removes_crystallographic_origin_leak() -> None:
+    from oplm.fold.diffusion import mask_unresolved_coords
+
+    g = torch.Generator().manual_seed(0)
+    resolved = torch.tensor([[True, True, True, False, False], [False, False, False, False, False]])
+    base = torch.randn(2, 5, 3, generator=g)
+    base[~resolved] = 0.0
+    shifted = base.clone()
+    shifted[0, resolved[0]] += torch.tensor([150.0, -250.0, 350.0])
+
+    aug_base = mask_unresolved_coords(
+        center_random_augmentation(
+            base, resolved.float(), generator=torch.Generator().manual_seed(7)
+        ),
+        resolved,
+    )
+    aug_shifted = mask_unresolved_coords(
+        center_random_augmentation(
+            shifted, resolved.float(), generator=torch.Generator().manual_seed(7)
+        ),
+        resolved,
+    )
+    torch.testing.assert_close(aug_shifted[0], aug_base[0], atol=1e-4, rtol=0)
+    # All-unresolved row produces finite zeros instead of NaN.
+    assert torch.equal(aug_base[1], torch.zeros(5, 3))

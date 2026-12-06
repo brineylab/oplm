@@ -75,13 +75,15 @@ class Evaluator:
         """Run every task due at ``ctx`` and return merged ``eval/<name>/<metric>`` metrics.
 
         Returns an empty dict (and does no unwrap / no eval-mode toggle) when nothing
-        is due. ``model`` is the WRAPPED model; it is unwrapped here only when needed.
+        is due. ``model`` may be the wrapped live model or an unwrapped EMA module; any
+        distributed/compile wrapper is unwrapped here only when needed.
         """
         due = [t for t in self.tasks if t.schedule.is_due(ctx)]
         if not due:
             return {}
         # Return the eager model without stripping DDP from the live compile wrapper.
         unwrapped = accelerator.unwrap_model(model, keep_torch_compile=False)
+        was_training = getattr(unwrapped, "training", True)
         unwrapped.eval()
         metrics: dict[str, float] = {}
         try:
@@ -89,7 +91,10 @@ class Evaluator:
                 for key, value in task.evaluate(unwrapped, accelerator).items():
                     metrics[f"eval/{task.name}/{key}"] = value
         finally:
-            unwrapped.train()
+            if was_training:
+                unwrapped.train()
+            else:
+                unwrapped.eval()
         return metrics
 
     @property

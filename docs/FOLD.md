@@ -36,7 +36,7 @@ src/oplm/fold/
     ├── metrics.py          # TM-score and lDDT with explicit correspondence and masking
     ├── targets.py          # held-out target loader directly from STRUCTURE_SCHEMA Parquet shards
     ├── monomer.py          # fold and score one chain; score tables, summaries, comparison
-    └── tasks.py            # fold_monomer eval task (in-training scoring of the live model)
+    └── tasks.py            # fold_monomer eval task (in-training scoring; EMA when enabled)
 tests/fold/                 # mirrors src/oplm/fold/; tests/fixtures/fold/structures.parquet
 tests/fold/oracles/         # frozen Boltz-2 loss functions the losses are checked against
 ```
@@ -191,14 +191,23 @@ losses).
 
 **One training step** runs inside `OplmForFolding.forward(features, targets=...)` so DDP
 synchronizes through a single forward pass. In train mode, inner residue tokens on the LM rows are
-masked with probability `0.1` (mask id `32`; never BOS, EOS, or padding), the recurrence loop
-count is a clamped Poisson draw (mean 3, clamped to 1–6; eval uses `inference_num_loops`), the
-trunk runs with gradient through the last 2 loops and per-loop LM-pair dropout, and the distogram
-logits come from the symmetrized final pair. Next, `diffusion_samples` copies of the reference are
-centered, randomly rotated and translated, noised at `σ = 16 · exp(N(−1.2, 1.5))`, and denoised in
-microbatches of `diffusion_microbatch` samples (each chunk checkpointed when
-`diffusion_microbatch < diffusion_samples`). A no-grad `confidence_rollout_steps`-step sampler
-rollout feeds the confidence head on detached trunk outputs. `FoldTrainOutput` returns the
+masked with probability `0.1` (mask id `32`; never BOS, EOS, or padding), `FoldTask` draws a
+rank-identical clamped Poisson loop count (mean 3, clamped to 1–6; eval uses `inference_num_loops`)
+from a step-indexed CPU generator (restored on resume via `sync_aux_schedule`), the trunk runs with
+gradient through the last 2 loops and per-loop LM-pair dropout, and the distogram logits come from
+the symmetrized final pair. Next, `diffusion_samples` copies of the reference are centered,
+randomly rotated and translated (replacing unresolved/masked-out atoms with the sample's augmented
+centroid so no crystallographic origin leaks into the denoiser), noised at
+`σ = 16 · exp(N(−1.2, 1.5))`, and denoised in microbatches of `diffusion_microbatch` samples (each
+chunk checkpointed when `diffusion_microbatch < diffusion_samples`). A no-grad
+`confidence_rollout_steps`-step sampler rollout feeds the confidence head on detached trunk
+outputs. Planar $C_2$ side-chain atom ambiguities (`ARG`, `ASP`, `GLU`, `PHE`, `TYR`) are resolved
+on the detached target before diffusion MSE, smooth lDDT, and pLDDT supervision. For distillation
+examples (`is_distillation=True`), coordinate and distance losses mask out atoms below
+`fold.min_distillation_plddt` (`0.7`), while `resolved` supervision is averaged only over
+experimental examples (`~is_distillation`). Setting `fold.freeze_trunk=true` freezes every
+non-confidence submodule in `.eval()` mode, runs the trunk under `torch.no_grad()`, skips the noisy
+diffusion training loop, and optimizes only `confidence_head`. `FoldTrainOutput` returns the
 weighted loss, detached per-term metrics, valid token count, and example count.
 
 **Losses** (`losses.py`; all fp32 with outer autocast disabled, one value per sample, finite on
@@ -227,10 +236,17 @@ oplm slurm generate --config configs/fold/proof-w256.yaml --name fold-proof-w256
 ```
 
 `FoldTask.build_model` constructs `FoldConfig` from `fold.model` (`build_fold_config`), attaches
-the frozen LM on the process device (bf16 on CUDA), enables block-level gradient checkpointing on
-the pair stacks, and loads a matching `hf/` or `hf_ema/` head when `train.init_from` is set.
-`train.ema_decay` maintains an EMA of trainable head weights saved as `ema.pt` and exported as
-`hf_ema/` without duplicating the frozen LM (`training.md`, *Fault tolerance*). `flops_per_token`
+the frozen LM on the process device (bf16 on CUDA; guarding `lm_max_chain_length + 2 <=
+max_position_embeddings` for `OplmModel`), enables block-level gradient checkpointing on the pair
+stacks, and loads a matching `hf/` or `hf_ema/` head when `train.init_from` is set (permitting
+cross-stage overrides of dropout, chunk size, recurrence loop bounds, noise schedule, and sampling
+hyperparameters while still rejecting architecture shape mismatches). `load_config` automatically
+decouples un-overridden `configs/train/base.yaml` Muon defaults to plain AdamW (`optimizer: adamw`,
+`adamw_lr_mult: 1.0`, `weight_decay_to_init: 0.0`, `embedding_weight_decay: 0.0`), and
+`validate_fold_compat` rejects Muon or token-mode (`train.batch_tokens`) on fold runs.
+`train.ema_decay` maintains an EMA of trainable head weights saved as `ema.pt`, exported as
+`hf_ema/` without duplicating the frozen LM (`training.md`, *Fault tolerance*), and evaluated
+in-loop once `n_averaged > 0` (`evaluation.md`, *Scheduling during training*). `flops_per_token`
 is `None` because fold compute varies with crop, loop count, and sample count.
 
 **Pair-width choice.** The milestone-2 pipeline proof compared pair widths 128 and 256 at matched
@@ -249,7 +265,8 @@ atoms are never scored.
   (`0.5` for `L ≤ 21`), fragment-seeded iterative superposition matching TM-align to machine
   precision on identity alignments.
 - **lDDT**: global lDDT over reference pairs < 15 Å at thresholds `0.5 / 1 / 2 / 4` Å (excluding
-  intra-residue pairs for all-atom lDDT).
+  intra-residue pairs for all-atom lDDT, after resolving planar $C_2$ symmetric side-chain swaps
+  for `ARG`, `ASP`, `GLU`, `PHE`, and `TYR`).
 - **pLDDT / pTM**: mean residue pLDDT (`0–1`) and best-sample pTM.
 
 **Targets** (`oplm.fold.eval.targets`). `load_targets(path, *, target_set=None, max_length=None,

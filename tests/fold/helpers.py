@@ -17,14 +17,14 @@ if TYPE_CHECKING:
     from oplm.fold.modeling_fold import OplmForFolding
 
 
-def tiny_lm(num_loops: int = 1) -> OplmModel:
+def tiny_lm(num_loops: int = 1, max_position_embeddings: int = 256) -> OplmModel:
     """A 2-layer, 32-wide OplmModel in eval mode (seeded) for fold tests."""
     torch.manual_seed(1)
     cfg = OplmConfig(
         hidden_size=32,
         num_hidden_layers=2,
         num_attention_heads=4,
-        max_position_embeddings=64,
+        max_position_embeddings=max_position_embeddings,
         num_loops=num_loops,
     )
     return OplmModel(cfg).eval()
@@ -133,6 +133,8 @@ def tiny_fold_run_cfg(
     seed: int = 0,
     gradient_accumulation_steps: int = 1,
     lr: float = 1e-3,
+    lm_max_chain_length: int = 254,
+    drop_last: bool = False,
 ) -> RunConfig:
     """A CPU fold run on the preprocessed fixtures: tiny head, the saved tiny LM, crop 128."""
     # The run config shares its name with the HF model config imported above; alias it locally.
@@ -162,9 +164,10 @@ def tiny_fold_run_cfg(
             mixed_precision="no",
             wandb_enabled=False,
         ),
-        data=DataConfig(train=str(dataset), num_workers=0, pin_memory=False),
+        data=DataConfig(train=str(dataset), num_workers=0, pin_memory=False, drop_last=drop_last),
         fold=FoldRunConfig(
             lm=str(lm_dir),
+            lm_max_chain_length=lm_max_chain_length,
             model=dict(TINY_FOLD_MODEL),
             crop_size=128,
             diffusion_samples=2,

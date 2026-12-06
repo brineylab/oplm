@@ -610,3 +610,72 @@ def test_muon_step0_and_step1_with_zero_init_loop_gate_and_step_cond() -> None:
     assert all(torch.isfinite(p).all() for p in model.parameters())
     # Differs from pure weight-decay shrinkage.
     assert not torch.allclose(fc1_w, fc1_before * (1.0 - cfg.lr * cfg.weight_decay))
+
+
+def test_fold_model_optimizer_partition_uses_module_types_and_init_targets() -> None:
+    """Fold models classify norms, embeddings, -2 biases, and identity matrices by module/tag."""
+    from oplm.fold.modeling_fold import OplmForFolding
+    from oplm.training.optim import build_optimizers
+    from tests.fold.helpers import tiny_fold_config
+
+    model = OplmForFolding(tiny_fold_config())
+    id_to_name = {id(p): n for n, p in model.named_parameters()}
+
+    plain_cfg = TrainConfig(optimizer="adamw", lr=1e-3, weight_decay=0.01)
+    plain_decay = _decay_of(partition_optimizer_params(model, plain_cfg), id_to_name)
+    # 2D nn.Linear weights inside input_embedder.* get standard weight_decay, not embedding decay.
+    embedder_linears = [
+        n
+        for n, p in model.named_parameters()
+        if "input_embedder." in n and p.ndim >= 2 and n.endswith(".weight")
+    ]
+    assert embedder_linears
+    for name in embedder_linears:
+        assert plain_decay[name] == (0.01, 0.0), name
+    assert plain_decay["confidence_head.dist_bin_pairwise_embed.weight"] == (0.0, 0.0)
+    assert plain_decay["parcae.input_matrix_continuous"] == (0.0, 0.0)
+    assert plain_decay["parcae.out_proj.weight"] == (0.0, 0.0)
+
+    # Explicit weight_decay_to_init / embedding_weight_decay still pull each param to its true init.
+    explicit_cfg = TrainConfig(
+        optimizer="adamw",
+        lr=0.1,
+        weight_decay=0.01,
+        embedding_weight_decay=0.02,
+        weight_decay_to_init=0.05,
+    )
+    decay = _decay_of(partition_optimizer_params(model, explicit_cfg), id_to_name)
+    assert decay["confidence_head.dist_bin_pairwise_embed.weight"] == (0.02, 0.0)
+    for name in embedder_linears:
+        assert decay[name] == (0.01, 0.0), name
+    assert decay["folding_trunk.layers.0.tri_mul_out.norm_start.weight"] == (0.05, 1.0)
+    assert decay["folding_trunk.layers.0.tri_mul_in.norm_mix.weight"] == (0.05, 1.0)
+    assert decay["structure_head.token_transformer.layers.0.attn_gate.bias"] == (0.05, -2.0)
+    assert decay["structure_head.token_transformer.layers.0.mlp_gate.bias"] == (0.05, -2.0)
+    assert decay["parcae.input_matrix_continuous"] == (0.0, 0.0)
+    assert decay["parcae.out_proj.weight"] == (0.0, 0.0)
+    assert decay["parcae.log_delta"] == (0.0, 0.0)
+
+    (adamw,) = build_optimizers(model, explicit_cfg)
+    params = dict(model.named_parameters())
+    with torch.no_grad():
+        for p in params.values():
+            p.fill_(1.0)
+            p.grad = torch.zeros_like(p)
+    adamw.step()
+    shrink = 1.0 - 0.1 * 0.05
+    torch.testing.assert_close(
+        params["structure_head.token_transformer.layers.0.attn_gate.bias"],
+        torch.full_like(
+            params["structure_head.token_transformer.layers.0.attn_gate.bias"],
+            -2.0 + 3.0 * shrink,
+        ),
+    )
+    torch.testing.assert_close(
+        params["parcae.out_proj.weight"],
+        torch.ones_like(params["parcae.out_proj.weight"]),
+    )
+    torch.testing.assert_close(
+        params["parcae.input_matrix_continuous"],
+        torch.ones_like(params["parcae.input_matrix_continuous"]),
+    )

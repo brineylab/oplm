@@ -49,6 +49,13 @@ def test_monomer_features() -> None:
     assert f.lm_rows.tolist() == [[0, 0, 0]] and f.lm_positions.tolist() == [[1, 2, 3]]
 
 
+def test_inference_featurize_uses_centered_conformers() -> None:
+    f = featurize([ChainSpec("ACDEFGHIKLMNPQRSTVWYX", "A")])
+    for tok in range(f.num_tokens):
+        atoms = f.ref_pos[0, f.atom_mask[0] & (f.atom_to_token[0] == tok)]
+        torch.testing.assert_close(atoms.mean(dim=0), torch.zeros(3), atol=1e-6, rtol=0)
+
+
 def test_heterodimer_and_homodimer_numbering() -> None:
     f = featurize([ChainSpec("AG", "A"), ChainSpec("GG", "B", copies=2)])
     assert f.num_chains == 3 and f.num_tokens == 6

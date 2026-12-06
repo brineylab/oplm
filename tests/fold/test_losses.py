@@ -351,3 +351,112 @@ def test_loss_weights_defaults() -> None:
         1.0,
     )
     assert math.isclose(LossWeights(pae=0.0).pae, 0.0)
+
+
+def _atom_slot_index(atom_to_token: torch.Tensor, token: int, slot: int) -> int:
+    start = int((atom_to_token == token).nonzero(as_tuple=True)[0][0].item())
+    return start + slot
+
+
+def test_resolve_symmetric_atoms_all_five_residues_and_rigid_transform(batch: FoldBatch) -> None:
+    """Flipping all 5 C2 residues + rigid transform scores zero MSE, optimal lDDT, pLDDT 1.0."""
+    from oplm.fold.data.ccd import PROTEIN_RES_TYPES, SYMMETRIC_SWAP_PAIRS
+    from oplm.fold.losses import resolve_symmetric_atoms
+
+    f, t = batch.features, batch.targets
+    # 1crn (row 0) contains all 5 C2-symmetric amino acids: ARG, ASP, GLU, PHE, TYR.
+    sym_ids = {PROTEIN_RES_TYPES[code]: pairs for code, pairs in SYMMETRIC_SWAP_PAIRS.items()}
+    flipped = t.coords.clone()
+    seen_types: set[int] = set()
+    for b in range(2):
+        for tok in range(f.num_tokens):
+            if not f.token_mask[b, tok]:
+                continue
+            rt = int(f.res_type[b, tok].item())
+            if rt not in sym_ids:
+                continue
+            seen_types.add(rt)
+            for i_slot, j_slot in sym_ids[rt]:
+                ai = _atom_slot_index(f.atom_to_token[b], tok, i_slot)
+                aj = _atom_slot_index(f.atom_to_token[b], tok, j_slot)
+                flipped[b, ai], flipped[b, aj] = flipped[b, aj].clone(), flipped[b, ai].clone()
+    assert seen_types == set(sym_ids)
+
+    rot = random_rotations(
+        2, device=flipped.device, dtype=flipped.dtype, generator=torch.Generator().manual_seed(9)
+    )
+    pred = torch.einsum("bad,bds->bas", flipped, rot) + torch.tensor([[[12.0, -7.0, 4.0]]])
+
+    # Unswapped target penalizes the equivalent rotamer.
+    assert (diffusion_mse(pred, t.coords, t.resolved.float()) > 1e-2).all()
+
+    t_sym = resolve_symmetric_atoms(
+        pred, t.coords, t.resolved, f.res_type, f.token_mask, f.atom_to_token, f.atom_mask
+    )
+    assert not t_sym.requires_grad
+    assert (diffusion_mse(pred, t_sym, t.resolved.float()) < 1e-5).all()
+
+    optimal_smooth = smooth_lddt(t.coords, t.coords, t.resolved)
+    torch.testing.assert_close(
+        smooth_lddt(pred, t_sym, t.resolved), optimal_smooth, atol=1e-5, rtol=0
+    )
+    assert (smooth_lddt(pred, t.coords, t.resolved) > optimal_smooth + 1e-3).all()
+
+    top_bin = torch.zeros(2, f.num_atoms, 10)
+    top_bin[..., -1] = 50.0
+    plddt = plddt_loss(
+        top_bin, pred, t_sym, t.resolved, f.atom_mask, f.token_mask, t.frame_atom_idx[..., 1]
+    )
+    assert (plddt < 1e-4).all()
+
+
+def test_resolve_symmetric_atoms_couples_phe_ring_and_skips_partial_resolved_asp(
+    batch: FoldBatch,
+) -> None:
+    """PHE swaps CD+CE together; an ASP with unresolved OD2 at (0,0,0) must never swap."""
+    from oplm.fold.data.ccd import PROTEIN_RES_TYPES
+    from oplm.fold.losses import resolve_symmetric_atoms
+
+    f, t = batch.features, batch.targets
+    # 1. Partial non-physical PHE flip (CD1<->CD2 only, CE1/CE2 unswapped) cannot zero MSE.
+    phe_id = PROTEIN_RES_TYPES["PHE"]
+    phe_tok = int((f.res_type[0] == phe_id).nonzero(as_tuple=True)[0][0].item())
+    partial_phe = t.coords[:1].clone()
+    cd1 = _atom_slot_index(f.atom_to_token[0], phe_tok, 6)
+    cd2 = _atom_slot_index(f.atom_to_token[0], phe_tok, 7)
+    partial_phe[0, cd1], partial_phe[0, cd2] = (
+        partial_phe[0, cd2].clone(),
+        partial_phe[0, cd1].clone(),
+    )
+    sym_phe = resolve_symmetric_atoms(
+        partial_phe,
+        t.coords[:1],
+        t.resolved[:1],
+        f.res_type[:1],
+        f.token_mask[:1],
+        f.atom_to_token[:1],
+        f.atom_mask[:1],
+    )
+    assert float(diffusion_mse(partial_phe, sym_phe, t.resolved[:1].float())) > 1e-2
+
+    # 2. Partially resolved ASP: OD2 unresolved at (0,0,0) -> never swap OD1 with (0,0,0).
+    asp_id = PROTEIN_RES_TYPES["ASP"]
+    asp_tok = int((f.res_type[0] == asp_id).nonzero(as_tuple=True)[0][0].item())
+    od1 = _atom_slot_index(f.atom_to_token[0], asp_tok, 6)
+    od2 = _atom_slot_index(f.atom_to_token[0], asp_tok, 7)
+    target = t.coords[:1].clone()
+    mask = t.resolved[:1].clone()
+    mask[0, od2] = False
+    target[0, od2] = 0.0
+    pred = target.clone()
+    pred[0, od1] = torch.zeros(3)  # close to unresolved OD2 at (0,0,0)
+    sym_asp = resolve_symmetric_atoms(
+        pred,
+        target,
+        mask,
+        f.res_type[:1],
+        f.token_mask[:1],
+        f.atom_to_token[:1],
+        f.atom_mask[:1],
+    )
+    assert torch.equal(sym_asp, target)

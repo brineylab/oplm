@@ -94,3 +94,5 @@ def test_two_rank_training_checkpoints_and_resumes_the_example_stream(
     assert len(full[0]["sigma_mean"]) == len(full[1]["sigma_mean"]) == 4
     assert full[0]["sigma_mean"] != full[1]["sigma_mean"]
     assert len(full[0]["loops"]) == len(full[1]["loops"]) == 4
+    assert full[0]["loops"] == full[1]["loops"]
+    assert first[0]["loops"] + second[0]["loops"] == full[0]["loops"]

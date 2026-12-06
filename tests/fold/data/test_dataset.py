@@ -211,3 +211,30 @@ def test_empty_directory_raises(tmp_path: Path) -> None:
     empty.mkdir()
     with pytest.raises(FileNotFoundError, match="no parquet shards"):
         StructureDataset(empty)
+
+
+def test_refill_epoch_seed_produces_distinct_crops_and_rotations(
+    tmp_path: Path, single_process: None
+) -> None:
+    """Refilling a small StructureDataset under InterleavedDataset varies crop/rotation per pass."""
+    # Single 4hhb row (2 chains, 141/146 residues -> many distinct 16-res crops and rotations).
+    rows = [r for r in pq.read_table(STRUCTURES_PARQUET).to_pylist() if r["id"] == "4hhb"]
+    one_row_path = tmp_path / "one.parquet"
+    pq.write_table(rows_to_table(rows), one_row_path)
+
+    def make_mix() -> InterleavedDataset:
+        src = StructureDataset(one_row_path, crop_size=16, seed=0)
+        return InterleavedDataset([src], [1.0], num_samples=8, seed=0, reshuffle_on_refill=True)
+
+    mixed = make_mix()
+    mixed.set_epoch(0)
+    full = [(row_id, tuple(res_idx), h) for row_id, res_idx, h in stream(mixed)]
+    assert len(full) == 8
+    # Each refill pass gets a distinct epoch_seed, so crops/rotations must not all repeat.
+    assert len(set(full)) == 8
+
+    resumed = make_mix()
+    resumed.set_epoch(0)
+    resumed.set_resume_skip(batches_in_epoch=3, per_rank_batch=1, num_workers=1)
+    suffix = [(row_id, tuple(res_idx), h) for row_id, res_idx, h in stream(resumed)]
+    assert suffix == full[3:]
