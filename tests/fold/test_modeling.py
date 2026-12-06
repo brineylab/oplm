@@ -456,3 +456,27 @@ def test_distillation_coord_mask_and_resolved_loss_supervision(
     assert mixed_out.metrics["resolved"] == pytest.approx(
         both_exp_out.metrics["resolved"], rel=1e-4, abs=1e-4
     )
+
+
+def test_forward_return_pair_logits_false_drops_pair_outputs_and_matches_scores() -> None:
+    torch.manual_seed(0)
+    model = OplmForFolding(_tiny_cfg()).eval()
+    model.attach_lm(tiny_lm())
+    f = _features()
+    with torch.no_grad():
+        full = model(f, num_samples=2, generator=torch.Generator().manual_seed(3))
+        slim = model(
+            f,
+            num_samples=2,
+            generator=torch.Generator().manual_seed(3),
+            return_pair_logits=False,
+        )
+    assert full.distogram_logits is not None and full.pair is not None
+    assert full.confidence.pae_logits is not None and full.confidence.pde_logits is not None
+    assert slim.distogram_logits is None and slim.pair is None
+    assert slim.confidence.pae_logits is None and slim.confidence.pde_logits is None
+    torch.testing.assert_close(slim.coords, full.coords)
+    torch.testing.assert_close(slim.confidence.plddt, full.confidence.plddt)
+    torch.testing.assert_close(slim.confidence.pae, full.confidence.pae)
+    torch.testing.assert_close(slim.confidence.ptm, full.confidence.ptm)
+    torch.testing.assert_close(slim.confidence.iptm, full.confidence.iptm)

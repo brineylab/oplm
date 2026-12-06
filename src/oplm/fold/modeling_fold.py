@@ -134,11 +134,13 @@ class OplmFoldPreTrainedModel(PreTrainedModel):
 class FoldOutput:
     """What one forward pass produces (``coords``/``confidence`` have ``B · num_samples`` rows)."""
 
-    distogram_logits: Tensor  # (B, L, L, bins) fp32, symmetric
+    distogram_logits: (
+        Tensor | None
+    )  # (B, L, L, bins) fp32, symmetric; None when return_pair_logits=False
     coords: Tensor  # (B·S, A, 3) Å, padded atoms meaningless
     confidence: ConfidenceOutput
     s_inputs: Tensor  # (B, L, single_inputs_width)
-    pair: Tensor  # (B, L, L, pair) fp32 final pair (after readout + coda)
+    pair: Tensor | None  # (B, L, L, pair) fp32 final pair; None when return_pair_logits=False
 
 
 @dataclass(frozen=True)
@@ -390,6 +392,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         num_steps: int | None = None,
         z0: Tensor | None = None,
         generator: torch.Generator | None = None,
+        return_pair_logits: bool = True,
     ) -> FoldOutput | FoldTrainOutput:
         """Predict a structure, or with ``targets`` run the training branch.
 
@@ -485,11 +488,15 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 )
                 del inject, z0  # the injection and the initial state are not read again
                 z = self.parcae.readout(z, pair_mask)
-            z = z.float()
-            # accelerate's outer autocast would otherwise make these logits bf16 (spec §5.4: fp32)
-            with fp32_autocast_off(self.device):
-                distogram_logits = symmetrized_distogram(self.distogram_head, z)
+            if targets is not None or return_pair_logits:
+                z = z.float()
+                # accelerate's outer autocast would otherwise make logits bf16 (spec §5.4: fp32)
+                with fp32_autocast_off(self.device):
+                    distogram_logits: Tensor | None = symmetrized_distogram(self.distogram_head, z)
+            else:
+                distogram_logits = None
         if targets is not None:
+            assert distogram_logits is not None
             return self._train_branch(
                 f, targets, train or TrainSettings(), emb, z, distogram_logits, loops, generator
             )
@@ -507,23 +514,44 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         )
         coords = self.structure_head.sample(inp, num_steps=num_steps, generator=generator)
         del inp  # the conditioning pair biases are not needed by the confidence head
-        confidence = self.confidence_head(
-            s_inputs=emb.s_inputs,
-            z=z,
-            relpos=emb.relpos_fn,
-            coords=coords,
-            distogram_atom_idx=f.distogram_atom_idx,
-            token_mask=f.token_mask,
-            atom_to_token=f.atom_to_token,
-            atom_mask=f.atom_mask,
-            asym_id=f.asym_id,
-        )
+        if return_pair_logits:
+            confidence = self.confidence_head(
+                s_inputs=emb.s_inputs,
+                z=z,
+                relpos=emb.relpos_fn,
+                coords=coords,
+                distogram_atom_idx=f.distogram_atom_idx,
+                token_mask=f.token_mask,
+                atom_to_token=f.atom_to_token,
+                atom_mask=f.atom_mask,
+                asym_id=f.asym_id,
+                return_pair_logits=True,
+            )
+            pair_out: Tensor | None = z
+        else:
+            # Transfer sole ownership of z into confidence_head via a 1-element list so
+            # nn.Module.__call__ holds an empty list once confidence_head pops and frees z.
+            z_holder = [z]
+            del z
+            confidence = self.confidence_head(
+                s_inputs=emb.s_inputs,
+                z=z_holder,
+                relpos=emb.relpos_fn,
+                coords=coords,
+                distogram_atom_idx=f.distogram_atom_idx,
+                token_mask=f.token_mask,
+                atom_to_token=f.atom_to_token,
+                atom_mask=f.atom_mask,
+                asym_id=f.asym_id,
+                return_pair_logits=False,
+            )
+            pair_out = None
         return FoldOutput(
             distogram_logits=distogram_logits,
             coords=coords,
             confidence=confidence,
             s_inputs=emb.s_inputs,
-            pair=z,
+            pair=pair_out,
         )
 
     def _train_branch(
@@ -660,6 +688,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 f.token_mask,
                 t.frame_atom_idx[..., 1],
             )
+            assert conf.pde_logits is not None and conf.pae_logits is not None
             pde = pde_loss(
                 conf.pde_logits,
                 rollout,

@@ -134,6 +134,7 @@ def fold(
             num_samples=num_samples,
             num_steps=num_steps,
             generator=generator,
+            return_pair_logits=False,
         )
     assert isinstance(output, FoldOutput), "fold() never passes targets"
     order = rank_samples(output, f.num_chains)
