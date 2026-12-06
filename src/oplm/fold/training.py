@@ -13,14 +13,13 @@ runs the model's training branch and returns a :class:`StepResult`.
 from __future__ import annotations
 
 import inspect
-import time
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.utils.data import DataLoader
 
-import oplm.fold.eval  # noqa: F401  (registers the fold_monomer eval type, docs/FOLD.md §10)
+import oplm.fold.eval  # noqa: F401  (registers the fold_monomer eval type)
 from oplm.data.config import parse_train_configs
 from oplm.data.sequence.dataset import InterleavedDataset
 from oplm.fold.configuration_fold import FoldConfig
@@ -29,7 +28,6 @@ from oplm.fold.data.dataset import StructureDataset
 from oplm.fold.lm_shim import lm_state_count
 from oplm.fold.losses import LossWeights
 from oplm.fold.modeling_fold import FoldTrainOutput, OplmForFolding, TrainSettings, load_frozen_lm
-from oplm.training.callbacks import TrainerCallback
 from oplm.training.initialization import resolve_initialization_source
 from oplm.training.task import StepResult
 
@@ -39,11 +37,9 @@ if TYPE_CHECKING:
     from torch import nn
 
     from oplm.config import FoldRunConfig, OplmConfig
-    from oplm.training.trainer import Trainer
 
 __all__ = [
     "FoldTask",
-    "PeakMemoryCallback",
     "build_fold_config",
     "load_initial_head",
     "require_fold",
@@ -238,38 +234,5 @@ class FoldTask:
         return StepResult(loss=out.loss, tokens=out.tokens, samples=out.chains, metrics=out.metrics)
 
     def flops_per_token(self, cfg: OplmConfig) -> int | None:
-        """No honest estimate: cost depends on crop, loops and samples (spec §6.4)."""
+        """No honest estimate: cost depends on crop, loops and samples."""
         return None
-
-
-class PeakMemoryCallback(TrainerCallback):
-    """Record per-log step time and CUDA peak memory; ``oplm fold measure`` writes the result."""
-
-    def __init__(self) -> None:
-        self.records: list[dict[str, float]] = []
-        self._started = time.monotonic()
-        self._cuda = False
-
-    def on_train_start(self, trainer: Trainer) -> None:
-        self._started = time.monotonic()
-        # Gate on the trainer's device, not torch.cuda.is_available(): a CPU-forced run on a
-        # GPU host has no CUDA peaks to report.
-        self._cuda = trainer.accelerator.device.type == "cuda"
-        if self._cuda:
-            torch.cuda.reset_peak_memory_stats()
-
-    def on_log(self, trainer: Trainer, metrics: dict[str, float], step: int) -> None:
-        if "train/loss" not in metrics:
-            return
-        record = {"step": float(step), "elapsed_s": time.monotonic() - self._started}
-        record.update(
-            {
-                k.removeprefix("train/"): float(v)
-                for k, v in metrics.items()
-                if k.startswith("train/")
-            }
-        )
-        if self._cuda:
-            record["peak_allocated_gib"] = torch.cuda.max_memory_allocated() / 2**30
-            record["peak_reserved_gib"] = torch.cuda.max_memory_reserved() / 2**30
-        self.records.append(record)

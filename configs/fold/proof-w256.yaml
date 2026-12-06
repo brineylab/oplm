@@ -1,13 +1,7 @@
-# Milestone-2 pipeline proof, pair width 256 (addendum §6; docs/FOLD.md §9–§10). Train from the
-# published dataset: hf download brineylab/oplmfold-training-data --repo-type dataset \
-#   --revision wwpdb-2026-10-12 --include "wwpdb/2026-10-12/*" --local-dir $OPLM_DATA/hf
-# and point data.train and data.eval.valid.path at $OPLM_DATA/hf/wwpdb/2026-10-12.
-# Four nodes of 8 B200s (32 devices) at batch 4 x accumulation 1 keep spec §6.3's global batch of
-# 128 at a quarter of the one-node wall clock; per-device memory and step time come from the
-# milestone-2b batch sweep (docs/fold/m2/README.md). max_steps is spec §6.3's stage-1 budget.
-# On the cluster:
-#   oplm slurm generate --config configs/fold/proof-w256.yaml --name fold-proof-w256 --out <dir>
-# The job installs oplm at the tag named in slurm.install (docs/FOLD.md §10).
+# Pair-width 256 fold head training config (docs/FOLD.md). Point data.train and
+# data.eval.valid.path at self-contained Parquet shard directories in STRUCTURE_SCHEMA.
+# Launch on Slurm via `oplm slurm generate --config configs/fold/proof-w256.yaml --name fold-proof-w256 --out <dir>`
+# (runs `python -m oplm.train`, which auto-selects FoldTask when `fold:` is set).
 fold:
   lm: esmc:esmc_600m          # 36 blocks, width 1152 -> 37 hidden states (inferred at load)
   lm_max_chain_length: 1024
@@ -50,13 +44,11 @@ train:
   output_dir: /mnt/data/briney/oplm-runs/fold-m2c/proof-w256
   wandb_run_name: fold-proof-w256
 data:
-  train: /mnt/data/briney/oplm-data/hf/wwpdb/2026-10-12
+  train: /mnt/data/briney/oplm-data/fold/train
   eval:
-    valid:                    # in-training eval of the live model (docs/FOLD.md §10); also runs
-                              # once after step 1, so a broken eval path fails in minutes
-      path: /mnt/data/briney/oplm-data/hf/wwpdb/2026-10-12
+    valid:                    # in-training eval on a self-contained Parquet shard dir
+      path: /mnt/data/briney/oplm-data/fold/valid
       type: fold_monomer
-      target_set: valid       # 64 single-chain entries, 75-391 residues
       every: {steps: 2000, at_start: true}
   num_workers: 4
   pin_memory: true
@@ -77,11 +69,9 @@ slurm:
     - /tmp:/tmp
   max_requeues: 20
   # One shell line inside the container, so no single quotes. A Python 3.12 venv per run (esm
-  # needs >= 3.12 and transformers < 5) resolved in ONE install and checked with `uv pip check`
-  # (docs/fold/m2/README.md, run 1, failure 3); oplm from the immutable tag so every requeue runs
-  # identical code; ESM-C weights cached on shared storage. Every node runs this line, so the venv,
-  # uv's cache and any uv-managed Python live on node-local /tmp: four nodes building one shared
-  # venv at once would corrupt it.
+  # needs >= 3.12 and transformers < 5) resolved in ONE install and checked with `uv pip check`.
+  # Every node runs this line, so the venv, uv's cache, and any uv-managed Python live on
+  # node-local /tmp: four nodes building one shared venv at once would corrupt it.
   install: >-
     export HF_HOME=/mnt/data/briney/hf-cache UV_CACHE_DIR=/tmp/oplm-fold-m2c/uv-cache
     UV_PYTHON_INSTALL_DIR=/tmp/oplm-fold-m2c/python &&
