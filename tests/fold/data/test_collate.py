@@ -37,7 +37,7 @@ def test_collate_pads_tokens_atoms_and_lm_rows(parsed: Callable[[str], Molecular
         int(a.features.atom_mask.sum()),
         int(b.features.atom_mask.sum()),
     ]
-    assert f.token_bonds.shape == (2, 64, 64, 1) and f.ref_pos.shape == (2, 1536, 3)
+    assert f.ref_pos.shape == (2, 1536, 3)
     assert f.ref_atom_name_chars.shape == (2, 1536, 4)
     assert f.lm_input_ids.shape == (2, 48) and f.lm_attention_mask.shape == (2, 48)
     assert (

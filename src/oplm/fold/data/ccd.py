@@ -20,10 +20,6 @@ __all__ = [
     "ATOM_NAME_VOCAB",
     "LM_UNKNOWN_ID",
     "MAX_ATOMIC_NUMBER",
-    "MOL_TYPE_DNA",
-    "MOL_TYPE_LIGAND",
-    "MOL_TYPE_PROTEIN",
-    "MOL_TYPE_RNA",
     "NUM_RES_TYPES",
     "PROTEIN_1TO3",
     "PROTEIN_3TO1",
@@ -35,10 +31,6 @@ __all__ = [
     "encode_atom_name",
 ]
 
-MOL_TYPE_PROTEIN = 0
-MOL_TYPE_DNA = 1
-MOL_TYPE_RNA = 2
-MOL_TYPE_LIGAND = 3
 NUM_RES_TYPES = 33
 UNK_RES_TYPE = 22
 LM_UNKNOWN_ID = 24

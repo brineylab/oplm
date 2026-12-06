@@ -315,7 +315,7 @@ class StructureHead(nn.Module):
         self.sigma_data = config.sigma_data
         eps = config.layer_norm_eps
         self.conditioning = DiffusionConditioning(config)
-        self.coords_linear = nn.Linear(6, config.atom_width, bias=False)
+        self.coords_linear = nn.Linear(3, config.atom_width, bias=False)
         self.atom_encoder = AtomEncoder(
             config,
             out_width=config.token_width,
@@ -412,10 +412,7 @@ class StructureHead(nn.Module):
             x_noisy = x_noisy.float()
             s = self.conditioning.single(inp.s_inputs, t)
             r_noisy = x_noisy / torch.sqrt(t * t + sigma * sigma)[:, None, None]
-            coords = torch.cat(
-                [r_noisy, torch.zeros_like(r_noisy)], dim=-1
-            )  # upstream: pred_r1 is always 0
-            q = inp.c + self.coords_linear(coords.to(inp.c.dtype))
+            q = inp.c + self.coords_linear(r_noisy.to(inp.c.dtype))
             n_tokens = inp.token_mask.shape[1]
             a, q_skip = self.atom_encoder(
                 q,

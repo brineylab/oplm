@@ -226,21 +226,18 @@ def test_inputs_embedder_shapes_padding_and_names() -> None:
     f = featurize([ChainSpec("MKV", "A")], pad_tokens_to=8)
     with torch.no_grad():
         out = emb(f)
-    assert out.s_inputs.shape == (1, 8, 451) and out.z_init.shape == (1, 8, 8, 256)
-    assert out.relpos.shape == out.bonds.shape == (1, 8, 8, 256)
-    # order: [atom aggregation 384 | res_type one-hot 33 | profile = one-hot 33 | deletion_mean 0]
-    assert out.s_inputs[0, 0, 384 + 14] == 1 and out.s_inputs[0, 0, 384 + 33 + 14] == 1
-    assert out.s_inputs[0, :, 450].abs().sum() == 0
+    assert out.s_inputs.shape == (1, 8, 417) and out.z_init.shape == (1, 8, 8, 256)
+    assert out.relpos.shape == (1, 8, 8, 256)
+    # order: [atom aggregation 384 | res_type one-hot 33]
+    assert out.s_inputs[0, 0, 384 + 14] == 1
     assert out.s_inputs[0, 3:].abs().sum() == 0  # padded tokens: no atoms, zeroed one-hots
     assert (out.s_inputs[0, :3, :384] >= 0).all()  # relu'd aggregation
-    torch.testing.assert_close(
-        out.z_init[0, 5, 6], out.relpos[0, 5, 6] + out.bonds[0, 5, 6]
-    )  # bias-free inits
+    torch.testing.assert_close(out.z_init[0, 5, 6], out.relpos[0, 5, 6])  # bias-free inits
     assert {
         "atom_encoder.atom_linear.weight",
         "pair_init_1.weight",
         "pair_init_2.weight",
         "rel_pos.embed.weight",
-        "token_bonds.weight",
     } <= set(emb.state_dict())
-    assert emb.rel_pos.embed.weight.shape == (256, 139) and emb.token_bonds.weight.shape == (256, 1)
+    assert "token_bonds.weight" not in emb.state_dict()
+    assert emb.rel_pos.embed.weight.shape == (256, 139)

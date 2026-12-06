@@ -314,10 +314,9 @@ class AtomDecoder(nn.Module):
 class InputsEmbedding:
     """What the inputs embedder hands the trunk and the heads."""
 
-    s_inputs: Tensor  # (B, L, 451)
+    s_inputs: Tensor  # (B, L, single_inputs_width)
     z_init: Tensor  # (B, L, L, pair)
     relpos: Tensor  # (B, L, L, pair) rel_pos embedding (reused by the structure/confidence heads)
-    bonds: Tensor  # (B, L, L, pair) token-bond embedding (reused by the confidence head)
     atom_features: Tensor  # (B, A, 389) (reused by the diffusion atom encoder)
     rope: tuple[Tensor, Tensor]  # bf16 cos/sin (reused by the diffusion atom encoder/decoder)
 
@@ -339,7 +338,6 @@ class InputsEmbedder(nn.Module):
         self.rel_pos = RelativePositionEncoding(
             config.pair_width, r_max=config.relpos_r_max, s_max=config.relpos_s_max
         )
-        self.token_bonds = nn.Linear(1, config.pair_width, bias=False)
 
     def rope(self, features: FoldFeatures) -> tuple[Tensor, Tensor]:
         cfg = self.config
@@ -370,12 +368,10 @@ class InputsEmbedder(nn.Module):
             c, c, *rope, f.atom_mask, f.atom_to_token, f.num_tokens, block_mask=block_mask
         )
         res_oh = F.one_hot(f.res_type, cfg.num_res_types).float() * f.token_mask[..., None].float()
-        # single-sequence mode: profile = the query one-hot, deletion_mean = 0 (upstream S2)
-        s_inputs = torch.cat([a.float(), res_oh, res_oh, torch.zeros_like(res_oh[..., :1])], dim=-1)
+        s_inputs = torch.cat([a.float(), res_oh], dim=-1)
         relpos = self.rel_pos(f.residue_index, f.asym_id, f.sym_id, f.entity_id, f.token_index)
-        bonds = self.token_bonds(f.token_bonds.to(self.token_bonds.weight.dtype))
         z_init = (
             self.pair_init_1(s_inputs)[:, :, None, :] + self.pair_init_2(s_inputs)[:, None, :, :]
         )
-        z_init = z_init + relpos + bonds
-        return InputsEmbedding(s_inputs, z_init, relpos, bonds, feats, rope)
+        z_init = z_init + relpos
+        return InputsEmbedding(s_inputs, z_init, relpos, feats, rope)

@@ -14,7 +14,7 @@ from transformers import PretrainedConfig
 
 __all__ = ["FoldConfig"]
 
-_VALID_TRIMUL_BACKENDS = ("auto", "fused", "fused_forward_reference_backward", "reference")
+_VALID_TRIMUL_BACKENDS = ("auto", "reference")
 _VALID_ATTENTION_BACKENDS = ("auto", "dense", "flex")
 
 
@@ -54,7 +54,7 @@ class FoldConfig(PretrainedConfig):
         atom_name_chars: int = 4,
         atom_name_vocab: int = 64,
         atom_pad_multiple: int = 32,
-        max_atoms_per_token: int = 23,
+        max_atoms_per_token: int = 14,
         pair_width: int = 256,
         token_width: int = 768,
         atom_width: int = 128,
@@ -194,8 +194,8 @@ class FoldConfig(PretrainedConfig):
         self._validate()
         super().__init__(**kwargs)
 
-    # Derived widths (ESMFold2: 768 // 2 + 33 + 33 + 1 = 451; 3 + 1 + 1 + 128 + 4 * 64 = 389;
-    # 2 * (2 * 32 + 2) + 1 + (2 * 2 + 2) = 139).
+    # Derived widths: 768 // 2 + 33 = 417; 3 + 1 + 1 + 128 + 4 * 64 = 389;
+    # 2 * (2 * 32 + 2) + 1 + (2 * 2 + 2) = 139.
     @property
     def inputs_token_width(self) -> int:
         """Width of the inputs-embedder atom aggregation (half the diffusion token width)."""
@@ -203,8 +203,8 @@ class FoldConfig(PretrainedConfig):
 
     @property
     def single_inputs_width(self) -> int:
-        """Width of ``s_inputs``: atom aggregation + res-type one-hot + profile + deletion mean."""
-        return self.inputs_token_width + 2 * self.num_res_types + 1
+        """Width of ``s_inputs``: atom aggregation + residue-type one-hot."""
+        return self.inputs_token_width + self.num_res_types
 
     @property
     def atom_feature_dim(self) -> int:

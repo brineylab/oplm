@@ -59,8 +59,8 @@ def test_names_and_shapes() -> None:
     assert head.boundaries.shape == (4,)
     assert torch.equal(head.boundaries, torch.linspace(3.25, 50.75, 4))
     assert head.dist_bin_pairwise_embed.weight.shape == (5, 32)
-    assert head.plddt_weight.shape == (23, 32, 10) and head.plddt_weight.abs().sum() == 0
-    assert head.resolved_weight.shape == (23, 32, 2)
+    assert head.plddt_weight.shape == (14, 32, 10) and head.plddt_weight.abs().sum() == 0
+    assert head.resolved_weight.shape == (14, 32, 2)
     assert head.row_attention_pooling.out_proj.weight.shape == (32, 32)  # token_width // 2
     assert head.pae_head.weight.shape == (8, 32) and head.pae_head.bias is None
 
@@ -78,14 +78,12 @@ def _run(
     s_inputs = torch.randn(1, L, cfg.single_inputs_width, generator=g)
     z = torch.randn(1, L, L, cfg.pair_width, generator=g)
     relpos = torch.randn(1, L, L, cfg.pair_width, generator=g)
-    bonds = torch.randn(1, L, L, cfg.pair_width, generator=g)
     coords = torch.randn(num_samples, A, 3, generator=g) * 5
     with torch.no_grad():
         out = head(
             s_inputs=s_inputs,
             z=z,
             relpos=relpos,
-            bonds=bonds,
             coords=coords,
             distogram_atom_idx=f.distogram_atom_idx,
             token_mask=f.token_mask,
@@ -93,7 +91,7 @@ def _run(
             atom_mask=f.atom_mask,
             asym_id=f.asym_id,
         )
-    return f, (s_inputs, z, relpos, bonds, coords), out
+    return f, (s_inputs, z, relpos, coords), out
 
 
 def test_forward_rejects_coords_that_are_not_whole_samples_of_the_batch() -> None:
@@ -103,7 +101,6 @@ def test_forward_rejects_coords_that_are_not_whole_samples_of_the_batch() -> Non
             s_inputs=t,
             z=torch.zeros(2, 4, 4, 32),
             relpos=t,
-            bonds=t,
             coords=torch.zeros(3, 8, 3),
             distogram_atom_idx=t,
             token_mask=t,
@@ -121,12 +118,11 @@ def test_forward_matches_transcribed_upstream_confidence_head() -> None:
         head.plddt_weight.normal_()
         head.resolved_weight.normal_()
     chains = [ChainSpec("MKV", "A"), ChainSpec("GG", "B")]
-    f, (s_inputs, z, relpos, bonds, coords), out = _run(head, cfg, chains, 2)
+    f, (s_inputs, z, relpos, coords), out = _run(head, cfg, chains, 2)
     ie = head.input_embedder
     with torch.no_grad():
-        # upstream ConfidenceHead.forward (model.py:179-300), transcribed
         s = ie.single_inputs_norm(s_inputs)
-        z_base = ie.pair_norm(z) + relpos + bonds
+        z_base = ie.pair_norm(z) + relpos
         z_base = z_base + ie.single_to_pair(s).unsqueeze(2)
         z_base = z_base + ie.single_to_pair_transpose(s).unsqueeze(1)
         prod = (
@@ -210,7 +206,6 @@ def test_all_padding_row_is_finite() -> None:
             s_inputs=torch.randn(2, L, cfg.single_inputs_width),
             z=torch.randn(2, L, L, 32),
             relpos=torch.zeros(2, L, L, 32),
-            bonds=torch.zeros(2, L, L, 32),
             coords=torch.randn(2, A, 3),
             distogram_atom_idx=f.distogram_atom_idx.expand(2, L),
             token_mask=torch.stack([f.token_mask[0], torch.zeros(L, dtype=torch.bool)]),
@@ -265,19 +260,16 @@ def test_samples_are_scored_independently_and_keep_row_order() -> None:
         for k in ("distogram_atom_idx", "token_mask", "atom_to_token", "atom_mask", "asym_id")
     }
     s_inputs = torch.randn(B, L, cfg.single_inputs_width, generator=g)
-    pairs = [torch.randn(B, L, L, cfg.pair_width, generator=g) for _ in range(3)]
+    pairs = [torch.randn(B, L, L, cfg.pair_width, generator=g) for _ in range(2)]
     coords = torch.randn(B * S, A, 3, generator=g) * 5
     with torch.no_grad():
-        out = head(
-            s_inputs=s_inputs, z=pairs[0], relpos=pairs[1], bonds=pairs[2], coords=coords, **batch
-        )
+        out = head(s_inputs=s_inputs, z=pairs[0], relpos=pairs[1], coords=coords, **batch)
         for b in range(B):
             for j in range(S):
                 one = head(
                     s_inputs=s_inputs[b : b + 1],
                     z=pairs[0][b : b + 1],
                     relpos=pairs[1][b : b + 1],
-                    bonds=pairs[2][b : b + 1],
                     coords=coords[b * S + j : b * S + j + 1],
                     **{k: v[b : b + 1] for k, v in batch.items()},
                 )
@@ -294,9 +286,9 @@ def test_input_embedder_row_chunks_match_the_whole_call_without_grad() -> None:
     chunked.load_state_dict(whole.state_dict())
     cfg = tiny_fold_config()
     s = torch.randn(2, 7, cfg.single_inputs_width)
-    z, relpos, bonds = (torch.randn(2, 7, 7, cfg.pair_width) for _ in range(3))
+    z, relpos = (torch.randn(2, 7, 7, cfg.pair_width) for _ in range(2))
     with torch.no_grad():
-        torch.testing.assert_close(chunked(s, z, relpos, bonds), whole(s, z, relpos, bonds))
+        torch.testing.assert_close(chunked(s, z, relpos), whole(s, z, relpos))
 
 
 @pytest.mark.slow
@@ -314,7 +306,6 @@ def test_confidence_pair_stack_runs_bf16_on_cuda_for_training_and_inference(grad
             s_inputs=torch.randn(1, L, cfg.single_inputs_width, device="cuda"),
             z=torch.randn(1, L, L, cfg.pair_width, device="cuda"),
             relpos=torch.randn(1, L, L, cfg.pair_width, device="cuda"),
-            bonds=torch.randn(1, L, L, cfg.pair_width, device="cuda"),
             coords=torch.randn(2, A, 3, device="cuda") * 5,
             **{
                 k: getattr(f, k).cuda()
