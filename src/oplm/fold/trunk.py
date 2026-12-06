@@ -80,11 +80,11 @@ class GatedMLP(nn.Module):
 def map_rows(fn: Callable[[slice], Tensor], n: int, rows: int | None) -> Tensor:
     """``fn(slice(None))``, or ``fn`` over row slices of ``rows`` stitched along axis 1.
 
-    For per-position pair work at inference (docs/FOLD.md §12): with gradients off and
-    ``rows < n``, ``fn`` sees one slice of the ``n`` rows at a time and writes into one output,
-    so its intermediates exist for one chunk only. ``fn`` must be per position along axis 1, so
-    the result equals the whole call. Under autograd the whole call runs: block checkpointing
-    already bounds training memory and chunking would only add a concat.
+    For per-position pair work at inference (docs/FOLD.md, *Inference memory and maximum length*):
+    with gradients off and ``rows < n``, ``fn`` sees one slice of the ``n`` rows at a time and
+    writes into one output, so its intermediates exist for one chunk only. ``fn`` must be per
+    position along axis 1, so the result equals the whole call. Under autograd the whole call runs:
+    block checkpointing already bounds training memory and chunking would only add a concat.
     """
     if rows is None or torch.is_grad_enabled() or n <= rows:
         return fn(slice(None))

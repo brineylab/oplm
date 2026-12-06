@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pyarrow.parquet as pq
@@ -14,6 +13,7 @@ from tests.fold.data.conftest import STRUCTURES_PARQUET
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from oplm.fold.data.complex import MolecularComplex
 

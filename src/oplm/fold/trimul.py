@@ -66,7 +66,7 @@ def cueq_available() -> bool:
 
 
 def resolve_trimul_path(z: Tensor, *, needs_grad: bool = False, backend: Backend) -> TriMulPath:
-    """Pick the execution path for one call: cuEquivariance on CUDA when ``auto``, else reference."""
+    """Pick the execution path: cuEquivariance on CUDA when ``auto``, else reference."""
     del needs_grad
     if backend == "reference" or not cueq_available() or not z.is_cuda:
         return "reference"

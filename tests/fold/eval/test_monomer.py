@@ -6,7 +6,6 @@ import math
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
-import numpy as np
 import pytest
 import torch
 
@@ -23,6 +22,9 @@ from oplm.fold.eval.monomer import (
     write_scores,
 )
 from oplm.fold.eval.targets import load_targets
+
+if TYPE_CHECKING:
+    import numpy as np
 from tests.fold.helpers import tiny_folder
 
 if TYPE_CHECKING:

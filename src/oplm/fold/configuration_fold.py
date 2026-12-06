@@ -21,17 +21,18 @@ _VALID_ATTENTION_BACKENDS = ("auto", "dense", "flex")
 class FoldConfig(PretrainedConfig):
     """Configuration for :class:`~oplm.fold.modeling_fold.OplmForFolding`.
 
-    Widths and block counts follow ESMFold2-Fast (docs/FOLD.md §2). ``lm_*`` fields describe
-    the frozen LM: ``lm_num_hidden_states`` is the number of per-layer states the shim mixes
-    (OPLM: ``len(layer_execution_order) + 1``; ESMC-6B: 81). ``pair_dropout`` is the per-loop
-    elementwise dropout on the LM pair (upstream ``lm_dropout``, training only in this port);
-    ``trunk_dropout`` is the row-shared residual dropout inside every pair-update block
+    Widths and block counts follow ESMFold2-Fast (docs/FOLD.md, *Model and prediction*). ``lm_*``
+    fields describe the frozen LM: ``lm_num_hidden_states`` is the number of per-layer states the
+    shim mixes (OPLM: ``len(layer_execution_order) + 1``; ESMC-6B: 81). ``pair_dropout`` is the
+    per-loop elementwise dropout on the LM pair (upstream ``lm_dropout``, training only in this
+    port); ``trunk_dropout`` is the row-shared residual dropout inside every pair-update block
     (upstream ``DropoutResidual``, 0 in the release). ``inference_num_loops`` counts iterations
     executed (upstream's ``num_loops + 1``; spec default 10, the release runs 21).
     ``distogram_{min,max}_dist`` are the training target's bin range (AF3/Boltz: 64 bins over
     2-22 Å); they do not change the released head. ``inference_chunk_size`` is how many pair rows
     the per-position work processes at a time when gradients are off (``None``: whole tensor);
-    it bounds inference memory and does not change results (docs/FOLD.md §12).
+    it bounds inference memory and does not change results
+    (docs/FOLD.md, *Inference memory and maximum length*).
     """
 
     model_type = "oplm_fold"

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -18,6 +18,9 @@ from oplm.fold.data.complex import (
     row_to_complex,
     rows_to_table,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def two_chain_complex(

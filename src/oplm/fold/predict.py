@@ -62,7 +62,8 @@ class FoldResult:
 
 
 def prefer_expandable_segments() -> None:
-    """Default the CUDA caching allocator to expandable segments (docs/FOLD.md §12).
+    """Default the CUDA caching allocator to expandable segments
+    (docs/FOLD.md, *Inference memory and maximum length*).
 
     Prediction allocates L²-sized pair tensors of several sizes, which fragments fixed-size
     segments. Call before the first CUDA allocation; an explicit ``PYTORCH_CUDA_ALLOC_CONF`` wins.
@@ -105,7 +106,8 @@ def fold(
 ) -> FoldResult:
     """Featurize, run the model, rank the samples and unpad the best one.
 
-    ``pad_to_multiple`` defaults to 128 on CUDA (FlexAttention shape buckets, docs/FOLD.md §3)
+    ``pad_to_multiple`` defaults to 128 on CUDA (FlexAttention shape buckets;
+    docs/FOLD.md, *Attention primitives*)
     and to no padding on CPU. ``seed`` makes the initial pair state and the sampler
     deterministic for a given device.
 

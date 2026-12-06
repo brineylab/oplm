@@ -206,7 +206,8 @@ def from_chains_and_atoms(
     if coords.ndim == 1:
         if coords.size != offset * 3:
             raise ValueError(
-                f"{id}: atom_coords has {coords.size} floats, expected {offset * 3} ({offset} atoms)"
+                f"{id}: atom_coords has {coords.size} floats, expected {offset * 3} "
+                f"({offset} atoms)"
             )
         coords = coords.reshape(offset, 3)
     elif coords.shape != (offset, 3):
@@ -295,9 +296,7 @@ def row_to_complex(
     chain_ids = cast("list[str]", row["chain_ids"])
     sequences = cast("list[str]", row["sequences"])
     if len(chain_ids) != len(sequences):
-        raise ValueError(
-            f"{entry_id}: {len(chain_ids)} chain_ids for {len(sequences)} sequences"
-        )
+        raise ValueError(f"{entry_id}: {len(chain_ids)} chain_ids for {len(sequences)} sequences")
     raw_entities = row.get("entity_ids")
     raw_syms = row.get("sym_ids")
     default_entities, default_syms = _default_entity_and_sym(sequences)

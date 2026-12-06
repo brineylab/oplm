@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import torch
@@ -15,6 +14,9 @@ from oplm.fold import ChainSpec, FoldConfig, OplmForFolding, featurize
 from oplm.fold.lm_shim import lm_state_count
 from oplm.training.ema import build_ema
 from tests.fold.helpers import tiny_fold_config, tiny_lm
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 _TINY: dict[str, Any] = dict(
     plddt_bins=10,
