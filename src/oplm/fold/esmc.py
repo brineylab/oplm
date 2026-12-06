@@ -112,7 +112,8 @@ def load_esmc(
         ImportError: The ``esm`` package is missing (install ``oplm[esmc]`` on Python >= 3.12).
     """
     try:
-        from esm.models.esmc.model import EsmcModel  # ty: ignore[unresolved-import]  # optional extra
+        # Optional `oplm[esmc]` extra.
+        from esm.models.esmc.model import EsmcModel  # ty: ignore[unresolved-import]
     except ImportError as exc:
         raise ImportError(
             f"{ESMC_PREFIX}{name} needs the `esm` package: install `oplm[esmc]` (Python >= 3.12)"

@@ -52,7 +52,8 @@ def require_fold(cfg: OplmConfig) -> FoldRunConfig:
     """Return ``cfg.fold`` or raise a ``ValueError`` naming the missing block."""
     if cfg.fold is None:
         raise ValueError(
-            "this is not a fold run: the config has no `fold:` block (docs/FOLD.md §9)"
+            "this is not a fold run: the config has no `fold:` block "
+            "(docs/FOLD.md, *Losses and training*)"
         )
     return cfg.fold
 

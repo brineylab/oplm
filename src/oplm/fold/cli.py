@@ -164,10 +164,14 @@ def eval_(
     loaded = []  # every set is validated before any folding starts
     for name, path in specs:
         if name in seen_names:
-            raise typer.BadParameter(f"duplicate target set name {name!r}; disambiguate with NAME=PATH")
+            raise typer.BadParameter(
+                f"duplicate target set name {name!r}; disambiguate with NAME=PATH"
+            )
         seen_names.add(name)
         try:
-            loaded.append((name, path, *load_targets(path, target_set=name, max_length=cap, limit=limit)))
+            loaded.append(
+                (name, path, *load_targets(path, target_set=name, max_length=cap, limit=limit))
+            )
         except (FileNotFoundError, ValueError) as exc:
             raise typer.BadParameter(str(exc)) from exc
 

@@ -359,13 +359,14 @@ Provenance for the methods section: every value is copied from the build artifac
 named beside it.
 
 Sets: `casp15_16`, `cameo`, `pdb40`, and the seed-42 subsets `cameo_256`, `pdb40_2048`
-and `pdb40_256`. They are built by `oplm fold eval-sets` and published as the
-Hugging Face dataset
+and `pdb40_256`. They were built with the historical `oplm fold eval-sets` tool
+([`build.py` at `c0b5f08`](https://github.com/brineylab/oplm/blob/c0b5f08/src/oplm/fold/evalsets/build.py))
+and published as the Hugging Face dataset
 [`brineylab/oplm-structure-evals`](https://huggingface.co/datasets/brineylab/oplm-structure-evals).
 They are scored by the `structure` eval type (see *Scoring* below).
 
-Built 2026-10-27 with `oplm fold eval-sets` at commit `c0b5f08` (oplm 0.4.1.dev180+gc0b5f08aa;
-MMseqs2 18.8cc5c, installed from bioconda). Output: `$OPLM_DATA/hf/structure-evals/2026-10-12/`,
+Built 2026-10-27 at commit [`c0b5f08`](https://github.com/brineylab/oplm/blob/c0b5f08/src/oplm/fold/evalsets/build.py)
+(oplm 0.4.1.dev180+gc0b5f08aa; MMseqs2 18.8cc5c, installed from bioconda). Output: `$OPLM_DATA/hf/structure-evals/2026-10-12/`,
 with a `README.md`, `summary.json` (per-stage counts) and `manifest.parquet` (one row per
 structure, with its sha256). Design and rationale:
 `docs/superpowers/specs/2026-10-27-structure-eval-sets-design.md`.
@@ -376,7 +377,7 @@ structure, with its sha256). Design and rationale:
 |---|---|---|---|
 | wwPDB mmCIF archive | `rsync.rcsb.org::ftp_data/structures/divided/mmCIF/` (port 33444) | 2026-10-12, 13:10–16:49 UTC | snapshot 2026-10-12; 260,626 entries, 92.3 GB |
 | Chemical Component Dictionary | `files.wwpdb.org` `components.cif.gz` | 2026-10-12 | 51,389 components; sha256 `405da7e5d06527d45292db9400378d9788c024830cad4e3b43890b6c6a0dd4c3` |
-| Preprocessed PDB (fold dataset) | `oplm fold preprocess`, code `e0ea2fd` (PR #34) | 2026-10-12 | 1,080,220 chains; HF `brineylab/oplmfold-training-data`, tag `wwpdb-2026-10-12` |
+| Preprocessed PDB (fold dataset) | historical `oplm fold preprocess`, code [`e0ea2fd`](https://github.com/brineylab/oplm/blob/e0ea2fd/src/oplm/fold/data/dataset.py) (PR #34) | 2026-10-12 | 1,080,220 chains; HF `brineylab/oplmfold-training-data`, tag `wwpdb-2026-10-12` |
 | CAMEO target list | CAMEO one-year exports: Wayback capture (2023-08-07) of `to_date=2022-01-15`, and the Biodataset4AI mirror of `to_date=2022-12-31` (CAMEO's archive returned HTTP 503) | 2026-10-12 | 755 chains, weekly releases 2021-10-02 .. 2022-09-24 |
 | CASP15 domain targets | `predictioncenter.org/download_area/CASP15/targets/casp15.targets.TS-domains.public_12.20.2022.tar.gz` | 2026-10-27, 08:36 UTC | sha256 `ac159c284a1506b460143ef6e22832272c5da1b4078fdb5fec8292b373b6239b` |
 | CASP15 target sequences | `predictioncenter.org/download_area/CASP15/sequences/casp15.seq.txt` | 2026-10-27, 08:36 UTC | sha256 `84dd04c1fda2a550af73e77ad25be94da23f16bd7ff6632f2c22c1978b9ee0a5` |
@@ -462,8 +463,11 @@ fall under the Protein Structure Prediction Center's terms.
 ### Coevolution data
 
 MSA-derived Potts contact maps for `casp15_16`, `cameo_256`, `pdb40_256` and `pdb40_2048`. They
-back the `coevo_*` and `p_at_L_*` structure-eval metrics (see `docs/FOLD.md`). They are built by
-`oplm fold eval-coevolution` into a `coevolution/` folder beside the sets. Design and rationale:
+back the `coevo_*` and `p_at_L_*` structure-eval metrics ([evaluation.md](evaluation.md)). They
+were built into a `coevolution/` folder beside the sets using the historical
+`oplm fold eval-coevolution` pipeline
+([`coevolution.py` at `6b7c06c`](https://github.com/brineylab/oplm/blob/6b7c06c/src/oplm/fold/evalsets/coevolution.py)).
+Design and rationale:
 `docs/superpowers/specs/2026-11-07-coevolution-eval-design.md`.
 
 Built 2026-11-10 at commit `6b7c06c` (oplm 0.4.1.dev290+g6b7c06cdb). The build's `README.md`
@@ -502,7 +506,7 @@ and `summary.json` carry this commit.
    - It is stored as float16 `couplings/<sha256>.npy` over the full sequence, NaN on dropped
      columns.
    - There is no explicit zero-sum gauge; the L2 penalty fixes the gauge, as in the reference.
-     Settings are in `src/oplm/fold/evalsets/gremlin.py`.
+     Settings are archived in [`gremlin.py` at `6b7c06c`](https://github.com/brineylab/oplm/blob/6b7c06c/src/oplm/fold/evalsets/gremlin.py).
 6. **Neff bins.** Neff / √L, with L the full sequence length. The edges are the terciles over
    all 2,372 sequences: 24.40 and 185.32 (`low` < 24.40 ≤ `mid` < 185.32 ≤ `high`).
 

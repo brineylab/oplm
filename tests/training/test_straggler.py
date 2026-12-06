@@ -25,7 +25,7 @@ from oplm.training.straggler import (
     enable_worker_gc,
 )
 from oplm.training.trainer import Trainer
-from tests.fold.conftest import _preprocess_fixtures
+from tests.fold.data.conftest import STRUCTURES_PARQUET
 from tests.fold.helpers import tiny_fold_run_cfg
 from tests.training._straggler_worker import run_straggler_worker
 from tests.training.conftest import (
@@ -125,8 +125,7 @@ def test_sequence_and_fold_loaders_wire_worker_init_fn(
     assert build_train_dataloader(seq_cfg_w2).worker_init_fn is enable_worker_gc
     assert build_train_dataloader(seq_cfg_w0).worker_init_fn is None
 
-    fold_ds = _preprocess_fixtures(tmp_path / "fold", cutoff="2021-09-30")
-    fold_cfg = tiny_fold_run_cfg(tmp_path / "fold_out", fold_ds, tmp_path / "unused_lm")
+    fold_cfg = tiny_fold_run_cfg(tmp_path / "fold_out", STRUCTURES_PARQUET, tmp_path / "unused_lm")
     fold_cfg.data.num_workers = 2
     assert FoldTask().build_dataloader(fold_cfg).worker_init_fn is enable_worker_gc
     fold_cfg.data.num_workers = 0

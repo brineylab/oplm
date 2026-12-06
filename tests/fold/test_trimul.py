@@ -4,11 +4,11 @@ masks, gradients, stage locality, and state-dict parity (docs/FOLD.md "Triangle 
 from __future__ import annotations
 
 import copy
-from typing import Any
 
 import pytest
 import torch
 from torch.nn import functional as F
+
 from oplm.fold.trimul import (
     TriangleMultiplication,
     cueq_available,

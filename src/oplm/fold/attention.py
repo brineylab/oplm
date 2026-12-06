@@ -102,7 +102,8 @@ def sliding_window_block_mask(valid: Tensor, half_window: int, block: int = 128)
     """Block mask for `sliding_window_attention` (rank-based window, self always visible).
 
     Built from per-block key ranges, never an ``(N, N)`` mask: ``create_block_mask`` would
-    materialize ``B·N²`` elements, 14 GiB per row at ~43k atoms (docs/FOLD.md §12). ``rank`` is
+    materialize ``B·N²`` elements, 14 GiB per row at ~43k atoms
+    (docs/FOLD.md, *Inference memory and maximum length*). ``rank`` is
     non-decreasing, so a query's allowed keys lie in the index band whose rank is within
     ``half_window`` of its own; each query block lists the key blocks that band touches (plus
     its own, for padded queries) as partial blocks, and ``mask_mod`` decides inside them.
@@ -142,7 +143,8 @@ def ensure_flex_recompile_limit(limit: int = 64) -> None:
 
     `_compiled_flex` uses `dynamic=False`; each new `(B, N, dtype)` compiles once. When the
     limit is hit, `_flex` resets dynamo and compiles afresh instead of letting flex fall back
-    to the eager kernel, which materialises the full score matrix (docs/FOLD.md §3, #107).
+    to the eager kernel, which materialises the full score matrix
+    (docs/FOLD.md, *Attention primitives*, #107).
     Only ever raises the limit.
     """
     from torch import _dynamo

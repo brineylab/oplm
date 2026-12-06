@@ -6,8 +6,8 @@ inside the parsing functions and is only required under the ``train`` extra; the
 core training install never hard-requires it (docs/data.md, Other modalities).
 
 PDB files whose residue numbers fit their SEQRES records load on the full
-sequence, with unmodeled residues as NaN rows (the ESM-C convention; ``oplm
-fold eval-sets`` writes files this way).
+sequence, with unmodeled residues as NaN rows (the ESM-C convention; the
+published ``brineylab/oplm-structure-evals`` files are written this way).
 
 The structure modality is **eval-only**: sequences reuse the canonical tokenizer
 via the pad primitive and no masking is applied. This module's job ends at
