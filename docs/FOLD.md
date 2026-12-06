@@ -147,19 +147,19 @@ in the packaged CCD template order (`oplm.fold.data.ccd`):
 | Column | Arrow type | Contents |
 | --- | --- | --- |
 | `id` | `string` | Entry identifier (e.g. PDB ID or distillation structure ID) |
+| `is_distillation` | `bool` | `True` for predicted/distillation structures (AFDB/ESMFold), `False` for experimental structures |
 | `chain_ids` | `list<string>` | Label chain IDs, length `C` |
 | `entity_ids` | `list<int32>` | Entity index per chain, length `C` |
 | `sym_ids` | `list<int32>` | Symmetry copy index within entity, length `C` |
 | `sequences` | `list<string>` | Full 1-letter residue sequence per chain (`X` for non-standard/unknown), length `C` |
-| `atom_coords` | `list<float32>` | Flat `3 * N_atoms` XYZ coordinates in Å, matching `sequences` expanded via `ccd.atom_names()` |
+| `atom_coords` | `list<float32>` | Flat `3 * N_atoms` XYZ coordinates in Å, matching `sequences` expanded via `ccd.py` |
 | `atom_resolved` | `list<bool>` | Per-atom resolved mask, length `N_atoms` |
-| `plddt` | `list<float32>` | Per-atom pLDDT in `[0, 1]` (or `NaN` for experimental structures without pLDDT), length `N_atoms` |
-| `is_distillation` | `bool` | `True` for predicted/distillation structures (AFDB/ESMFold), `False` for experimental structures |
+| `atom_plddt` | `list<float32>` | Nullable per-atom pLDDT in `[0, 1]` (`None` / `NaN` for experimental structures without pLDDT), length `N_atoms` |
 
 `MolecularComplex` holds the flat atom arrays (`atom_coords`, `atom_resolved`, `atom_plddt`,
 `atom_to_token`), token arrays (`token_res_type`, `token_asym_id`, `token_entity_id`,
-`token_sym_id`, `token_res_idx`, `token_atom_start`, `token_atom_count`, `token_center_atom`,
-`token_rep_atom`), `chains: list[ChainInfo]`, and `is_distillation: bool`. Helpers
+`token_sym_id`, `token_residue_index`, `token_atom_start`, `token_atom_count`,
+`token_center_atom`, `token_rep_atom`), `chains: list[ChainInfo]`, and `is_distillation: bool`. Helpers
 `from_chains_and_atoms`, `complex_to_row`, `rows_to_table`, and `row_to_complex` construct and
 round-trip Parquet rows; `atom_names()` reconstructs canonical template atom names on demand from
 `token_res_type` and `ccd.py`.
@@ -183,7 +183,7 @@ Rows yield `{"id": "<entry>_<chain>", "example": FoldExample(features, targets)}
 `collate_rows(rows, crop_size=...)` pads tokens to `crop_size` and atoms to
 `atoms_per_token_budget × crop_size` rounded up to 32, stacks LM rows with offset `lm_rows`, and
 rejects over-budget examples rather than truncating. `FoldTargets` carries `coords`, `resolved`,
-`plddt`, 1D `is_distillation` `(B,)`, and `token_backbone_atoms` (N/CA/C indices for frame-based
+`plddt`, 1D `is_distillation` `(B,)`, and `frame_atom_idx` (N/CA/C indices for frame-based
 losses).
 
 ## Losses and training
