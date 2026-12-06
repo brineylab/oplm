@@ -36,7 +36,7 @@ src/oplm/fold/
     ├── metrics.py          # TM-score and lDDT with explicit correspondence and masking
     ├── targets.py          # held-out target loader directly from STRUCTURE_SCHEMA Parquet shards
     ├── monomer.py          # fold and score one chain; score tables, summaries, comparison
-    └── tasks.py            # fold_monomer eval task (in-training scoring of the live model)
+    └── tasks.py            # fold_monomer eval task (in-training scoring; EMA when enabled)
 tests/fold/                 # mirrors src/oplm/fold/; tests/fixtures/fold/structures.parquet
 tests/fold/oracles/         # frozen Boltz-2 loss functions the losses are checked against
 ```

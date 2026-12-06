@@ -10,9 +10,9 @@ residue (res_type 22) gets peptide bonds to its chain neighbours in ``token_bond
 atom-tokenized-residue logic does (prepare_input.py:1075-1110).
 
 ``featurize`` (sequences, prediction) and ``featurize_complex`` (a parsed, possibly cropped
-``MolecularComplex``, training) share ``_assemble``. The training path also returns
-``FoldTargets`` and, given a generator, applies spec §4.3's fresh per-token rotation of the
-centered reference conformers; prediction keeps the raw conformers (M1 parity).
+``MolecularComplex``, training) share ``_assemble``. Reference conformers are centered on load;
+the training path also returns ``FoldTargets`` and, given a generator, applies spec §4.3's fresh
+per-token rotation of the centered conformers (prediction keeps them unrotated).
 """
 
 from __future__ import annotations
@@ -331,8 +331,9 @@ def featurize_complex(
 
     Every chain in ``complex.chains`` gets one LM row holding its *full* sequence (spec §4.5), and
     each token's ``lm_positions`` is its residue index plus one, so a crop still reads the whole
-    chain through the LM. With ``generator`` the reference conformer of every token is centered
-    and rotated by a fresh random rotation (spec §4.3); without it the raw conformer is used.
+    chain through the LM. Reference conformers are centered on load; with ``generator`` every
+    token's centered conformer is rotated by a fresh random rotation (spec §4.3), and without it
+    the unrotated centered conformer is used.
 
     Raises:
         ValueError: An atom name disagrees with the token's template (the parser guarantees the

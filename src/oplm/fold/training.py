@@ -54,7 +54,9 @@ __all__ = [
 _LM_RUN_FIELDS = ("lm_name_or_path", "lm_revision", "lm_max_chain_length")
 _STAGE_MUTABLE_FIELDS = (
     "attention_backend",
+    "trimul_backend",
     "trimul_chunk_size",
+    "inference_chunk_size",
     "pair_dropout",
     "trunk_dropout",
     "lm_input_mask_fraction",
@@ -64,6 +66,14 @@ _STAGE_MUTABLE_FIELDS = (
     "recurrence_grad_loops",
     "inference_num_loops",
     "inference_num_steps",
+    "inference_sigma_max",
+    "inference_sigma_min",
+    "inference_rho",
+    "inference_sigma_cap",
+    "gamma_0",
+    "gamma_min",
+    "noise_scale",
+    "step_scale",
     "inference_num_samples",
     "train_noise_log_mean",
     "train_noise_log_std",
@@ -195,8 +205,14 @@ class FoldTask:
         self._micro_step = 0
 
     def sync_aux_schedule(self, global_step: int, *, fresh_start: bool = False) -> None:
-        """Align the micro-step loop counter with ``global_step`` on fresh start or resume."""
-        self._micro_step = 0 if fresh_start else global_step * self._accum
+        """Align the micro-step loop counter with ``global_step`` on fresh start or resume.
+
+        ``fresh_start`` is accepted for :class:`~oplm.training.task.TrainTask` compatibility:
+        ``Trainer`` passes ``fresh_start=True`` whenever no distillation-aux sidecar was restored
+        (always true for ``FoldTask``), while a genuine fresh start passes ``global_step=0``.
+        """
+        _ = fresh_start
+        self._micro_step = global_step * self._accum
 
     def build_model(self, cfg: OplmConfig, initialization_source: Path | None) -> nn.Module:
         """Build the head, attach the frozen LM on the process device, enable checkpointing."""
