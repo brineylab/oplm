@@ -353,3 +353,29 @@ def test_pair_biased_attention_broadcasts_base_batch_without_repeat_copy() -> No
     bad_bias = torch.randn(4, h, n, n)
     with pytest.raises(ValueError, match="divide"):
         pair_biased_attention(q, k, v, bad_bias, key_mask, backend="dense")
+
+
+@pytest.mark.slow
+@_requires_cuda
+def test_flex_broadcast_bias_matches_dense_forward_and_backward_on_gpu() -> None:
+    """Broadcast base-batch bf16 bias into fp32 Q/K/V (StructureHead.denoise training layout)."""
+    torch.manual_seed(0)
+    b_base, samples, h, n, d = 2, 3, 4, 256, 32
+    q0, k0, v0 = (torch.randn(b_base * samples, h, n, d, device="cuda") for _ in range(3))
+    bias0 = torch.randn(b_base, h, n, n, device="cuda", dtype=torch.bfloat16)
+    key_mask = torch.ones(b_base * samples, n, dtype=torch.bool, device="cuda")
+    key_mask[0, n - 37 :] = False
+    key_mask[4, n - 21 :] = False
+
+    def run(backend: str, *, repeat: bool) -> list[torch.Tensor]:
+        q, k, v = (t.detach().clone().requires_grad_(True) for t in (q0, k0, v0))
+        b = bias0.detach().clone().requires_grad_(True)
+        b_in = b.repeat_interleave(samples, dim=0) if repeat else b
+        out = pair_biased_attention(q, k, v, b_in, key_mask, backend=backend)
+        out.float().square().sum().backward()
+        return [out.float(), q.grad.float(), k.grad.float(), v.grad.float(), b.grad.float()]
+
+    ref = run("dense", repeat=True)
+    got = run("flex", repeat=False)
+    for name, want, actual in zip(["out", "dq", "dk", "dv", "dbias"], ref, got, strict=True):
+        torch.testing.assert_close(actual, want, rtol=1e-2, atol=1e-2, msg=name)
