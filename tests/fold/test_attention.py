@@ -313,3 +313,43 @@ def test_flex_stays_compiled_past_the_recompile_limit_on_gpu() -> None:
                 sliding_window_attention(q, k, v, mask, 8, backend="flex")
     eager = [w for w in caught if "without torch.compile" in str(w.message)]
     assert not eager, f"flex fell back to eager: {eager[0].message}"
+
+
+def test_pair_biased_attention_broadcasts_base_batch_without_repeat_copy() -> None:
+    b_base, samples, h, n, d = 2, 3, 2, 64, 16
+    q, k, v = _qkv(b=b_base * samples, h=h, n=n, d=d)
+    bias = torch.randn(b_base, h, n, n)
+    key_mask = torch.ones(b_base * samples, n, dtype=torch.bool)
+    key_mask[0, 50:] = False
+    key_mask[4, 40:] = False
+
+    # Dense forward + backward gradient parity against repeated bias.
+    q1, k1, v1, b1 = (t.detach().clone().requires_grad_(True) for t in (q, k, v, bias))
+    q2, k2, v2, b2 = (t.detach().clone().requires_grad_(True) for t in (q, k, v, bias))
+    out_bcast = pair_biased_attention(q1, k1, v1, b1, key_mask, backend="dense")
+    out_rep = pair_biased_attention(
+        q2, k2, v2, b2.repeat_interleave(samples, dim=0), key_mask, backend="dense"
+    )
+    torch.testing.assert_close(out_bcast, out_rep, rtol=1e-5, atol=1e-5)
+    out_bcast.square().sum().backward()
+    out_rep.square().sum().backward()
+    for g1, g2 in zip(
+        (q1.grad, k1.grad, v1.grad, b1.grad), (q2.grad, k2.grad, v2.grad, b2.grad), strict=True
+    ):
+        assert g1 is not None and g2 is not None
+        torch.testing.assert_close(g1, g2, rtol=1e-5, atol=1e-5)
+
+    # Flex CPU forward parity against dense repeated bias (including mixed bf16 bias).
+    with torch.no_grad():
+        flex_out = pair_biased_attention(q, k, v, bias, key_mask, backend="flex")
+        torch.testing.assert_close(flex_out, out_rep.detach(), rtol=1e-4, atol=1e-4)
+        flex_bf16 = pair_biased_attention(q, k, v, bias.bfloat16(), key_mask, backend="flex")
+        dense_bf16 = pair_biased_attention(
+            q, k, v, bias.bfloat16().repeat_interleave(samples, dim=0), key_mask, backend="dense"
+        )
+        torch.testing.assert_close(flex_bf16, dense_bf16, rtol=1e-4, atol=1e-4)
+
+    # Non-divisible bias batch size is rejected.
+    bad_bias = torch.randn(4, h, n, n)
+    with pytest.raises(ValueError, match="divide"):
+        pair_biased_attention(q, k, v, bad_bias, key_mask, backend="dense")

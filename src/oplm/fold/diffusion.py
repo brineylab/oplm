@@ -146,17 +146,26 @@ class DiffusionBlock(nn.Module):
         self.mlp = GatedMLP(w, config.diffusion_transition_multiplier * w)
         self.mlp_gate = _output_gate(w)
 
+    def project_pair_bias(self, z: Tensor) -> Tensor:
+        """Project conditioned pair ``(B, I, L, P)`` -> ``(B, H, I, L)``."""
+        return self.pair_bias_proj(self.pair_norm(z)).permute(0, 3, 1, 2)
+
     def forward(
         self,
         a: Tensor,
         s: Tensor,
-        z: Tensor,
+        z: Tensor | None,
         token_mask: Tensor,
         block_mask: BlockMask | None = None,
+        *,
+        pair_bias: Tensor | None = None,
     ) -> Tensor:
-        bias = self.pair_bias_proj(self.pair_norm(z)).permute(0, 3, 1, 2)  # (B, H, L, L)
-        if bias.shape[0] != a.shape[0]:
-            bias = bias.repeat_interleave(a.shape[0] // bias.shape[0], dim=0)
+        if pair_bias is None:
+            if z is None:
+                raise ValueError("either z or pair_bias must be provided")
+            bias = self.project_pair_bias(z)
+        else:
+            bias = pair_bias
         x = self.input_layernorm(a, s)
         attn = self.self_attn(x, bias, token_mask, block_mask) * token_mask[..., None].to(a.dtype)
         a = a + torch.sigmoid(self.attn_gate(s)) * attn
@@ -169,20 +178,51 @@ class DiffusionTransformer(nn.Module):
 
     def __init__(self, config: FoldConfig) -> None:
         super().__init__()
+        self.heads = config.diffusion_heads
+        self.row_chunk_size = config.inference_chunk_size
         self.layers = nn.ModuleList(
             [DiffusionBlock(config) for _ in range(config.diffusion_blocks)]
         )
+
+    def project_pair_biases(self, z: Tensor) -> Tensor:
+        """Project conditioned pair ``(B, L, L, P)`` -> ``(num_layers, B, H, L, L)``.
+
+        Stored in ``bfloat16`` on CUDA (62% smaller than fp32 ``z`` at width 256 / 16 heads)
+        and ``float32`` on CPU. Under ``no_grad``, pre-allocates one output tensor and fills
+        ``row_chunk_size`` query-row slices directly with zero stack/permute copies.
+        """
+        out_dtype = torch.bfloat16 if z.is_cuda else torch.float32
+        num_layers = len(self.layers)
+        b, n, _, _ = z.shape
+        if not torch.is_grad_enabled():
+            out = z.new_empty((num_layers, b, self.heads, n, n), dtype=out_dtype)
+            step = self.row_chunk_size or n
+            for i in range(0, n, step):
+                sl = slice(i, min(i + step, n))
+                zc = z[:, sl]
+                for idx, layer in enumerate(self.layers):
+                    assert isinstance(layer, DiffusionBlock)
+                    out[idx, :, :, sl, :] = layer.project_pair_bias(zc).to(out_dtype)
+            return out
+        biases = []
+        for layer in self.layers:
+            assert isinstance(layer, DiffusionBlock)
+            biases.append(layer.project_pair_bias(z).to(out_dtype))
+        return torch.stack(biases, dim=0)
 
     def forward(
         self,
         a: Tensor,
         s: Tensor,
-        z: Tensor,
+        z: Tensor | None,
         token_mask: Tensor,
         block_mask: BlockMask | None = None,
+        *,
+        pair_biases: Tensor | None = None,
     ) -> Tensor:
-        for layer in self.layers:
-            a = layer(a, s, z, token_mask, block_mask)
+        for idx, layer in enumerate(self.layers):
+            pb = pair_biases[idx] if pair_biases is not None else None
+            a = layer(a, s, z, token_mask, block_mask, pair_bias=pb)
         return a
 
 
@@ -240,11 +280,11 @@ class DiffusionConditioning(nn.Module):
 class DenoiserInputs:
     """Everything that is constant across the denoising steps of one sampling call.
 
-    All tensors except ``z`` are already expanded to ``B · num_samples`` rows.
+    All tensors except ``pair_biases`` are already expanded to ``B · num_samples`` rows.
     """
 
     s_inputs: Tensor
-    z: Tensor  # (B, L, L, pair) conditioned pair, base batch
+    pair_biases: Tensor  # (num_layers, B, H, L, L) precomputed DiT biases, base batch
     c: Tensor  # (B·S, A, atom) atom conditioning
     rope: tuple[Tensor, Tensor]
     atom_mask: Tensor  # (B·S, A) bool
@@ -368,12 +408,14 @@ class StructureHead(nn.Module):
         if num_samples < 1:
             raise ValueError(f"num_samples must be >= 1; got {num_samples!r}")
         with fp32_autocast_off(s_inputs.device):
-            z = self.conditioning.pair(z_trunk, relpos)
+            z_cond = self.conditioning.pair(z_trunk, relpos)
+            pair_biases = self.token_transformer.project_pair_biases(z_cond)
+            del z_cond
             c = self.atom_encoder.embed(atom_features)
-            flex = resolve_attention_backend(z, self.config.attention_backend) == "flex"
+            flex = resolve_attention_backend(pair_biases, self.config.attention_backend) == "flex"
             base = DenoiserInputs(
                 s_inputs=s_inputs,
-                z=z,
+                pair_biases=pair_biases,
                 c=c,
                 rope=rope,
                 atom_mask=atom_mask,
@@ -391,8 +433,8 @@ class StructureHead(nn.Module):
     def expand(self, inp: DenoiserInputs, num_samples: int) -> DenoiserInputs:
         """Repeat every per-sample tensor of a one-sample ``DenoiserInputs`` ``num_samples`` times.
 
-        ``z`` stays at the base batch (the blocks broadcast it); the block masks are rebuilt for
-        the expanded masks. Returns ``inp`` itself for ``num_samples == 1``.
+        ``pair_biases`` stays at the base batch (broadcast inside attention); the block masks are
+        rebuilt for the expanded masks. Returns ``inp`` itself for ``num_samples == 1``.
         """
         if num_samples < 1:
             raise ValueError(f"num_samples must be >= 1; got {num_samples!r}")
@@ -402,12 +444,14 @@ class StructureHead(nn.Module):
         def rep(t: Tensor) -> Tensor:
             return t.repeat_interleave(num_samples, dim=0)
 
-        with fp32_autocast_off(inp.z.device):
+        with fp32_autocast_off(inp.pair_biases.device):
             atom_mask_s, token_mask_s = rep(inp.atom_mask), rep(inp.token_mask)
-            flex = resolve_attention_backend(inp.z, self.config.attention_backend) == "flex"
+            flex = (
+                resolve_attention_backend(inp.pair_biases, self.config.attention_backend) == "flex"
+            )
             return DenoiserInputs(
                 s_inputs=rep(inp.s_inputs),
-                z=inp.z,
+                pair_biases=inp.pair_biases,
                 c=rep(inp.c),
                 rope=(rep(inp.rope[0]), rep(inp.rope[1])),
                 atom_mask=atom_mask_s,
@@ -443,7 +487,9 @@ class StructureHead(nn.Module):
                 block_mask=inp.atom_block_mask,
             )
             a = a + self.single_to_token(self.single_step_norm(s))
-            a = self.token_transformer(a, s, inp.z, inp.token_mask, inp.token_block_mask)
+            a = self.token_transformer(
+                a, s, None, inp.token_mask, inp.token_block_mask, pair_biases=inp.pair_biases
+            )
             a = self.token_norm(a)
             r_update = self.atom_decoder(
                 a,
@@ -495,7 +541,7 @@ class StructureHead(nn.Module):
         cap = cfg.inference_sigma_cap if sigma_cap is None else sigma_cap
         lam = cfg.noise_scale if noise_scale is None else noise_scale
         eta = cfg.step_scale if step_scale is None else step_scale
-        device = inp.z.device
+        device = inp.pair_biases.device
         with fp32_autocast_off(device):
             schedule = self.noise_schedule(steps, device)
             schedule = F.pad(schedule[schedule <= cap], (1, 0), value=cap)
