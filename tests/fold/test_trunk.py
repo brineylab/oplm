@@ -125,7 +125,7 @@ def test_recurrence_init_state_is_truncated_normal_in_fp32_then_cast() -> None:
     assert torch.equal(z0, again)
 
 
-def test_recurrence_run_matches_a_transcribed_loop_and_records_states() -> None:
+def test_recurrence_run_matches_a_transcribed_loop() -> None:
     torch.manual_seed(0)
     rec = Recurrence(_W, coda_blocks=1, trimul_backend="reference").eval()
     trunk = PairStack(1, _W, trimul_backend="reference").eval()
@@ -134,10 +134,7 @@ def test_recurrence_run_matches_a_transcribed_loop_and_records_states() -> None:
     z0 = rec.init_state(z_init, generator=torch.Generator().manual_seed(3))
 
     with torch.no_grad():
-        z, states = rec.run(
-            trunk, lambda _t: z_init + lm, z0=z0, pair_mask=mask, num_loops=3, return_states=True
-        )
-        # upstream _run_one_loop, transcribed
+        z = rec.run(trunk, lambda _t: z_init + lm, z0=z0, pair_mask=mask, num_loops=3)
         a, b_mat = rec.dynamics()
         a = a.view(1, 1, 1, -1)
         ref = z0
@@ -146,7 +143,6 @@ def test_recurrence_run_matches_a_transcribed_loop_and_records_states() -> None:
             ref = a * ref + F.linear(injected, b_mat)
             ref = trunk(ref, mask)
     torch.testing.assert_close(z, ref)
-    assert len(states) == 3 and torch.equal(states[-1], z)
 
 
 def test_recurrence_grad_loops_truncate_backpropagation() -> None:
@@ -155,7 +151,7 @@ def test_recurrence_grad_loops_truncate_backpropagation() -> None:
     trunk = PairStack(1, _W, trimul_backend="reference").train()
     z_init = _pair(seed=1).requires_grad_(True)
     z0 = rec.init_state(z_init.detach()).requires_grad_(True)
-    z, _ = rec.run(trunk, lambda _t: z_init, z0=z0, pair_mask=None, num_loops=3, grad_loops=1)
+    z = rec.run(trunk, lambda _t: z_init, z0=z0, pair_mask=None, num_loops=3, grad_loops=1)
     z.sum().backward()
     assert z0.grad is None  # the first two loops ran under no_grad
     assert z_init.grad is not None and rec.log_delta.grad is not None

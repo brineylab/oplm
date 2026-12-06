@@ -45,9 +45,9 @@ class SingleToPair(nn.Module):
         self.output_fc1 = nn.Linear(2 * width, hidden, bias=True)
         self.output_fc2 = nn.Linear(hidden, out_width, bias=True)
 
-    def forward(self, x: Tensor, rows: Tensor | None = None, cols: Tensor | None = None) -> Tensor:
+    def forward(self, x: Tensor) -> Tensor:
         x = self.downproject(x)
-        return self.output_fc2(F.gelu(self.output_fc1(outer_product_difference(x, rows, cols))))
+        return self.output_fc2(F.gelu(self.output_fc1(outer_product_difference(x))))
 
 
 class LanguageModelShim(nn.Module):
@@ -67,10 +67,8 @@ class LanguageModelShim(nn.Module):
         weights = torch.softmax(self.layer_weights.float(), dim=0).to(h.dtype)
         return torch.einsum("k,blkc->blc", weights, h)
 
-    def forward(
-        self, hidden_states: Tensor, rows: Tensor | None = None, cols: Tensor | None = None
-    ) -> Tensor:
-        return self.pair_output_norm(self.single_to_pair(self.mix(hidden_states), rows, cols))
+    def forward(self, hidden_states: Tensor) -> Tensor:
+        return self.pair_output_norm(self.single_to_pair(self.mix(hidden_states)))
 
 
 def lm_state_count(lm: nn.Module) -> int:

@@ -31,7 +31,6 @@ _TOKEN_FIELDS = (
     "asym_id",
     "entity_id",
     "sym_id",
-    "mol_type",
     "res_type",
     "token_mask",
     "distogram_atom_idx",
@@ -116,7 +115,7 @@ def collate_examples(
             )
     T = max(ex.features.lm_input_ids.shape[1] for ex in examples)
     cols: dict[str, list[Tensor]] = {name: [] for name in (*_TOKEN_FIELDS, *_ATOM_FIELDS)}
-    bonds, lm_ids, lm_mask, chain_ids = [], [], [], []
+    lm_ids, lm_mask, chain_ids = [], [], []
     row_offset = 0
     for ex in examples:
         f = ex.features
@@ -127,14 +126,12 @@ def collate_examples(
             cols[name].append(_pad(value, 1, L))
         for name in _ATOM_FIELDS:
             cols[name].append(_pad(getattr(f, name), 1, A))
-        bonds.append(_pad(_pad(f.token_bonds, 1, L), 2, L))
         lm_ids.append(_pad(f.lm_input_ids, 1, T, _PAD))
         lm_mask.append(_pad(f.lm_attention_mask, 1, T))
         chain_ids.extend(f.chain_ids)
         row_offset += f.num_chains
     features = FoldFeatures(
         **{name: torch.cat(cols[name], dim=0) for name in (*_TOKEN_FIELDS, *_ATOM_FIELDS)},
-        token_bonds=torch.cat(bonds, dim=0),
         lm_input_ids=torch.cat(lm_ids, dim=0),
         lm_attention_mask=torch.cat(lm_mask, dim=0),
         chain_ids=chain_ids,
@@ -143,7 +140,11 @@ def collate_examples(
         **{
             fld.name: torch.cat(
                 [
-                    _pad(getattr(ex.targets, fld.name), 1, L if fld.name == "frame_atom_idx" else A)
+                    getattr(ex.targets, fld.name)
+                    if fld.name == "is_distillation"
+                    else _pad(
+                        getattr(ex.targets, fld.name), 1, L if fld.name == "frame_atom_idx" else A
+                    )
                     for ex in examples
                 ],
                 dim=0,

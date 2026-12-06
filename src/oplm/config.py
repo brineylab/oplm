@@ -568,7 +568,7 @@ class DataConfig:
 
 @dataclass
 class FoldRunConfig:
-    """The ``fold:`` block of a structure-head run (docs/FOLD.md §9; addendum §5).
+    """The ``fold:`` block of a structure-head run (docs/FOLD.md, *Losses and training*).
 
     ``model`` holds ``FoldConfig`` overrides (``pair_width``, ``trunk_blocks``, ...); the
     ``lm_*`` shape fields are inferred from the loaded LM unless given. Loss weights are spec

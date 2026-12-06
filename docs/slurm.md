@@ -426,8 +426,9 @@ would silently resolve to the wrong file there). `--nodes`/`--time-limit` overri
 `slurm:` block's tables would otherwise resolve, and let you omit `--preset` entirely if you
 supply both.
 
-`generate` launches `oplm.fold.train` instead of `oplm.train` when the resolved run config has a
-`fold:` block ([FOLD.md, *Milestone 2c: evaluation and the proof runs*](FOLD.md#10-milestone-2c-evaluation-and-the-proof-runs-oplmfoldeval)), and refuses a relative `train.output_dir`: the job runs from a
+`generate` always launches `oplm.train` — including runs whose resolved config has a `fold:` block
+(`Trainer` selects `FoldTask` automatically; see [FOLD.md, *Losses and training*](FOLD.md#losses-and-training))
+— and refuses a relative `train.output_dir`: the job runs from a
 node-local `$JOB_WORK_DIR`, so a relative path would keep checkpoints only until the job ends and
 auto-resume would find nothing.
 

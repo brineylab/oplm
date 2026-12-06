@@ -94,7 +94,6 @@ def test_crop_chain_returns_a_one_chain_complex(
 ) -> None:
     c = parsed("4hhb")
     sub = crop_chain(c, 2, 16, contiguous_prob=contiguous_prob, generator=gen(5))
-    sub.validate()
     assert sub.num_tokens == 16 and len(sub.chains) == 1 and sub.chains[0].chain_id == "C"
     assert sub.token_asym_id.tolist() == [0] * 16
     assert sub.token_entity_id.tolist() == [0] * 16 and sub.token_sym_id.tolist() == [1] * 16

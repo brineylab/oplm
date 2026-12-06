@@ -80,11 +80,11 @@ class GatedMLP(nn.Module):
 def map_rows(fn: Callable[[slice], Tensor], n: int, rows: int | None) -> Tensor:
     """``fn(slice(None))``, or ``fn`` over row slices of ``rows`` stitched along axis 1.
 
-    For per-position pair work at inference (docs/FOLD.md §12): with gradients off and
-    ``rows < n``, ``fn`` sees one slice of the ``n`` rows at a time and writes into one output,
-    so its intermediates exist for one chunk only. ``fn`` must be per position along axis 1, so
-    the result equals the whole call. Under autograd the whole call runs: block checkpointing
-    already bounds training memory and chunking would only add a concat.
+    For per-position pair work at inference (docs/FOLD.md, *Inference memory and maximum length*):
+    with gradients off and ``rows < n``, ``fn`` sees one slice of the ``n`` rows at a time and
+    writes into one output, so its intermediates exist for one chunk only. ``fn`` must be per
+    position along axis 1, so the result equals the whole call. Under autograd the whole call runs:
+    block checkpointing already bounds training memory and chunking would only add a concat.
     """
     if rows is None or torch.is_grad_enabled() or n <= rows:
         return fn(slice(None))
@@ -270,8 +270,7 @@ class Recurrence(nn.Module):
         pair_mask: Tensor | None,
         num_loops: int,
         grad_loops: int | None = None,
-        return_states: bool = False,
-    ) -> tuple[Tensor, list[Tensor]]:
+    ) -> Tensor:
         """Iterate the recurrence ``num_loops`` times from ``z0``.
 
         Args:
@@ -281,10 +280,9 @@ class Recurrence(nn.Module):
                 encoder run under the loop's gradient mode.
             z0: Initial state; dtype sets the state dtype.
             pair_mask: ``(B, L, L)`` float pair validity, or ``None``.
-            num_loops: Iterations executed (upstream's ``num_loops + 1``).
-            grad_loops: Only the last ``grad_loops`` iterations build a graph (truncated
-                BPTT, spec §5.6); ``None`` keeps the caller's gradient mode throughout.
-            return_states: Also return the state after every loop (parity fixtures).
+            num_loops: Iterations executed.
+            grad_loops: Only the last ``grad_loops`` iterations build a graph (truncated BPTT);
+                ``None`` keeps the caller's gradient mode throughout.
 
         Raises:
             ValueError: ``num_loops < 1`` or ``grad_loops < 0``.
@@ -297,16 +295,14 @@ class Recurrence(nn.Module):
         a = a.to(z0.dtype).view(1, 1, 1, -1)
         b_mat = b_mat.to(z0.dtype)
         no_grad_loops = 0 if grad_loops is None else max(num_loops - grad_loops, 0)
-        z, states = z0, []
+        z = z0
         for t in range(num_loops):
             ctx = torch.no_grad() if t < no_grad_loops else contextlib.nullcontext()
             with ctx:
                 # one expression: the fp32 normalized injection is freed before the trunk runs
                 z = a * z + F.linear(self.input_norm(inject(t)).to(z.dtype), b_mat)
                 z = trunk(z, pair_mask)
-            if return_states:
-                states.append(z)
-        return z, states
+        return z
 
     def readout(self, z: Tensor, pair_mask: Tensor | None = None) -> Tensor:
         """``output_stack(out_proj(z))`` — the pair every head consumes."""

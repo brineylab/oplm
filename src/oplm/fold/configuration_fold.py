@@ -14,24 +14,25 @@ from transformers import PretrainedConfig
 
 __all__ = ["FoldConfig"]
 
-_VALID_TRIMUL_BACKENDS = ("auto", "fused", "fused_forward_reference_backward", "reference")
+_VALID_TRIMUL_BACKENDS = ("auto", "reference")
 _VALID_ATTENTION_BACKENDS = ("auto", "dense", "flex")
 
 
 class FoldConfig(PretrainedConfig):
     """Configuration for :class:`~oplm.fold.modeling_fold.OplmForFolding`.
 
-    Widths and block counts follow ESMFold2-Fast (docs/FOLD.md §2). ``lm_*`` fields describe
-    the frozen LM: ``lm_num_hidden_states`` is the number of per-layer states the shim mixes
-    (OPLM: ``len(layer_execution_order) + 1``; ESMC-6B: 81). ``pair_dropout`` is the per-loop
-    elementwise dropout on the LM pair (upstream ``lm_dropout``, training only in this port);
-    ``trunk_dropout`` is the row-shared residual dropout inside every pair-update block
+    Widths and block counts follow ESMFold2-Fast (docs/FOLD.md, *Model and prediction*). ``lm_*``
+    fields describe the frozen LM: ``lm_num_hidden_states`` is the number of per-layer states the
+    shim mixes (OPLM: ``len(layer_execution_order) + 1``; ESMC-6B: 81). ``pair_dropout`` is the
+    per-loop elementwise dropout on the LM pair (upstream ``lm_dropout``, training only in this
+    port); ``trunk_dropout`` is the row-shared residual dropout inside every pair-update block
     (upstream ``DropoutResidual``, 0 in the release). ``inference_num_loops`` counts iterations
     executed (upstream's ``num_loops + 1``; spec default 10, the release runs 21).
     ``distogram_{min,max}_dist`` are the training target's bin range (AF3/Boltz: 64 bins over
     2-22 Å); they do not change the released head. ``inference_chunk_size`` is how many pair rows
     the per-position work processes at a time when gradients are off (``None``: whole tensor);
-    it bounds inference memory and does not change results (docs/FOLD.md §12).
+    it bounds inference memory and does not change results
+    (docs/FOLD.md, *Inference memory and maximum length*).
     """
 
     model_type = "oplm_fold"
@@ -54,7 +55,7 @@ class FoldConfig(PretrainedConfig):
         atom_name_chars: int = 4,
         atom_name_vocab: int = 64,
         atom_pad_multiple: int = 32,
-        max_atoms_per_token: int = 23,
+        max_atoms_per_token: int = 14,
         pair_width: int = 256,
         token_width: int = 768,
         atom_width: int = 128,
@@ -194,8 +195,8 @@ class FoldConfig(PretrainedConfig):
         self._validate()
         super().__init__(**kwargs)
 
-    # Derived widths (ESMFold2: 768 // 2 + 33 + 33 + 1 = 451; 3 + 1 + 1 + 128 + 4 * 64 = 389;
-    # 2 * (2 * 32 + 2) + 1 + (2 * 2 + 2) = 139).
+    # Derived widths: 768 // 2 + 33 = 417; 3 + 1 + 1 + 128 + 4 * 64 = 389;
+    # 2 * (2 * 32 + 2) + 1 + (2 * 2 + 2) = 139.
     @property
     def inputs_token_width(self) -> int:
         """Width of the inputs-embedder atom aggregation (half the diffusion token width)."""
@@ -203,8 +204,8 @@ class FoldConfig(PretrainedConfig):
 
     @property
     def single_inputs_width(self) -> int:
-        """Width of ``s_inputs``: atom aggregation + res-type one-hot + profile + deletion mean."""
-        return self.inputs_token_width + 2 * self.num_res_types + 1
+        """Width of ``s_inputs``: atom aggregation + residue-type one-hot."""
+        return self.inputs_token_width + self.num_res_types
 
     @property
     def atom_feature_dim(self) -> int:

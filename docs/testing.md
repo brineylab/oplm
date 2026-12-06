@@ -37,9 +37,9 @@ Tests mirror the source layout under `tests/`:
 | `tests/training/` | The real `Trainer`: logging, checkpoint rotation/resume, gradient accumulation, epochs, mixed precision, `torch.compile`, optimizers/schedulers, grad clipping, eval scheduling, W&B. |
 | `tests/eval/` | Eval harness: scheduling cadences, sequence/structure tasks, the registry, token accounting, the categorical Jacobian, trainer integration. |
 | `tests/data/` | Data pipeline: dataloaders, collation, MLM masking, determinism, weighted-masking invariants, import hygiene. |
-| `tests/fold/` | Structure head: kernels, the ESMFold2 port, prediction, and the data pipeline (`tests/fold/data/`: CCD table, `MolecularComplex`, mmCIF parsing on the real entries under `tests/fixtures/fold/`, crops, featurization with targets, collation, preprocessing and `StructureDataset` resume), and training: losses against the vendored Boltz-2 oracles (`tests/fold/oracles/`), the training branch, `FoldTask` through the real Trainer (the gradient test is fast; only the overfit and resume-with-EMA tests are `slow`), and a two-rank gloo DDP smoke (`slow`). The real ESM-C 300M states test (downloads the public weights) is `slow` and skips without `oplm[esmc]`. GPU parity tests are `slow` and skip without CUDA. |
+| `tests/fold/` | Structure head: kernels, model and chunked-inference parity, prediction, self-contained Parquet data pipeline (`tests/fold/data/`: CCD conformers, `STRUCTURE_SCHEMA` / `MolecularComplex`, crops, featurization with targets, collation, `StructureDataset` resume on `tests/fixtures/fold/structures.parquet`), held-out monomer eval (`tests/fold/eval/`), and training: losses against the vendored Boltz-2 oracles (`tests/fold/oracles/`), the training branch, `FoldTask` auto-selection through the real Trainer (the gradient test is fast; only the overfit and resume-with-EMA tests are `slow`), and a two-rank gloo DDP smoke (`slow`). The real ESM-C 300M states test (downloads the public weights) is `slow` and skips without `oplm[esmc]`. GPU parity tests are `slow` and skip without CUDA. |
 | `tests/` (root) | Cross-module: CLI, training entrypoint, train→serve lifecycle. |
-| `tests/fixtures/` | Real data: `training/test_sequences.parquet` (real protein sequences), `eval/structures/` (PDB fixtures), and `fold/` (real wwPDB mmCIF entries and a CCD subset for the structure head's data pipeline). The Boltz-2 loss oracles are test code, not data: they live in `tests/fold/oracles/` ([README](../tests/fold/oracles/README.md)). |
+| `tests/fixtures/` | Real data: `training/test_sequences.parquet` (real protein sequences), `eval/structures/` (PDB fixtures), and `fold/structures.parquet` (6 real wwPDB structures in `STRUCTURE_SCHEMA` for the structure head's data and eval tests). The Boltz-2 loss oracles are test code, not data: they live in `tests/fold/oracles/` ([README](../tests/fold/oracles/README.md)). |
 
 ## Markers and selection
 
@@ -55,8 +55,6 @@ markers = [
 All E2E training scenarios (and a few heavy model/eval tests) are tagged
 `@pytest.mark.slow`. The fast inner-loop suite is everything else; the slow suite
 is the full-`Trainer` and real-structure-eval coverage.
-
-`OPLM_FOLD_FIXTURES=<dir>` enables `tests/fold/test_parity.py` (skipped with a reason otherwise).
 
 ## Shared harness
 

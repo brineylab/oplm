@@ -1,4 +1,7 @@
-"""Frozen ESM-C behind the hidden-state contract (addendum §3).
+"""Frozen ESM-C behind the hidden-state contract.
+
+# shortcut: temporary frozen ESM-C adapter for pre-OPLM smoke/pilot runs; delete (with
+# oplm[esmc]) once OPLM checkpoints take over.
 
 ``load_esmc`` wraps the ``esm`` package's HF-style ``EsmcModel`` (``esm.models.esmc.model``,
 ``esm==3.4.1.post1``) in :class:`FrozenEsmC`, which presents the call
@@ -109,7 +112,8 @@ def load_esmc(
         ImportError: The ``esm`` package is missing (install ``oplm[esmc]`` on Python >= 3.12).
     """
     try:
-        from esm.models.esmc.model import EsmcModel  # ty: ignore[unresolved-import]  # optional extra
+        # Optional `oplm[esmc]` extra.
+        from esm.models.esmc.model import EsmcModel  # ty: ignore[unresolved-import]
     except ImportError as exc:
         raise ImportError(
             f"{ESMC_PREFIX}{name} needs the `esm` package: install `oplm[esmc]` (Python >= 3.12)"

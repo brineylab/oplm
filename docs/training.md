@@ -1179,10 +1179,10 @@ exactly. `StepResult.metrics` are logged as `train/<key>`, averaged over the log
 window; the keys the trainer emits itself (`loss`, `lr`, `epoch`, `samples`,
 `tokens`, `flops`, ...) are reserved.
 
-`FoldTask` (`oplm.fold.training`) is the second implementation: `oplm fold train` /
-`python -m oplm.fold.train` build `Trainer(cfg, task=FoldTask())`; batches are `FoldBatch` objects
-moved through their own `.to`, and `train/<term>` metrics come from `StepResult.metrics`
-([FOLD.md, *Milestone 2b: losses and training*](FOLD.md#9-milestone-2b-losses-and-training-oplmfoldlosses-oplmfoldtraining)).
+`FoldTask` (`oplm.fold.training`) is selected automatically by `Trainer(cfg)` whenever `fold:` is
+configured (launched through `oplm train` / `python -m oplm.train` with no separate entrypoint);
+batches are `FoldBatch` objects moved through their own `.to`, and `train/<term>` metrics come
+from `StepResult.metrics` ([FOLD.md, *Losses and training*](FOLD.md#losses-and-training)).
 
 `DistillMLMTask` (`oplm.training.task.DistillMLMTask`, a subclass of `MLMTask`) is
 selected automatically by `Trainer(cfg)` whenever `distill:` is configured

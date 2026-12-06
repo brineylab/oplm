@@ -211,3 +211,16 @@ def test_init_from_loads_a_head_and_checks_its_architecture(tmp_path: Path) -> N
     )
     with pytest.raises(ValueError, match="pair_width"):
         load_initial_head(tmp_path / "hf", wider)
+
+
+def test_trainer_auto_selects_fold_task_when_cfg_fold_set(
+    tmp_path: Path, fixture_dataset: Path, lm_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oplm.training.trainer import Trainer
+
+    configure_accelerator_device("cpu", monkeypatch)
+    cfg = tiny_fold_run_cfg(tmp_path / "run", fixture_dataset, lm_dir, max_steps=1, save_every=1)
+    trainer = Trainer(cfg)
+    assert isinstance(trainer.task, FoldTask)
+    trainer.train()
+    assert (tmp_path / "run" / "checkpoint-1" / "hf" / "config.json").is_file()
