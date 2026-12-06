@@ -23,11 +23,9 @@ __all__ = ["StructureDataset"]
 _MASK32 = 0xFFFF_FFFF
 
 
-def _example_seed(seed: int, epoch: int, shard: int, row: int) -> int:
+def _example_seed(epoch_seed: int, shard: int, row: int) -> int:
     """Seed for one example's chain choice, crop, and conformer rotations."""
-    mixed = (
-        (seed * 0x9E37_79B1) ^ (epoch * 0x85EB_CA77) ^ (shard * 0xC2B2_AE3D) ^ (row * 0x27D4_EB2F)
-    )
+    mixed = (epoch_seed * 0x9E37_79B1) ^ (shard * 0xC2B2_AE3D) ^ (row * 0x27D4_EB2F)
     return (mixed + 0x1656_67B1) & _MASK32
 
 
@@ -172,7 +170,7 @@ class StructureDataset(ShardedProteinDataset):
             row = rg_table.slice(local_row, 1).to_pylist()[0]
             complex = row_to_complex(row, conformers=table)
             generator = torch.Generator().manual_seed(
-                _example_seed(self._seed, self._epoch, shard_idx, rg_offset + local_row)
+                _example_seed(epoch_seed, shard_idx, rg_offset + local_row)
             )
             chains = elig_chains[idx]
             chain = chains[int(torch.randint(0, len(chains), (1,), generator=generator))]

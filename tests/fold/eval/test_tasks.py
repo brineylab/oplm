@@ -194,3 +194,46 @@ def test_trainer_runs_fold_monomer_eval(
     keys = {k for call in recorder.calls for k in call}
     assert "eval/valid/tm_score" in keys and "eval/valid/targets" in keys
     assert all(0.0 <= call["eval/valid/tm_score"] <= 1.0 for call in recorder.calls)
+
+
+def test_trainer_in_loop_eval_uses_ema_model_and_preserves_modes(
+    tmp_path: Path,
+    fixture_dataset: Path,
+    fixture_eval_valid: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from oplm.fold.training import FoldTask
+    from oplm.training.trainer import Trainer
+    from tests.training.conftest import configure_accelerator_device
+
+    configure_accelerator_device("cpu", monkeypatch)
+    lm_dir = tmp_path / "lm"
+    tiny_lm().save_pretrained(lm_dir)
+    cfg = tiny_fold_run_cfg(
+        tmp_path / "run", fixture_dataset, lm_dir, max_steps=2, batch_size=1, ema_decay=0.5
+    )
+    cfg.data.eval = {
+        "valid": {
+            "path": str(fixture_eval_valid),
+            "type": "fold_monomer",
+            "every": {"steps": 2, "at_start": False},
+        }
+    }
+
+    seen: list[tuple[object, bool]] = []
+
+    def fake_evaluate(self: FoldMonomerTask, model: torch.nn.Module, acc: Any) -> dict[str, float]:
+        seen.append((model, model.training))
+        return {"tm_score": 0.5, "targets": 1.0, "failed": 0.0}
+
+    monkeypatch.setattr(FoldMonomerTask, "evaluate", fake_evaluate)
+    trainer = Trainer(cfg, task=FoldTask())
+    assert trainer._ema is not None
+    assert trainer._ema.module.training is False
+
+    trainer.train()
+    assert len(seen) == 1
+    assert seen[0][0] is trainer._ema.module
+    assert seen[0][1] is False
+    assert trainer._ema.module.training is False
+    assert trainer._unwrapped_model.training is True

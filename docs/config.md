@@ -540,11 +540,16 @@ top-level `model.*` block (the MLM architecture) is not used.
 | `fold.loss_distogram` | `float` | `0.03` | Weight of the distogram cross-entropy; `≥ 0`. |
 | `fold.loss_confidence` | `float` | `1e-4` | Weight of the confidence composite (pLDDT + PDE + resolved + `loss_pae` × PAE); `≥ 0`. |
 | `fold.loss_pae` | `float` | `1.0` | Weight of the PAE sub-term inside the confidence composite; `≥ 0`. |
+| `fold.min_distillation_plddt` | `float` | `0.7` | Minimum per-atom reference pLDDT (`[0, 1]`) required to supervise coordinate and distance losses on distillation examples (`is_distillation=True`). |
+| `fold.freeze_trunk` | `bool` | `false` | Freeze every non-confidence submodule in `.eval()` mode, run the trunk under `torch.no_grad()`, skip the noisy diffusion training loop, and train only `confidence_head`. Requires `fold.loss_confidence > 0`. |
 
-Set `train.optimizer=adamw` explicitly in a fold run: the packaged `train` defaults are μP + Muon
-(`optimizer: muon`, `muon_adjust_lr_fn: original`), tuned for the MLM, and the head trains with plain
-AdamW. [`configs/fold/proof-w256.yaml`](../configs/fold/proof-w256.yaml) is the reference
-pair-width-256 fold run config.
+When `fold:` is set, `load_config` decouples un-overridden `configs/train/base.yaml` Muon defaults
+back to plain AdamW (`train.optimizer: adamw`, `train.adamw_lr_mult: 1.0`,
+`train.weight_decay_to_init: 0.0`, `train.embedding_weight_decay: 0.0`), while honoring any explicit
+YAML/CLI overrides. `validate_fold_compat` rejects `train.optimizer != "adamw"` and token mode
+(`train.batch_tokens`) on fold runs.
+[`configs/fold/proof-w256.yaml`](../configs/fold/proof-w256.yaml) is the reference pair-width-256
+fold run config.
 
 ## Examples
 

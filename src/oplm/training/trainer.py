@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 import torch.nn as nn
 
-from oplm.training.ema import EMA_HF_DIRNAME, EMA_SIDECAR_NAME, build_ema
+from oplm.training.ema import EMA_HF_DIRNAME, EMA_SIDECAR_NAME, build_ema, sync_ema_buffers
 from oplm.training.signals import (
     DRAIN_EXIT_CODE,
     DrainSignal,
@@ -257,6 +257,7 @@ class Trainer:
 
         from oplm.config import (
             validate_distill_compat,
+            validate_fold_compat,
             validate_parallelism_compat,
             validate_token_batching,
         )
@@ -286,8 +287,9 @@ class Trainer:
         # a config built directly (tests, sweeps, notebooks) never went through
         # load_config's copy of these checks.
         validate_parallelism_compat(cfg)
-        validate_token_batching(cfg)
         validate_distill_compat(cfg)
+        validate_fold_compat(cfg)
+        validate_token_batching(cfg)
 
         # Drain trigger (Task 1.5): SIGUSR1/SIGTERM handlers plus the Slurm
         # SLURM_JOB_END_TIME wall-clock margin. Installed immediately so a signal
@@ -1378,7 +1380,15 @@ class Trainer:
         if self.evaluator is None:
             return {}
         ctx = self._build_eval_context(tokens_delta)
-        return self.evaluator.run_due(ctx, self.model, self.accelerator)
+        eval_model: nn.Module = self.model
+        if (
+            self._ema is not None
+            and int(self._ema.n_averaged) > 0
+            and any(t.schedule.is_due(ctx) for t in self.evaluator.tasks)
+        ):
+            sync_ema_buffers(self._ema, self._unwrapped_model)
+            eval_model = self._ema.module
+        return self.evaluator.run_due(ctx, eval_model, self.accelerator)
 
     def _reduce_step_flags(
         self,

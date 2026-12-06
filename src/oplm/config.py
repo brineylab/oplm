@@ -590,6 +590,8 @@ class FoldRunConfig:
     loss_distogram: float = 0.03
     loss_confidence: float = 1e-4
     loss_pae: float = 1.0
+    min_distillation_plddt: float = 0.7
+    freeze_trunk: bool = False
 
     def __post_init__(self) -> None:
         """Validate the block (crop multiples, probabilities, counts, weights)."""
@@ -629,6 +631,22 @@ class FoldRunConfig:
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"fold.{name} must be finite and >= 0, got {value}")
+        if (
+            isinstance(self.min_distillation_plddt, bool)
+            or not math.isfinite(self.min_distillation_plddt)
+            or not 0.0 <= self.min_distillation_plddt <= 1.0
+        ):
+            raise ValueError(
+                "fold.min_distillation_plddt must be finite and in [0, 1], "
+                f"got {self.min_distillation_plddt!r}"
+            )
+        if not isinstance(self.freeze_trunk, bool):
+            raise ValueError(f"fold.freeze_trunk must be a bool, got {self.freeze_trunk!r}")
+        if self.freeze_trunk and self.loss_confidence <= 0.0:
+            raise ValueError(
+                "fold.freeze_trunk=true requires fold.loss_confidence > 0 "
+                f"(got {self.loss_confidence})"
+            )
 
 
 _CANONICAL_AMINO_ACIDS = frozenset("LAGVSERTIDPKQNFYMHWC")
@@ -804,6 +822,31 @@ def validate_distill_compat(cfg: OplmConfig) -> None:
                     f"distill.contact_layers ({cfg.distill.contact_layers}) exceeds model "
                     f"effective depth ({effective_depth})"
                 )
+
+
+def validate_fold_compat(cfg: OplmConfig) -> None:
+    """Reject cross-section config combinations that fold training does not support.
+
+    Called from :func:`load_config` and again in ``Trainer.__init__``, mirroring
+    :func:`validate_parallelism_compat` and :func:`validate_distill_compat`. A no-op
+    when ``cfg.fold is None``.
+
+    Raises:
+        ValueError: ``cfg.fold`` is combined with a non-AdamW optimizer or token mode
+            (``train.batch_tokens``).
+    """
+    if cfg.fold is None:
+        return
+    if cfg.train.optimizer != "adamw":
+        raise ValueError(
+            f"fold runs require train.optimizer='adamw' (got {cfg.train.optimizer!r}); "
+            "Muon / μP defaults apply to MLM pretraining, not the folding head"
+        )
+    if cfg.train.batch_tokens is not None:
+        raise ValueError(
+            "fold runs do not support token mode (train.batch_tokens); "
+            "size batches with train.batch_size and fold.crop_size instead"
+        )
 
 
 def validate_parallelism_compat(cfg: OplmConfig) -> None:
@@ -1116,11 +1159,32 @@ def load_config(argv: list[str]) -> OplmConfig:
                 f"{max_pos} % {ptm} = {max_pos % ptm}"
             )
 
-    # Cross-section compatibility (train.parallelism vs data.eval, token mode, fold vs
-    # distill); also re-checked at Trainer.__init__ for configs built without load_config.
+    # ``configs/train/base.yaml`` sets Muon-tuned MLM defaults
+    # (optimizer=muon, adamw_lr_mult=0.333, weight_decay_to_init=0.1,
+    # embedding_weight_decay=0.01). Folding runs train every parameter with plain
+    # AdamW, so reset those knobs to plain-AdamW neutral values unless the user
+    # explicitly set them in YAML/CLI.
+    if cfg.fold is not None:
+        for knob, default in (
+            ("optimizer", "adamw"),
+            ("adamw_lr_mult", 1.0),
+            ("weight_decay_to_init", 0.0),
+            ("embedding_weight_decay", 0.0),
+        ):
+            user_set = any(
+                _lookup_nested_mapping_value(ov, ("train", knob)) is not _NESTED_VALUE_MISSING
+                for ov in override_dicts
+            )
+            if not user_set:
+                setattr(cfg.train, knob, default)
+
+    # Cross-section compatibility (train.parallelism vs data.eval, fold vs distill,
+    # fold compat, token mode); also re-checked at Trainer.__init__ for configs built
+    # without load_config.
     validate_parallelism_compat(cfg)
-    validate_token_batching(cfg)
     validate_distill_compat(cfg)
+    validate_fold_compat(cfg)
+    validate_token_batching(cfg)
 
     cfg.train.config_path = config_path
 

@@ -12,8 +12,10 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
+from oplm.fold.data.ccd import PROTEIN_1TO3, PROTEIN_RES_TYPES, UNK_RES_TYPE
 from oplm.fold.data.featurize import ChainSpec
 from oplm.fold.eval.metrics import lddt, tm_score
+from oplm.fold.losses import resolve_symmetric_atoms
 from oplm.fold.predict import fold
 
 if TYPE_CHECKING:
@@ -81,13 +83,36 @@ def score_result(target: EvalTarget, result: FoldResult) -> dict[str, float]:
     """
     if list(result.atom_names) != target.atom_names:
         raise ValueError(f"{target.key}: the predicted atom layout differs from the reference")
-    pred = result.coords.detach().cpu().double().numpy()
+    pred_t = result.coords.detach().cpu().float()
+    pred = pred_t.double().numpy()
+    res_type = torch.tensor(
+        [
+            [
+                PROTEIN_RES_TYPES.get(PROTEIN_1TO3.get(ch, "UNK"), UNK_RES_TYPE)
+                for ch in target.sequence
+            ]
+        ],
+        dtype=torch.long,
+    )
+    ref_sym = (
+        resolve_symmetric_atoms(
+            pred_t.unsqueeze(0),
+            torch.from_numpy(target.coords).float().unsqueeze(0),
+            torch.from_numpy(target.resolved).bool().unsqueeze(0),
+            res_type,
+            torch.ones((1, len(target.sequence)), dtype=torch.bool),
+            torch.from_numpy(target.residue_index).long().unsqueeze(0),
+            torch.ones((1, target.coords.shape[0]), dtype=torch.bool),
+        )[0]
+        .double()
+        .numpy()
+    )
     ca = target.ca_index
     ca_mask = target.resolved[ca]
     return {
         "tm_score": tm_score(pred[ca], target.coords[ca], ca_mask),
         "lddt_ca": lddt(pred[ca], target.coords[ca], ca_mask),
-        "lddt": lddt(pred, target.coords, target.resolved, residue_index=target.residue_index),
+        "lddt": lddt(pred, ref_sym, target.resolved, residue_index=target.residue_index),
         "plddt": float(result.plddt.float().mean()),
         "ptm": float(result.ptm),
     }

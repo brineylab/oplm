@@ -28,7 +28,9 @@ def build_ema(model: nn.Module, decay: float) -> AveragedModel:
         model: The unwrapped (no DDP/compile wrapper) live model.
         decay: EMA decay in ``(0, 1)``.
     """
-    return AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(decay), use_buffers=False)
+    ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(decay), use_buffers=False)
+    ema.module.eval()
+    return ema
 
 
 @torch.no_grad()

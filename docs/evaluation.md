@@ -163,9 +163,12 @@ When `data.eval` is non-empty the trainer builds an `Evaluator(cfg)`
 The evaluator:
 
 1. asks each task's schedule whether it is due, returning early if none are;
-2. unwraps the distributed model and switches it to `.eval()`;
-3. runs every due task and namespaces its metrics;
-4. restores `.train()` in a `finally` block.
+2. when `train.ema_decay` is active and at least one EMA update has occurred
+   (`n_averaged > 0`), syncs buffers into the EMA copy and evaluates `ema.module`;
+   otherwise unwraps the distributed live model;
+3. switches the target model to `.eval()`, runs every due task, and namespaces its metrics;
+4. restores the model's prior training mode (`was_training`) in a `finally` block so the
+   live model returns to `.train()` and `ema.module` remains in `.eval()`.
 
 Metrics are logged at `ctx.global_step`, and the progress bar shows
 `eval/<name>/loss`.
