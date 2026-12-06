@@ -1,0 +1,868 @@
+{
+  "env": {
+    "host": "slurm-b200-206-131",
+    "gpu": "NVIDIA B200",
+    "total_gib": 178.35107421875,
+    "torch": "2.11.0+cu130",
+    "cuequivariance_torch": "0.14.0",
+    "git": "65bbf5a496c01112e7959ac6a6d842e24938f1a5",
+    "alloc_conf": "expandable_segments:True"
+  },
+  "params_gib": {
+    "256": 0.6997971534729004
+  },
+  "cases": [
+    {
+      "width": 256,
+      "length": 1024,
+      "padded": 1024,
+      "samples": 1,
+      "loops": 10,
+      "steps": 14,
+      "pair_unit_gib": 0.5,
+      "status": "ok",
+      "seconds": 5.2788448829669505,
+      "peak_allocated_gib": 6.35579252243042,
+      "peak_reserved_gib": 6.650390625,
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 0.7946834564208984,
+          "peak_gib": 1.6102509498596191,
+          "end_gib": 1.311418056488037,
+          "seconds": 0.007663289085030556
+        },
+        "language_model.forward": {
+          "start_gib": 1.311418056488037,
+          "peak_gib": 2.3139219284057617,
+          "end_gib": 1.8124570846557617,
+          "seconds": 0.006046934053301811
+        },
+        "parcae.run": {
+          "start_gib": 1.8183164596557617,
+          "peak_gib": 6.35579252243042,
+          "end_gib": 2.3534727096557617,
+          "seconds": 4.798673722893
+        },
+        "parcae.readout": {
+          "start_gib": 1.3534727096557617,
+          "peak_gib": 5.857256889343262,
+          "end_gib": 1.8565244674682617,
+          "seconds": 0.040961435995996
+        },
+        "structure_head.prepare": {
+          "start_gib": 1.3092131614685059,
+          "peak_gib": 3.310678005218506,
+          "end_gib": 1.6884055137634277,
+          "seconds": 0.05320539395324886
+        },
+        "structure_head.sample": {
+          "start_gib": 1.6884055137634277,
+          "peak_gib": 1.772378921508789,
+          "end_gib": 1.6885013580322266,
+          "seconds": 0.18959332001395524
+        },
+        "confidence_head.forward": {
+          "start_gib": 1.3093090057373047,
+          "peak_gib": 5.819818496704102,
+          "end_gib": 0.8188204765319824,
+          "seconds": 0.10262324009090662
+        }
+      },
+      "tag": "loops-check"
+    },
+    {
+      "width": 256,
+      "length": 1024,
+      "padded": 1024,
+      "samples": 1,
+      "loops": 2,
+      "steps": 2,
+      "pair_unit_gib": 0.5,
+      "status": "ok",
+      "seconds": 1.2796842160169035,
+      "peak_allocated_gib": 6.355845928192139,
+      "peak_reserved_gib": 6.611328125,
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 0.7946882247924805,
+          "peak_gib": 1.610334873199463,
+          "end_gib": 1.3114714622497559,
+          "seconds": 0.007269326830282807
+        },
+        "language_model.forward": {
+          "start_gib": 1.3114714622497559,
+          "peak_gib": 2.3139753341674805,
+          "end_gib": 1.8125104904174805,
+          "seconds": 0.005606163060292602
+        },
+        "parcae.run": {
+          "start_gib": 1.8183698654174805,
+          "peak_gib": 6.355845928192139,
+          "end_gib": 2.3535261154174805,
+          "seconds": 0.9535214100033045
+        },
+        "parcae.readout": {
+          "start_gib": 1.3535261154174805,
+          "peak_gib": 5.8573102951049805,
+          "end_gib": 1.8565778732299805,
+          "seconds": 0.040342142106965184
+        },
+        "structure_head.prepare": {
+          "start_gib": 1.3092665672302246,
+          "peak_gib": 3.3107314109802246,
+          "end_gib": 1.6884756088256836,
+          "seconds": 0.054565632017329335
+        },
+        "structure_head.sample": {
+          "start_gib": 1.6884756088256836,
+          "peak_gib": 1.7727413177490234,
+          "end_gib": 1.6885719299316406,
+          "seconds": 0.038600603118538857
+        },
+        "confidence_head.forward": {
+          "start_gib": 1.3093628883361816,
+          "peak_gib": 5.8198723793029785,
+          "end_gib": 0.8188815116882324,
+          "seconds": 0.10062872595153749
+        }
+      },
+      "tag": "loops-check"
+    },
+    {
+      "width": 256,
+      "length": 1024,
+      "padded": 1024,
+      "samples": 1,
+      "loops": 2,
+      "steps": 2,
+      "pair_unit_gib": 0.5,
+      "status": "ok",
+      "seconds": 1.2810405769851059,
+      "peak_allocated_gib": 6.355743408203125,
+      "peak_reserved_gib": 6.611328125,
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 0.794682502746582,
+          "peak_gib": 1.6101713180541992,
+          "end_gib": 1.3113689422607422,
+          "seconds": 0.007346307160332799
+        },
+        "language_model.forward": {
+          "start_gib": 1.3113689422607422,
+          "peak_gib": 2.313872814178467,
+          "end_gib": 1.8124079704284668,
+          "seconds": 0.005645337048918009
+        },
+        "parcae.run": {
+          "start_gib": 1.8182673454284668,
+          "peak_gib": 6.355743408203125,
+          "end_gib": 2.353423595428467,
+          "seconds": 0.9544836219865829
+        },
+        "parcae.readout": {
+          "start_gib": 1.3534235954284668,
+          "peak_gib": 5.857207775115967,
+          "end_gib": 1.8564753532409668,
+          "seconds": 0.041550334077328444
+        },
+        "structure_head.prepare": {
+          "start_gib": 1.309164047241211,
+          "peak_gib": 3.310628890991211,
+          "end_gib": 1.6883411407470703,
+          "seconds": 0.05401401408016682
+        },
+        "structure_head.sample": {
+          "start_gib": 1.6883411407470703,
+          "peak_gib": 1.7720246315002441,
+          "end_gib": 1.6884369850158691,
+          "seconds": 0.03838359983637929
+        },
+        "confidence_head.forward": {
+          "start_gib": 1.3092598915100098,
+          "peak_gib": 5.819769382476807,
+          "end_gib": 0.8187656402587891,
+          "seconds": 0.10036515211686492
+        }
+      }
+    },
+    {
+      "width": 256,
+      "length": 2048,
+      "padded": 2048,
+      "samples": 1,
+      "loops": 2,
+      "steps": 2,
+      "pair_unit_gib": 2.0,
+      "status": "ok",
+      "seconds": 5.204618876101449,
+      "peak_allocated_gib": 22.969829559326172,
+      "peak_reserved_gib": 23.48828125,
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 0.8885245323181152,
+          "peak_gib": 3.5171384811401367,
+          "end_gib": 2.919595718383789,
+          "seconds": 0.017282583052292466
+        },
+        "language_model.forward": {
+          "start_gib": 2.919595718383789,
+          "peak_gib": 5.923564434051514,
+          "end_gib": 4.920634746551514,
+          "seconds": 0.020840639946982265
+        },
+        "parcae.run": {
+          "start_gib": 4.926494121551514,
+          "peak_gib": 22.969829559326172,
+          "end_gib": 6.961650371551514,
+          "seconds": 3.9721024110913277
+        },
+        "parcae.readout": {
+          "start_gib": 2.9616503715515137,
+          "peak_gib": 20.971293926239014,
+          "end_gib": 4.964702129364014,
+          "seconds": 0.16380663611926138
+        },
+        "structure_head.prepare": {
+          "start_gib": 2.917390823364258,
+          "peak_gib": 8.918855667114258,
+          "end_gib": 4.425775527954102,
+          "seconds": 0.19575534691102803
+        },
+        "structure_head.sample": {
+          "start_gib": 4.425775527954102,
+          "peak_gib": 4.592555522918701,
+          "end_gib": 4.425965785980225,
+          "seconds": 0.07821339787915349
+        },
+        "confidence_head.forward": {
+          "start_gib": 2.917581081390381,
+          "peak_gib": 20.945680141448975,
+          "end_gib": 0.9522018432617188,
+          "seconds": 0.4204494769219309
+        }
+      }
+    },
+    {
+      "width": 256,
+      "length": 3072,
+      "padded": 3072,
+      "samples": 1,
+      "loops": 2,
+      "steps": 2,
+      "pair_unit_gib": 4.5,
+      "status": "ok",
+      "seconds": 12.232016636058688,
+      "peak_allocated_gib": 50.595648765563965,
+      "peak_reserved_gib": 51.4375,
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 0.990241527557373,
+          "peak_gib": 6.431901931762695,
+          "end_gib": 5.535649299621582,
+          "seconds": 0.032964546931907535
+        },
+        "language_model.forward": {
+          "start_gib": 5.535649299621582,
+          "peak_gib": 11.541082859039307,
+          "end_gib": 10.036688327789307,
+          "seconds": 0.04458250105381012
+        },
+        "parcae.run": {
+          "start_gib": 10.042547702789307,
+          "peak_gib": 50.595648765563965,
+          "end_gib": 14.577703952789307,
+          "seconds": 9.404968515969813
+        },
+        "parcae.readout": {
+          "start_gib": 5.577703952789307,
+          "peak_gib": 46.09711313247681,
+          "end_gib": 10.080755710601807,
+          "seconds": 0.3934275368228555
+        },
+        "structure_head.prepare": {
+          "start_gib": 5.533444404602051,
+          "peak_gib": 18.30834674835205,
+          "end_gib": 8.921089172363281,
+          "seconds": 0.43021283112466335
+        },
+        "structure_head.sample": {
+          "start_gib": 8.921089172363281,
+          "peak_gib": 9.17067575454712,
+          "end_gib": 8.921373844146729,
+          "seconds": 0.13227985985577106
+        },
+        "confidence_head.forward": {
+          "start_gib": 5.533729076385498,
+          "peak_gib": 46.09113645553589,
+          "end_gib": 1.109084129333496,
+          "seconds": 0.9903140848036855
+        }
+      }
+    },
+    {
+      "width": 256,
+      "length": 4096,
+      "padded": 4096,
+      "samples": 1,
+      "loops": 2,
+      "steps": 2,
+      "pair_unit_gib": 8.0,
+      "status": "ok",
+      "seconds": 22.618851662846282,
+      "peak_allocated_gib": 89.2339301109314,
+      "peak_reserved_gib": 90.322265625,
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 1.099886417388916,
+          "peak_gib": 10.355618000030518,
+          "end_gib": 9.160258769989014,
+          "seconds": 0.0549355389084667
+        },
+        "language_model.forward": {
+          "start_gib": 9.160258769989014,
+          "peak_gib": 19.16715717315674,
+          "end_gib": 17.16129779815674,
+          "seconds": 0.07808931800536811
+        },
+        "parcae.run": {
+          "start_gib": 17.16715717315674,
+          "peak_gib": 89.2339301109314,
+          "end_gib": 25.20231342315674,
+          "seconds": 17.46785950404592
+        },
+        "parcae.readout": {
+          "start_gib": 9.202313423156738,
+          "peak_gib": 81.23539447784424,
+          "end_gib": 17.20536518096924,
+          "seconds": 0.7338076340965927
+        },
+        "structure_head.prepare": {
+          "start_gib": 9.158053874969482,
+          "peak_gib": 31.690768718719482,
+          "end_gib": 15.17524242401123,
+          "seconds": 0.756430143956095
+        },
+        "structure_head.sample": {
+          "start_gib": 15.17524242401123,
+          "peak_gib": 15.511425495147705,
+          "end_gib": 15.175626277923584,
+          "seconds": 0.21549619711004198
+        },
+        "confidence_head.forward": {
+          "start_gib": 9.158437728881836,
+          "peak_gib": 81.25687217712402,
+          "end_gib": 1.2902350425720215,
+          "seconds": 1.8251363239251077
+        }
+      }
+    },
+    {
+      "width": 256,
+      "length": 5120,
+      "padded": 5120,
+      "samples": 1,
+      "loops": 2,
+      "steps": 2,
+      "pair_unit_gib": 12.5,
+      "status": "ok",
+      "seconds": 36.729430896928534,
+      "peak_allocated_gib": 138.88305568695068,
+      "peak_reserved_gib": 140.20703125,
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 1.217339038848877,
+          "peak_gib": 15.285722732543945,
+          "end_gib": 13.7918062210083,
+          "seconds": 0.08250061795115471
+        },
+        "language_model.forward": {
+          "start_gib": 13.7918062210083,
+          "peak_gib": 28.800169467926025,
+          "end_gib": 26.292845249176025,
+          "seconds": 0.1210007700137794
+        },
+        "parcae.run": {
+          "start_gib": 26.298704624176025,
+          "peak_gib": 138.88305568695068,
+          "end_gib": 38.833860874176025,
+          "seconds": 28.522321719210595
+        },
+        "parcae.readout": {
+          "start_gib": 13.833860874176025,
+          "peak_gib": 126.38452005386353,
+          "end_gib": 26.336912631988525,
+          "seconds": 1.181094157975167
+        },
+        "structure_head.prepare": {
+          "start_gib": 13.78960132598877,
+          "peak_gib": 48.83012866973877,
+          "end_gib": 23.186100006103516,
+          "seconds": 1.1773034511134028
+        },
+        "structure_head.sample": {
+          "start_gib": 23.186100006103516,
+          "peak_gib": 23.603631496429443,
+          "end_gib": 23.18657636642456,
+          "seconds": 0.3048227969557047
+        },
+        "confidence_head.forward": {
+          "start_gib": 13.790077686309814,
+          "peak_gib": 126.4412579536438,
+          "end_gib": 1.4938268661499023,
+          "seconds": 2.9273437329102308
+        }
+      }
+    },
+    {
+      "width": 256,
+      "length": 5632,
+      "padded": 5632,
+      "samples": 1,
+      "loops": 2,
+      "steps": 2,
+      "pair_unit_gib": 15.125,
+      "status": "ok",
+      "seconds": 44.69258535117842,
+      "peak_allocated_gib": 167.83753538131714,
+      "peak_reserved_gib": 169.26953125,
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 1.2790584564208984,
+          "peak_gib": 18.129517078399658,
+          "end_gib": 16.486032009124756,
+          "seconds": 0.09995883400551975
+        },
+        "language_model.forward": {
+          "start_gib": 16.486032009124756,
+          "peak_gib": 34.37012767791748,
+          "end_gib": 31.61207103729248,
+          "seconds": 0.14639773615635931
+        },
+        "parcae.run": {
+          "start_gib": 31.61793041229248,
+          "peak_gib": 167.83753538131714,
+          "end_gib": 46.77808666229248,
+          "seconds": 34.739397179102525
+        },
+        "parcae.readout": {
+          "start_gib": 16.52808666229248,
+          "peak_gib": 152.71399974822998,
+          "end_gib": 31.65613842010498,
+          "seconds": 1.453113050898537
+        },
+        "structure_head.prepare": {
+          "start_gib": 16.483827114105225,
+          "peak_gib": 58.809510707855225,
+          "end_gib": 27.851418018341064,
+          "seconds": 1.4235060210339725
+        },
+        "structure_head.sample": {
+          "start_gib": 27.851418018341064,
+          "peak_gib": 28.312394618988037,
+          "end_gib": 27.85194444656372,
+          "seconds": 0.333716660970822
+        },
+        "confidence_head.forward": {
+          "start_gib": 16.48435354232788,
+          "peak_gib": 152.79130125045776,
+          "end_gib": 1.60499906539917,
+          "seconds": 3.571861943928525
+        }
+      }
+    },
+    {
+      "width": 256,
+      "length": 6144,
+      "padded": 6144,
+      "samples": 1,
+      "loops": 2,
+      "steps": 2,
+      "pair_unit_gib": 18.0,
+      "status": "oom",
+      "phase": "between phases",
+      "error": "CUDA out of memory. Tried to allocate 18.00 GiB. GPU 0 has a total capacity of 178.35 GiB of which 13.89 GiB is free. Including non-PyTorch memory, this process has 164.44 GiB memory in use. Of the al",
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 1.342686653137207,
+          "peak_gib": 21.22395944595337,
+          "end_gib": 19.43139410018921,
+          "seconds": 1.1237652408890426
+        },
+        "language_model.forward": {
+          "start_gib": 19.43139410018921,
+          "peak_gib": 40.441222190856934,
+          "end_gib": 37.432433128356934,
+          "seconds": 0.23893390712328255
+        }
+      }
+    },
+    {
+      "width": 256,
+      "length": 1024,
+      "padded": 1024,
+      "samples": 5,
+      "loops": 2,
+      "steps": 2,
+      "pair_unit_gib": 0.5,
+      "status": "ok",
+      "seconds": 1.7356406608596444,
+      "peak_allocated_gib": 6.35579252243042,
+      "peak_reserved_gib": 7.021484375,
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 0.7946834564208984,
+          "peak_gib": 1.6102509498596191,
+          "end_gib": 1.311418056488037,
+          "seconds": 0.00756838102824986
+        },
+        "language_model.forward": {
+          "start_gib": 1.311418056488037,
+          "peak_gib": 2.3139219284057617,
+          "end_gib": 1.8124570846557617,
+          "seconds": 0.005770800868049264
+        },
+        "parcae.run": {
+          "start_gib": 1.8183164596557617,
+          "peak_gib": 6.35579252243042,
+          "end_gib": 2.3534727096557617,
+          "seconds": 0.9544326290488243
+        },
+        "parcae.readout": {
+          "start_gib": 1.3534727096557617,
+          "peak_gib": 5.857256889343262,
+          "end_gib": 1.8565244674682617,
+          "seconds": 0.040406875079497695
+        },
+        "structure_head.prepare": {
+          "start_gib": 1.3092131614685059,
+          "peak_gib": 3.310678005218506,
+          "end_gib": 1.716031551361084,
+          "seconds": 0.05411292612552643
+        },
+        "structure_head.sample": {
+          "start_gib": 1.716031551361084,
+          "peak_gib": 2.135894775390625,
+          "end_gib": 1.7165107727050781,
+          "seconds": 0.13255518092773855
+        },
+        "confidence_head.forward": {
+          "start_gib": 1.3096923828125,
+          "peak_gib": 5.859714508056641,
+          "end_gib": 0.8572421073913574,
+          "seconds": 0.4604515708051622
+        }
+      }
+    },
+    {
+      "width": 256,
+      "length": 2048,
+      "padded": 2048,
+      "samples": 5,
+      "loops": 2,
+      "steps": 2,
+      "pair_unit_gib": 2.0,
+      "status": "ok",
+      "seconds": 6.965962996939197,
+      "peak_allocated_gib": 22.97023868560791,
+      "peak_reserved_gib": 23.48828125,
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 0.888547420501709,
+          "peak_gib": 3.517791748046875,
+          "end_gib": 2.9200048446655273,
+          "seconds": 0.017565983114764094
+        },
+        "language_model.forward": {
+          "start_gib": 2.9200048446655273,
+          "peak_gib": 5.923973560333252,
+          "end_gib": 4.921043872833252,
+          "seconds": 0.020556726027280092
+        },
+        "parcae.run": {
+          "start_gib": 4.926903247833252,
+          "peak_gib": 22.97023868560791,
+          "end_gib": 6.962059497833252,
+          "seconds": 3.9693741560913622
+        },
+        "parcae.readout": {
+          "start_gib": 2.962059497833252,
+          "peak_gib": 20.971703052520752,
+          "end_gib": 4.965111255645752,
+          "seconds": 0.1653585231397301
+        },
+        "structure_head.prepare": {
+          "start_gib": 2.917799949645996,
+          "peak_gib": 8.919264793395996,
+          "end_gib": 4.4821391105651855,
+          "seconds": 0.1968896819744259
+        },
+        "structure_head.sample": {
+          "start_gib": 4.4821391105651855,
+          "peak_gib": 5.327693939208984,
+          "end_gib": 4.483104705810547,
+          "seconds": 0.3246879461221397
+        },
+        "confidence_head.forward": {
+          "start_gib": 2.9187655448913574,
+          "peak_gib": 21.087016582489014,
+          "end_gib": 1.0921144485473633,
+          "seconds": 1.931204752996564
+        }
+      }
+    },
+    {
+      "width": 256,
+      "length": 3072,
+      "padded": 3072,
+      "samples": 5,
+      "loops": 2,
+      "steps": 2,
+      "pair_unit_gib": 4.5,
+      "status": "ok",
+      "seconds": 16.24283650307916,
+      "peak_allocated_gib": 50.59591007232666,
+      "peak_reserved_gib": 51.4375,
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 0.9902610778808594,
+          "peak_gib": 6.432315826416016,
+          "end_gib": 5.535910606384277,
+          "seconds": 0.033265324076637626
+        },
+        "language_model.forward": {
+          "start_gib": 5.535910606384277,
+          "peak_gib": 11.541344165802002,
+          "end_gib": 10.036949634552002,
+          "seconds": 0.0446237709838897
+        },
+        "parcae.run": {
+          "start_gib": 10.042809009552002,
+          "peak_gib": 50.59591007232666,
+          "end_gib": 14.577965259552002,
+          "seconds": 9.41870128409937
+        },
+        "parcae.readout": {
+          "start_gib": 5.577965259552002,
+          "peak_gib": 46.0973744392395,
+          "end_gib": 10.081017017364502,
+          "seconds": 0.3927047639153898
+        },
+        "structure_head.prepare": {
+          "start_gib": 5.533705711364746,
+          "peak_gib": 18.308608055114746,
+          "end_gib": 9.004920482635498,
+          "seconds": 0.43115778686478734
+        },
+        "structure_head.sample": {
+          "start_gib": 9.004920482635498,
+          "peak_gib": 10.26013708114624,
+          "end_gib": 9.00635290145874,
+          "seconds": 0.5845408060122281
+        },
+        "confidence_head.forward": {
+          "start_gib": 5.535138130187988,
+          "peak_gib": 46.395562171936035,
+          "end_gib": 1.412064552307129,
+          "seconds": 4.52984869806096
+        }
+      }
+    },
+    {
+      "width": 256,
+      "length": 4096,
+      "padded": 4096,
+      "samples": 5,
+      "loops": 2,
+      "steps": 2,
+      "pair_unit_gib": 8.0,
+      "status": "ok",
+      "seconds": 29.981713162967935,
+      "peak_allocated_gib": 89.23372316360474,
+      "peak_reserved_gib": 90.322265625,
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 1.0998725891113281,
+          "peak_gib": 10.355288982391357,
+          "end_gib": 9.160051822662354,
+          "seconds": 0.054946836084127426
+        },
+        "language_model.forward": {
+          "start_gib": 9.160051822662354,
+          "peak_gib": 19.166950225830078,
+          "end_gib": 17.161090850830078,
+          "seconds": 0.07810063986107707
+        },
+        "parcae.run": {
+          "start_gib": 17.166950225830078,
+          "peak_gib": 89.23372316360474,
+          "end_gib": 25.202106475830078,
+          "seconds": 17.53493969189003
+        },
+        "parcae.readout": {
+          "start_gib": 9.202106475830078,
+          "peak_gib": 81.23518753051758,
+          "end_gib": 17.205158233642578,
+          "seconds": 0.7327371661085635
+        },
+        "structure_head.prepare": {
+          "start_gib": 9.157846927642822,
+          "peak_gib": 31.690561771392822,
+          "end_gib": 15.286909103393555,
+          "seconds": 0.7579062478616834
+        },
+        "structure_head.sample": {
+          "start_gib": 15.286909103393555,
+          "peak_gib": 16.96198797225952,
+          "end_gib": 15.288820743560791,
+          "seconds": 0.9251562089193612
+        },
+        "confidence_head.forward": {
+          "start_gib": 9.159758567810059,
+          "peak_gib": 81.78674793243408,
+          "end_gib": 1.8186078071594238,
+          "seconds": 8.394516808912158
+        }
+      }
+    },
+    {
+      "width": 256,
+      "length": 5120,
+      "padded": 5120,
+      "samples": 5,
+      "loops": 2,
+      "steps": 2,
+      "pair_unit_gib": 12.5,
+      "status": "ok",
+      "seconds": 48.367682366166264,
+      "peak_allocated_gib": 138.88311290740967,
+      "peak_reserved_gib": 140.20703125,
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 1.2173476219177246,
+          "peak_gib": 15.285810470581055,
+          "end_gib": 13.791863441467285,
+          "seconds": 0.08318552002310753
+        },
+        "language_model.forward": {
+          "start_gib": 13.791863441467285,
+          "peak_gib": 28.80022668838501,
+          "end_gib": 26.29290246963501,
+          "seconds": 0.12107577710412443
+        },
+        "parcae.run": {
+          "start_gib": 26.29876184463501,
+          "peak_gib": 138.88311290740967,
+          "end_gib": 38.83391809463501,
+          "seconds": 28.51586435502395
+        },
+        "parcae.readout": {
+          "start_gib": 13.83391809463501,
+          "peak_gib": 126.38457727432251,
+          "end_gib": 26.33696985244751,
+          "seconds": 1.1721886119339615
+        },
+        "structure_head.prepare": {
+          "start_gib": 13.789658546447754,
+          "peak_gib": 48.830185890197754,
+          "end_gib": 23.326533794403076,
+          "seconds": 1.1789345960132778
+        },
+        "structure_head.sample": {
+          "start_gib": 23.326533794403076,
+          "peak_gib": 25.415645599365234,
+          "end_gib": 23.328917503356934,
+          "seconds": 1.3422222170047462
+        },
+        "confidence_head.forward": {
+          "start_gib": 13.792042255401611,
+          "peak_gib": 127.25971460342407,
+          "end_gib": 2.3108129501342773,
+          "seconds": 13.550318803172559
+        }
+      }
+    },
+    {
+      "width": 256,
+      "length": 5632,
+      "padded": 5632,
+      "samples": 5,
+      "loops": 2,
+      "steps": 2,
+      "pair_unit_gib": 15.125,
+      "status": "ok",
+      "seconds": 59.07617804594338,
+      "peak_allocated_gib": 167.83732795715332,
+      "peak_reserved_gib": 168.99609375,
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 1.2790441513061523,
+          "peak_gib": 18.12918758392334,
+          "end_gib": 16.485824584960938,
+          "seconds": 0.09997331304475665
+        },
+        "language_model.forward": {
+          "start_gib": 16.485824584960938,
+          "peak_gib": 34.36992025375366,
+          "end_gib": 31.611863613128662,
+          "seconds": 0.14607117278501391
+        },
+        "parcae.run": {
+          "start_gib": 31.617722988128662,
+          "peak_gib": 167.83732795715332,
+          "end_gib": 46.77787923812866,
+          "seconds": 34.856944411061704
+        },
+        "parcae.readout": {
+          "start_gib": 16.527879238128662,
+          "peak_gib": 152.71379232406616,
+          "end_gib": 31.655930995941162,
+          "seconds": 1.4457298731431365
+        },
+        "structure_head.prepare": {
+          "start_gib": 16.483619689941406,
+          "peak_gib": 58.809303283691406,
+          "end_gib": 28.005952835083008,
+          "seconds": 1.420673267915845
+        },
+        "structure_head.sample": {
+          "start_gib": 28.005952835083008,
+          "peak_gib": 30.304996490478516,
+          "end_gib": 28.00857639312744,
+          "seconds": 1.570256527978927
+        },
+        "confidence_head.forward": {
+          "start_gib": 16.48624324798584,
+          "peak_gib": 153.77713871002197,
+          "end_gib": 2.589334487915039,
+          "seconds": 16.591762166004628
+        }
+      }
+    },
+    {
+      "width": 256,
+      "length": 6144,
+      "padded": 6144,
+      "samples": 5,
+      "loops": 2,
+      "steps": 2,
+      "pair_unit_gib": 18.0,
+      "status": "oom",
+      "phase": "between phases",
+      "error": "CUDA out of memory. Tried to allocate 18.00 GiB. GPU 0 has a total capacity of 178.35 GiB of which 13.91 GiB is free. Including non-PyTorch memory, this process has 164.43 GiB memory in use. Of the al",
+      "phases": {
+        "input_embedder.forward": {
+          "start_gib": 1.3427371978759766,
+          "peak_gib": 21.22503423690796,
+          "end_gib": 19.432072162628174,
+          "seconds": 1.2536464328877628
+        },
+        "language_model.forward": {
+          "start_gib": 19.432072162628174,
+          "peak_gib": 40.4419002532959,
+          "end_gib": 37.4331111907959,
+          "seconds": 0.23530121380463243
+        }
+      }
+    }
+  ]
+}
