@@ -36,6 +36,8 @@ from oplm.fold.attention import (
 from oplm.fold.trunk import GatedMLP, Transition, cuda_bf16_autocast, fp32_autocast_off, map_rows
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from torch import Tensor
     from torch.nn.attention.flex_attention import BlockMask
 
@@ -205,7 +207,7 @@ class DiffusionConditioning(nn.Module):
         self.noise_norm = nn.LayerNorm(config.fourier_dim, eps=eps)
         self.noise_proj = nn.Linear(config.fourier_dim, w, bias=False)
 
-    def pair(self, z_trunk: Tensor, relpos: Tensor) -> Tensor:
+    def pair(self, z_trunk: Tensor, relpos: Tensor | Callable[[slice], Tensor]) -> Tensor:
         """``cat[z_trunk, relpos] -> LN -> proj -> two residual transitions`` (fp32 out).
 
         Per position, so at inference it runs ``inference_chunk_size`` rows at a time
@@ -213,8 +215,9 @@ class DiffusionConditioning(nn.Module):
         """
 
         def rows(sl: slice) -> Tensor:
+            rp = relpos[:, sl] if isinstance(relpos, torch.Tensor) else relpos(sl)
             z = self.pair_proj(
-                self.pair_input_norm(torch.cat([z_trunk[:, sl].float(), relpos[:, sl].float()], -1))
+                self.pair_input_norm(torch.cat([z_trunk[:, sl].float(), rp.float()], -1))
             )
             with cuda_bf16_autocast(z.is_cuda):
                 z = z + self.pair_transition_0(z)
@@ -353,7 +356,7 @@ class StructureHead(nn.Module):
         *,
         s_inputs: Tensor,
         z_trunk: Tensor,
-        relpos: Tensor,
+        relpos: Tensor | Callable[[slice], Tensor],
         atom_features: Tensor,
         rope: tuple[Tensor, Tensor],
         atom_mask: Tensor,

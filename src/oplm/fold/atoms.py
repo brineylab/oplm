@@ -25,9 +25,11 @@ from torch.nn import functional as F
 
 from oplm.fold.attention import sliding_window_attention
 from oplm.fold.pair import RelativePositionEncoding
-from oplm.fold.trunk import GatedMLP
+from oplm.fold.trunk import GatedMLP, map_rows
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from torch import Tensor
     from torch.nn.attention.flex_attention import BlockMask
 
@@ -315,8 +317,8 @@ class InputsEmbedding:
     """What the inputs embedder hands the trunk and the heads."""
 
     s_inputs: Tensor  # (B, L, single_inputs_width)
-    z_init: Tensor  # (B, L, L, pair)
-    relpos: Tensor  # (B, L, L, pair) rel_pos embedding (reused by the structure/confidence heads)
+    z_init: Tensor | None  # (B, L, L, pair); cleared after parcae.run to free memory
+    relpos_fn: Callable[[slice], Tensor]  # row-sliced rel_pos embedding (on-demand)
     atom_features: Tensor  # (B, A, 389) (reused by the diffusion atom encoder)
     rope: tuple[Tensor, Tensor]  # bf16 cos/sin (reused by the diffusion atom encoder/decoder)
 
@@ -338,6 +340,7 @@ class InputsEmbedder(nn.Module):
         self.rel_pos = RelativePositionEncoding(
             config.pair_width, r_max=config.relpos_r_max, s_max=config.relpos_s_max
         )
+        self.gradient_checkpointing = False
 
     def rope(self, features: FoldFeatures) -> tuple[Tensor, Tensor]:
         cfg = self.config
@@ -350,6 +353,19 @@ class InputsEmbedder(nn.Module):
             spatial_base=cfg.spatial_rope_base,
             uid_base=cfg.uid_rope_base,
         )
+
+    def relpos_rows(self, f: FoldFeatures) -> Callable[[slice], Tensor]:
+        """Return a row-sliced callable computing ``self.rel_pos`` on demand."""
+        res_idx = f.residue_index
+        asym = f.asym_id
+        sym = f.sym_id
+        ent = f.entity_id
+        tok_idx = f.token_index
+
+        def fn(sl: slice = slice(None)) -> Tensor:
+            return self.rel_pos(res_idx, asym, sym, ent, tok_idx, row_slice=sl)
+
+        return fn
 
     def forward(self, f: FoldFeatures, *, block_mask: BlockMask | None = None) -> InputsEmbedding:
         cfg = self.config
@@ -369,9 +385,12 @@ class InputsEmbedder(nn.Module):
         )
         res_oh = F.one_hot(f.res_type, cfg.num_res_types).float() * f.token_mask[..., None].float()
         s_inputs = torch.cat([a.float(), res_oh], dim=-1)
-        relpos = self.rel_pos(f.residue_index, f.asym_id, f.sym_id, f.entity_id, f.token_index)
-        z_init = (
-            self.pair_init_1(s_inputs)[:, :, None, :] + self.pair_init_2(s_inputs)[:, None, :, :]
-        )
-        z_init = z_init + relpos
-        return InputsEmbedding(s_inputs, z_init, relpos, feats, rope)
+        relpos_fn = self.relpos_rows(f)
+        p2 = self.pair_init_2(s_inputs)[:, None, :, :]
+
+        def rows(sl: slice) -> Tensor:
+            out = self.pair_init_1(s_inputs[:, sl])[:, :, None, :] + p2
+            return out + relpos_fn(sl).to(out.dtype)
+
+        z_init = map_rows(rows, s_inputs.shape[1], cfg.inference_chunk_size)
+        return InputsEmbedding(s_inputs, z_init, relpos_fn, feats, rope)

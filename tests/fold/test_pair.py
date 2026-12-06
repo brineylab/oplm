@@ -70,3 +70,31 @@ def test_distance_bins_are_strict_upper_counts() -> None:
     bins = distance_bins(coords, boundaries)
     assert bins[0, 0, 0] == 0 and bins[0, 0, 1] == 0  # d <= 3.25 -> bin 0 (strict >)
     assert bins[0, 0, 2] == 1 and bins[0, 0, 3] == 38
+
+
+def test_relpos_row_slice_matches_full() -> None:
+    ix = _indices()
+    torch.manual_seed(0)
+    full_f = relpos_features(
+        ix["residue"], ix["asym"], ix["sym"], ix["entity"], ix["token"], r_max=32, s_max=2
+    )
+    sl_f = relpos_features(
+        ix["residue"],
+        ix["asym"],
+        ix["sym"],
+        ix["entity"],
+        ix["token"],
+        r_max=32,
+        s_max=2,
+        row_slice=slice(2, 7),
+    )
+    assert sl_f.shape == (1, 5, 12, 139)
+    assert torch.equal(sl_f, full_f[:, 2:7])
+
+    relpos = RelativePositionEncoding(16, r_max=32, s_max=2)
+    full_z = relpos(ix["residue"], ix["asym"], ix["sym"], ix["entity"], ix["token"])
+    sl_z = relpos(
+        ix["residue"], ix["asym"], ix["sym"], ix["entity"], ix["token"], row_slice=slice(2, 7)
+    )
+    assert sl_z.shape == (1, 5, 12, 16)
+    torch.testing.assert_close(sl_z, full_z[:, 2:7])

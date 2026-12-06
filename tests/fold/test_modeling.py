@@ -197,6 +197,39 @@ def test_inference_encodes_the_lm_pair_once_with_the_same_result() -> None:
     torch.testing.assert_close(once.coords, per_loop.coords.detach())
 
 
+def test_inference_allocates_z0_after_lm_encoder_and_releases_z_init(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(0)
+    model = OplmForFolding(_tiny_cfg()).eval()
+    f = _features()
+    hs = torch.randn(1, f.num_tokens, 3, 32)
+    order: list[str] = []
+    captured_emb: list[Any] = []
+    orig_embed = model.input_embedder.forward
+
+    def rec_embed(*args: Any, **kwargs: Any) -> Any:
+        emb = orig_embed(*args, **kwargs)
+        captured_emb.append(emb)
+        return emb
+
+    orig_init_state = model.parcae.init_state
+
+    def rec_init_state(*args: Any, **kwargs: Any) -> Any:
+        order.append("init_state")
+        return orig_init_state(*args, **kwargs)
+
+    model.lm_encoder.register_forward_hook(lambda *_: order.append("lm_encoder"))
+    monkeypatch.setattr(model.input_embedder, "forward", rec_embed)
+    monkeypatch.setattr(model.parcae, "init_state", rec_init_state)
+
+    with torch.no_grad():
+        model(f, lm_hidden_states=hs, num_loops=2, generator=torch.Generator().manual_seed(0))
+
+    assert order == ["lm_encoder", "init_state"]
+    assert captured_emb and captured_emb[0].z_init is None
+
+
 def test_forward_accepts_precomputed_lm_states_and_z0() -> None:
     torch.manual_seed(0)
     model = OplmForFolding(_tiny_cfg()).eval()
