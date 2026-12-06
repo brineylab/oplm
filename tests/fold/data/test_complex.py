@@ -154,3 +154,15 @@ def test_select_tokens_empty_selection() -> None:
     empty = c.select_tokens(np.array([], dtype=np.int64))
     assert empty.num_tokens == 0 and empty.num_atoms == 0 and empty.chains == []
     assert empty.atom_coords.shape == (0, 3) and empty.atom_plddt.shape == (0,)
+
+
+@pytest.mark.parametrize("key", ["id", "chain_ids", "sequences", "atom_coords", "atom_resolved"])
+@pytest.mark.parametrize("mode", ["missing", "none"])
+def test_row_to_complex_rejects_missing_or_null_required_fields(key: str, mode: str) -> None:
+    row = complex_to_row(two_chain_complex())
+    if mode == "missing":
+        del row[key]
+    else:
+        row[key] = None
+    with pytest.raises(ValueError, match=key):
+        row_to_complex(row)

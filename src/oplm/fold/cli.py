@@ -155,7 +155,7 @@ def eval_(
     hf_dir = _resolve_model_dir(model, weights)
     folder, dev = _load_folder(hf_dir, lm, device)
     settings = SamplingSettings(num_loops=loops, num_steps=steps, num_samples=samples, seed=seed)
-    cap = max_length or folder.config.lm_max_chain_length
+    cap = folder.config.lm_max_chain_length if max_length is None else max_length
     started = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
     clock = time.perf_counter()
 

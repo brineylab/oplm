@@ -13,6 +13,7 @@ from torch.utils.data import DataLoader
 from oplm.data import train_data_fingerprint
 from oplm.data.sequence.dataset import InterleavedDataset
 from oplm.fold.data.collate import collate_rows
+from oplm.fold.data.complex import rows_to_table
 from oplm.fold.data.dataset import StructureDataset
 from tests.fold.data.conftest import STRUCTURES_PARQUET
 
@@ -51,6 +52,45 @@ def test_single_file_and_sharded_dir_and_eligibility(
     assert len(StructureDataset(fixture_dataset, max_chain_length=10)) == 0
     assert list(StructureDataset(fixture_dataset, max_chain_length=10)) == []
     assert train_data_fingerprint(str(fixture_dataset))
+
+
+def test_iterate_and_resume_across_empty_intermediate_row_groups(
+    fixture_dataset: Path, single_process: None
+) -> None:
+    # min_resolved_residues=45 keeps 1crn, 1ejg (shard 0 RG 0) and 4hhb (shard 1 RG 1),
+    # leaving shard 0 RG 1 and shard 1 RG 0 empty.
+    ds = StructureDataset(fixture_dataset, min_resolved_residues=45, crop_size=16, seed=0)
+    assert len(ds) == 3 and ds.total_length == 3
+    ds.set_epoch(0)
+    full = stream(ds)
+    assert len(full) == 3
+    for skip in (1, 2):
+        resumed = StructureDataset(fixture_dataset, min_resolved_residues=45, crop_size=16, seed=0)
+        resumed.set_epoch(0)
+        resumed.set_resume_skip(batches_in_epoch=skip, per_rank_batch=1, num_workers=1)
+        assert stream(resumed) == full[skip:]
+
+
+@pytest.mark.parametrize("resolved", [[True, True, True], [True] * 20])
+def test_dataset_rejects_malformed_atom_resolved_with_context(
+    tmp_path: Path, resolved: list[bool]
+) -> None:
+    # "GA" expects 4 + 5 = 9 heavy atoms; truncated (3) and over-long (20) both raise ValueError.
+    row = {
+        "id": "bad",
+        "is_distillation": False,
+        "chain_ids": ["A"],
+        "entity_ids": [0],
+        "sym_ids": [0],
+        "sequences": ["GA"],
+        "atom_coords": [0.0] * (9 * 3),
+        "atom_resolved": resolved,
+        "atom_plddt": None,
+    }
+    bad_path = tmp_path / "bad_shard.parquet"
+    pq.write_table(rows_to_table([row]), bad_path)
+    with pytest.raises(ValueError, match="bad_shard.parquet"):
+        StructureDataset(bad_path, crop_size=16)
 
 
 def test_examples_are_seeded_single_chain_crops(

@@ -66,6 +66,10 @@ def load_targets(
         FileNotFoundError: ``path`` does not exist or contains no Parquet shards.
         ValueError: A row's atom arrays disagree with its chain sequences.
     """
+    if max_length is not None and max_length < 1:
+        raise ValueError(f"max_length must be >= 1, got {max_length}")
+    if limit is not None and limit < 1:
+        raise ValueError(f"limit must be >= 1, got {limit}")
     src = Path(path)
     shards = ShardedProteinDataset._discover_shards(src)
     name = src.stem if target_set is None else target_set
