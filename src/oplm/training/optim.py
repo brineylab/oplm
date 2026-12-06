@@ -8,15 +8,15 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.distributed as dist
+from torch import nn
 from torch.optim._muon import _adjust_lr
 from torch.optim.lr_scheduler import LambdaLR
 
+from oplm.model.norm import OplmLayerNorm, OplmRMSNorm
 from oplm.training.mup import mup_lr_multiplier
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-
-    from torch import nn
 
     from oplm.config import TrainConfig
     from oplm.model.configuration_oplm import OplmConfig
@@ -72,6 +72,7 @@ class OptimizerParamGroups:
         return [p for g in self.adamw_groups if g.weight_decay == 0.0 for p in g.params]
 
 
+# Retained for offline name-only checkpoint grouping in ``oplm.training.diagnostics``.
 _UNTIED_LOOP_NORM_MARKERS = (
     ".loop_attn_norms.",
     ".loop_ffn_norms.",
@@ -79,16 +80,20 @@ _UNTIED_LOOP_NORM_MARKERS = (
     ".loop_ffn_post_norms.",
 )
 
+_NORM_TYPES = (nn.LayerNorm, nn.RMSNorm, OplmLayerNorm, OplmRMSNorm)
 
-def _init_value(name: str, model_config: OplmConfig) -> float | None:
+
+def _init_value(parent: nn.Module, attr: str, model_config: OplmConfig) -> float | None:
     """The initial value ``weight_decay_to_init`` pulls a 1-D param back to (None: never)."""
-    if name.endswith(".bias"):
-        return 0.0
-    if name.endswith("norm.weight") or (
-        name.endswith(".weight") and any(marker in name for marker in _UNTIED_LOOP_NORM_MARKERS)
-    ):
-        return 1.0
-    if name.endswith(("attn_gate", "ffn_gate")):
+    if isinstance(parent, _NORM_TYPES):
+        if attr == "weight":
+            return 1.0
+        if attr == "bias":
+            return 0.0
+        return None
+    if attr == "bias":
+        return float(getattr(parent, "_init_bias", 0.0))
+    if attr in ("attn_gate", "ffn_gate"):
         return float(getattr(model_config, "residual_gate_init", 1.0))
     return None  # value-residual lambdas, L2 QK scales, loop gates & dynamics
 
@@ -127,6 +132,16 @@ def partition_optimizer_params(model: nn.Module, cfg: TrainConfig) -> OptimizerP
     # a no-op (returns 1.0) whenever μP is disabled, so the non-μP path is intact.
     model_config = cast("OplmConfig", model.config)
 
+    # Map each parameter to its first owning (module, attr_name) so embeddings,
+    # norms, identity-initialized matrices, and custom-init biases are classified
+    # by module type and tags rather than brittle name substrings. Tied weights
+    # (e.g. embed_tokens + lm_head.decoder) keep the first module visited
+    # (nn.Embedding) via setdefault.
+    owner: dict[int, tuple[nn.Module, str]] = {}
+    for mod in model.modules():
+        for attr, p in mod.named_parameters(recurse=False):
+            owner.setdefault(id(p), (mod, attr))
+
     # Preserve first-seen order of multiplier keys for determinism.
     muon_buckets: dict[float, list[torch.nn.Parameter]] = {}
     # Keyed by the TrainConfig field supplying the decay ("": none), not its value, so the
@@ -137,17 +152,18 @@ def partition_optimizer_params(model: nn.Module, cfg: TrainConfig) -> OptimizerP
         if not param.requires_grad:
             continue
 
+        parent, attr = owner[id(param)]
         depth_mult = _depth_lr_multiplier(name, model_config, cfg)
         source, target = "", 0.0
         if param.ndim <= 1:  # norm gains and biases, residual gates, lambdas, scales
-            init = _init_value(name, model_config)
+            init = _init_value(parent, attr, model_config)
             if init is not None and cfg.weight_decay_to_init:
                 source, target = "weight_decay_to_init", init
-        elif "embed" in name:
+        elif isinstance(parent, nn.Embedding):
             if cfg.embedding_weight_decay:
                 source = "embedding_weight_decay"
-        elif name.endswith("loop_injector.input_matrix_continuous"):
-            # Continuous-time input projection initialized to I: stays on AdamW
+        elif getattr(parent, "_init_identity", False) or attr == "input_matrix_continuous":
+            # Identity-initialized continuous-time / recurrence matrices stay on AdamW
             # with weight_decay=0.0 (never Muon, never decayed toward 0).
             pass
         elif cfg.optimizer == "muon" and param.ndim == 2 and not name.startswith("lm_head."):
