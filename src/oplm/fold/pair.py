@@ -58,16 +58,22 @@ def relpos_features(
     *,
     r_max: int,
     s_max: int,
+    row_slice: slice = slice(None),
 ) -> Tensor:
-    """AF3/ESMFold2 relative-position one-hots, ``(B, L, L, 2*(2r+2) + 1 + (2s+2))``."""
-    same_chain = asym_id[:, :, None] == asym_id[:, None, :]
-    same_residue = residue_index[:, :, None] == residue_index[:, None, :]
-    same_entity = entity_id[:, :, None] == entity_id[:, None, :]
-    d_res = (residue_index[:, :, None] - residue_index[:, None, :] + r_max).clamp(0, 2 * r_max)
+    """AF3/ESMFold2 relative-position one-hots, ``(B, I, L, 2*(2r+2) + 1 + (2s+2))``."""
+    asym_i, asym_j = asym_id[:, row_slice, None], asym_id[:, None, :]
+    res_i, res_j = residue_index[:, row_slice, None], residue_index[:, None, :]
+    ent_i, ent_j = entity_id[:, row_slice, None], entity_id[:, None, :]
+    tok_i, tok_j = token_index[:, row_slice, None], token_index[:, None, :]
+    sym_i, sym_j = sym_id[:, row_slice, None], sym_id[:, None, :]
+    same_chain = asym_i == asym_j
+    same_residue = res_i == res_j
+    same_entity = ent_i == ent_j
+    d_res = (res_i - res_j + r_max).clamp(0, 2 * r_max)
     d_res = torch.where(same_chain, d_res, torch.full_like(d_res, 2 * r_max + 1))
-    d_tok = (token_index[:, :, None] - token_index[:, None, :] + r_max).clamp(0, 2 * r_max)
+    d_tok = (tok_i - tok_j + r_max).clamp(0, 2 * r_max)
     d_tok = torch.where(same_chain & same_residue, d_tok, torch.full_like(d_tok, 2 * r_max + 1))
-    d_chain = (sym_id[:, :, None] - sym_id[:, None, :] + s_max).clamp(0, 2 * s_max)
+    d_chain = (sym_i - sym_j + s_max).clamp(0, 2 * s_max)
     d_chain = torch.where(same_chain, torch.full_like(d_chain, 2 * s_max + 1), d_chain)
     return torch.cat(
         [
@@ -96,6 +102,8 @@ class RelativePositionEncoding(nn.Module):
         sym_id: Tensor,
         entity_id: Tensor,
         token_index: Tensor,
+        *,
+        row_slice: slice = slice(None),
     ) -> Tensor:
         feats = relpos_features(
             residue_index,
@@ -105,5 +113,6 @@ class RelativePositionEncoding(nn.Module):
             token_index,
             r_max=self.r_max,
             s_max=self.s_max,
+            row_slice=row_slice,
         )
         return self.embed(feats.to(self.embed.weight.dtype))

@@ -144,3 +144,29 @@ def test_frozen_lm_hidden_states_rejects_chain_exceeding_oplm_context() -> None:
     too_long = featurize([ChainSpec("ACDEFGH", "A")])  # 7 + BOS + EOS = 9 > 8
     with pytest.raises(ValueError, match="max_position_embeddings"):
         frozen_lm_hidden_states(lm, too_long)
+
+
+def test_shim_row_chunking_and_commuted_mix_match_whole() -> None:
+    torch.manual_seed(0)
+    whole = LanguageModelShim(
+        FoldConfig(
+            lm_hidden_size=24, lm_num_hidden_states=4, pair_width=32, inference_chunk_size=None
+        )
+    )
+    chunked = LanguageModelShim(
+        FoldConfig(lm_hidden_size=24, lm_num_hidden_states=4, pair_width=32, inference_chunk_size=3)
+    )
+    chunked.load_state_dict(whole.state_dict())
+    assert chunked.row_chunk_size == 3
+
+    seen_shapes: list[tuple[int, ...]] = []
+    chunked.pair_proj.register_forward_pre_hook(lambda _m, args: seen_shapes.append(args[0].shape))
+    hs = torch.randn(2, 7, 4, 24)
+    with torch.no_grad():
+        # Commuted mix projects (B, L, D_lm) once instead of (B, L, K, D_lm).
+        mixed = chunked.mix(hs)
+        assert seen_shapes == [(2, 7, 24)]
+        w = torch.softmax(whole.layer_weights.float(), dim=0)
+        uncommuted = torch.einsum("k,blkc->blc", w, whole.pair_proj(whole.pair_input_norm(hs)))
+        torch.testing.assert_close(mixed, uncommuted, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(chunked(hs), whole(hs), atol=1e-5, rtol=1e-5)

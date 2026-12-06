@@ -31,6 +31,8 @@ from oplm.fold.trunk import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from torch import Tensor
 
     from oplm.fold.configuration_fold import FoldConfig
@@ -110,7 +112,9 @@ class ConfidenceInputEmbedder(nn.Module):
         self.single_to_pair_prod_out = nn.Linear(p, p, bias=False)
         self.row_chunk_size = config.inference_chunk_size
 
-    def forward(self, s_inputs: Tensor, z: Tensor, relpos: Tensor) -> Tensor:
+    def forward(
+        self, s_inputs: Tensor, z: Tensor, relpos: Tensor | Callable[[slice], Tensor]
+    ) -> Tensor:
         """fp32 pair; per position, so at inference it runs in row chunks (``map_rows``)."""
         s = self.single_inputs_norm(s_inputs)
         cols = self.single_to_pair_transpose(s)[:, None, :, :]
@@ -118,7 +122,8 @@ class ConfidenceInputEmbedder(nn.Module):
 
         def rows(sl: slice) -> Tensor:
             si = s[:, sl]
-            zr = self.pair_norm(z[:, sl].float()) + relpos[:, sl].float()
+            rp = relpos[:, sl] if isinstance(relpos, torch.Tensor) else relpos(sl)
+            zr = self.pair_norm(z[:, sl].float()) + rp.float()
             zr = zr + self.single_to_pair(si)[:, :, None, :]
             zr = zr + cols
             return zr + self.single_to_pair_prod_out(
@@ -195,7 +200,7 @@ class ConfidenceHead(nn.Module):
         *,
         s_inputs: Tensor,
         z: Tensor,
-        relpos: Tensor,
+        relpos: Tensor | Callable[[slice], Tensor],
         coords: Tensor,
         distogram_atom_idx: Tensor,
         token_mask: Tensor,

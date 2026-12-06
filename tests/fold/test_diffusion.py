@@ -166,7 +166,7 @@ def _head_and_inputs(cfg: FoldConfig, num_samples: int, *, prepare_autocast: boo
             inp = head.prepare(
                 s_inputs=e.s_inputs,
                 z_trunk=z_trunk,
-                relpos=e.relpos,
+                relpos=e.relpos_fn,
                 atom_features=e.atom_features,
                 rope=e.rope,
                 atom_mask=f.atom_mask,
@@ -355,7 +355,7 @@ def test_expand_matches_prepare_with_num_samples() -> None:
     kwargs = dict(
         s_inputs=emb.s_inputs,
         z_trunk=z_trunk,
-        relpos=emb.relpos,
+        relpos=emb.relpos_fn,
         atom_features=emb.atom_features,
         rope=emb.rope,
         atom_mask=f.atom_mask,
@@ -381,6 +381,7 @@ def test_pair_conditioning_row_chunks_match_the_whole_call_without_grad() -> Non
     z, relpos = torch.randn(2, 7, 7, 32), torch.randn(2, 7, 7, 32)
     with torch.no_grad():
         torch.testing.assert_close(chunked.pair(z, relpos), whole.pair(z, relpos))
+        torch.testing.assert_close(chunked.pair(z, lambda sl: relpos[:, sl]), whole.pair(z, relpos))
 
 
 def test_mask_unresolved_coords_removes_crystallographic_origin_leak() -> None:
