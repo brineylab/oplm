@@ -1083,3 +1083,13 @@ def test_gc_collect_every_validation() -> None:
     for bad in (0, -10, True, False, 1.5):
         with pytest.raises(ValueError, match="gc_collect_every"):
             TrainConfig(gc_collect_every=bad)  # type: ignore[arg-type]
+
+
+def test_ddp_bucket_cap_mb_validation() -> None:
+    assert load_config([]).train.ddp_bucket_cap_mb is None
+    assert load_config(["train.ddp_bucket_cap_mb=256"]).train.ddp_bucket_cap_mb == 256
+    assert TrainConfig().ddp_bucket_cap_mb is None
+    assert TrainConfig(ddp_bucket_cap_mb=256).ddp_bucket_cap_mb == 256
+    for bad in (0, -25, True, False, 12.5):
+        with pytest.raises(ValueError, match="ddp_bucket_cap_mb"):
+            TrainConfig(ddp_bucket_cap_mb=bad)  # type: ignore[arg-type]

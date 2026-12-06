@@ -408,6 +408,28 @@ def test_accelerator_pg_timeout_uses_config_default(
     assert trainer.accelerator.init_handler.timeout == timedelta(minutes=15)
 
 
+def test_accelerator_ddp_bucket_cap_mb_wiring(
+    tmp_path: Path,
+    training_parquet: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`train.ddp_bucket_cap_mb` attaches DistributedDataParallelKwargs only when set."""
+    from oplm.training.trainer import Trainer
+
+    configure_accelerator_device("cpu", monkeypatch)
+
+    default_cfg = tiny_train_cfg(tmp_path / "default", training_parquet, max_steps=1)
+    default_trainer = Trainer(default_cfg)
+    assert default_trainer.accelerator.ddp_handler is None
+
+    custom_cfg = tiny_train_cfg(tmp_path / "custom", training_parquet, max_steps=1)
+    custom_cfg.train.ddp_bucket_cap_mb = 256
+    custom_trainer = Trainer(custom_cfg)
+    assert custom_trainer.accelerator.ddp_handler is not None
+    assert custom_trainer.accelerator.ddp_handler.bucket_cap_mb == 256
+    assert custom_trainer.accelerator.ddp_handler.to_kwargs() == {"bucket_cap_mb": 256}
+
+
 # ---------------------------------------------------------------------------
 # Preflight check wiring (Task 1.8)
 # ---------------------------------------------------------------------------
