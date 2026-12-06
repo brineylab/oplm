@@ -163,9 +163,15 @@ class FoldTrainOutput:
     chains: int
 
 
-def draw_num_loops(mean: float, min_loops: int, max_loops: int) -> int:
-    """One clamped Poisson draw from the global RNG (spec §5.1: mean 3, clamped to 1-6)."""
-    draw = int(torch.poisson(torch.tensor(float(mean))).item())
+def draw_num_loops(
+    mean: float,
+    min_loops: int,
+    max_loops: int,
+    *,
+    generator: torch.Generator | None = None,
+) -> int:
+    """One clamped Poisson draw (spec §5.1: mean 3, clamped to 1-6)."""
+    draw = int(torch.poisson(torch.tensor(float(mean)), generator=generator).item())
     return max(min_loops, min(max_loops, draw))
 
 
