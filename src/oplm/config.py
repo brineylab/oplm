@@ -591,6 +591,7 @@ class FoldRunConfig:
     loss_confidence: float = 1e-4
     loss_pae: float = 1.0
     min_distillation_plddt: float = 0.7
+    freeze_trunk: bool = False
 
     def __post_init__(self) -> None:
         """Validate the block (crop multiples, probabilities, counts, weights)."""
@@ -638,6 +639,13 @@ class FoldRunConfig:
             raise ValueError(
                 "fold.min_distillation_plddt must be finite and in [0, 1], "
                 f"got {self.min_distillation_plddt!r}"
+            )
+        if not isinstance(self.freeze_trunk, bool):
+            raise ValueError(f"fold.freeze_trunk must be a bool, got {self.freeze_trunk!r}")
+        if self.freeze_trunk and self.loss_confidence <= 0.0:
+            raise ValueError(
+                "fold.freeze_trunk=true requires fold.loss_confidence > 0 "
+                f"(got {self.loss_confidence})"
             )
 
 

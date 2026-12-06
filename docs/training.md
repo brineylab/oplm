@@ -263,8 +263,11 @@ step over NVLink, negligible next to the recompute SAC saves back.
   same-shape matrices are orthogonalized in one stacked call, each rank orthogonalizes only
   the matrices it owns (round-robin), and one sum all-reduce per shape hands every rank the
   full set of updates. `hsdp` uses `torch.optim.Muon` unchanged.
-- `adamw`: a single AdamW. 2-D weights get `weight_decay`; biases, norms, and
-  embeddings are no-decay.
+- `adamw`: a single AdamW. Parameter partitioning (`oplm.training.optim.partition_optimizer_params`)
+  classifies parameters by owning module type and init tags: 2-D weights get `weight_decay`, while
+  `nn.Embedding` weights, 1-D norm/bias/gate parameters, and identity-initialized recurrence
+  matrices (`_init_identity` / `input_matrix_continuous`) are kept undecayed unless
+  `embedding_weight_decay` or `weight_decay_to_init` is explicitly enabled.
 
 **Weight decay on the vector parameters and embeddings** (both off by default). With
 `weight_decay` alone, the token embedding, norm gains, residual gates and biases are never
@@ -342,7 +345,10 @@ data:
 ```
 
 Available types: `sequence`, `structure`, `proteingym`, `tape`, `proteinglue`,
-`everest`. See [evaluation.md](evaluation.md) for what each computes and
+`everest`, `fold_monomer`. When `train.ema_decay` is enabled and the EMA tracker has
+at least one update (`n_averaged > 0`), in-loop evaluation evaluates the synced EMA
+weights (`ema.module`) rather than the unsmoothed live weights. See
+[evaluation.md](evaluation.md) for what each computes and
 [config.md](config.md#eval-datasets) for the per-task keys.
 
 ---

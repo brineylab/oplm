@@ -359,3 +359,104 @@ def test_step_draws_rank_identical_loops_and_resumes_across_accumulation(
             torch.manual_seed(700 + i)
             fresh_loops.append(task1.step(model1, batch).metrics["loops"])
     assert fresh_loops == loops0[:4]
+
+
+def test_init_from_permits_stage_mutable_overrides_and_rejects_arch_changes(tmp_path: Path) -> None:
+    source = OplmForFolding(
+        build_fold_config(FoldRunConfig(model=dict(TINY_FOLD_MODEL)), lm=tiny_lm())
+    )
+    source.save_pretrained(tmp_path / "hf")
+    target = build_fold_config(
+        FoldRunConfig(
+            model={
+                **TINY_FOLD_MODEL,
+                "pair_dropout": 0.1,
+                "trunk_dropout": 0.15,
+                "recurrence_max_loops": 8,
+                "inference_num_steps": 50,
+                "trimul_chunk_size": 32,
+                "lm_input_mask_fraction": 0.05,
+            }
+        ),
+        lm=tiny_lm(),
+    )
+    loaded = load_initial_head(tmp_path / "hf", target)
+    assert loaded.config.pair_dropout == 0.1
+    assert loaded.config.trunk_dropout == 0.15
+    assert loaded.folding_trunk.layers[0].dropout.p == 0.15
+    assert loaded.config.recurrence_max_loops == 8
+    assert loaded.config.inference_num_steps == 50
+    assert loaded.config.trimul_chunk_size == 32
+    assert loaded.folding_trunk.layers[0].tri_mul_out.chunk_size == 32
+    assert loaded.config.lm_input_mask_fraction == 0.05
+    for k, v in source.state_dict().items():
+        assert torch.equal(v, loaded.state_dict()[k]), k
+
+    deeper = build_fold_config(
+        FoldRunConfig(model={**TINY_FOLD_MODEL, "trunk_blocks": 3}), lm=tiny_lm()
+    )
+    with pytest.raises(ValueError, match="trunk_blocks"):
+        load_initial_head(tmp_path / "hf", deeper)
+
+
+def test_freeze_trunk_trains_only_confidence_head_and_skips_diffusion_training(
+    tmp_path: Path, fixture_dataset: Path, lm_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oplm.training.trainer import Trainer
+
+    with pytest.raises(ValueError, match="loss_confidence"):
+        FoldRunConfig(freeze_trunk=True, loss_confidence=0.0)
+    with pytest.raises(ValueError, match="freeze_trunk"):
+        FoldRunConfig(freeze_trunk="yes")  # type: ignore[arg-type]
+
+    configure_accelerator_device("cpu", monkeypatch)
+    cfg = tiny_fold_run_cfg(
+        tmp_path / "freeze", fixture_dataset, lm_dir, max_steps=2, batch_size=1, lr=1e-2
+    )
+    assert cfg.fold is not None
+    cfg.fold.freeze_trunk = True
+    cfg.fold.loss_confidence = 1.0
+    cfg.fold.diffusion_samples = 4
+    cfg.fold.confidence_rollout_steps = 2
+
+    callback = FullRecordingCallback()
+    trainer = Trainer(cfg, callbacks=[callback])
+    model = trainer._unwrapped_model
+    assert isinstance(model, OplmForFolding)
+
+    for name, p in model.named_parameters():
+        assert p.requires_grad is name.startswith("confidence_head."), name
+
+    # model.train() must keep frozen trunk/structure modules in eval mode.
+    model.train()
+    assert model.confidence_head.training is True
+    assert model.folding_trunk.training is False
+    assert model.lm_encoder.training is False
+    assert model.structure_head.training is False
+    assert model.parcae.training is False
+
+    before = {name: p.detach().clone() for name, p in model.named_parameters()}
+    denoise_grad_flags: list[bool] = []
+    orig_denoise = model.structure_head.denoise
+
+    def spy_denoise(*args, **kwargs):
+        denoise_grad_flags.append(torch.is_grad_enabled())
+        return orig_denoise(*args, **kwargs)
+
+    monkeypatch.setattr(model.structure_head, "denoise", spy_denoise)
+    trainer.train()
+
+    # Only confidence_head weights update; all other head params stay bit-identical.
+    changed_conf = False
+    for name, p in model.named_parameters():
+        if name.startswith("confidence_head."):
+            if not torch.equal(before[name], p.detach()):
+                changed_conf = True
+        else:
+            assert torch.equal(before[name], p.detach()), name
+    assert changed_conf
+
+    # Denoiser runs only for no-grad confidence rollouts (2 steps * 2 rollout steps), never w/ grad.
+    assert len(denoise_grad_flags) == 4
+    assert not any(denoise_grad_flags)
+    assert [m["train/diffusion_mse"] for _, m in callback.train_logs] == [0.0, 0.0]
