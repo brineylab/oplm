@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import inspect
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch.utils.data import DataLoader
@@ -27,7 +27,13 @@ from oplm.fold.data.collate import FoldBatch, collate_rows
 from oplm.fold.data.dataset import StructureDataset
 from oplm.fold.lm_shim import lm_state_count
 from oplm.fold.losses import LossWeights
-from oplm.fold.modeling_fold import FoldTrainOutput, OplmForFolding, TrainSettings, load_frozen_lm
+from oplm.fold.modeling_fold import (
+    FoldTrainOutput,
+    OplmForFolding,
+    TrainSettings,
+    draw_num_loops,
+    load_frozen_lm,
+)
 from oplm.training.initialization import resolve_initialization_source
 from oplm.training.task import StepResult
 
@@ -46,6 +52,25 @@ __all__ = [
 ]
 
 _LM_RUN_FIELDS = ("lm_name_or_path", "lm_revision", "lm_max_chain_length")
+_MASK32 = 0xFFFF_FFFF
+
+
+def _loop_seed(seed: int, micro_step: int) -> int:
+    """Rank-identical per-micro-step seed for ``draw_num_loops``."""
+    mixed = ((seed * 0x9E37_79B1) ^ (micro_step * 0x85EB_CA77)) & _MASK32
+    return (mixed + 0x1656_67B1) & _MASK32
+
+
+def _unwrap_model(model: nn.Module) -> nn.Module:
+    """Peel DDP (``.module``) and ``torch.compile`` (``._orig_mod``) wrappers."""
+    raw = model
+    while True:
+        inner = getattr(raw, "module", None)
+        if inner is None:
+            inner = getattr(raw, "_orig_mod", None)
+        if inner is None or inner is raw:
+            return raw
+        raw = inner
 
 
 def require_fold(cfg: OplmConfig) -> FoldRunConfig:
@@ -142,6 +167,13 @@ class FoldTask:
     def __init__(self) -> None:
         self.settings = TrainSettings()
         self.last_batch_ids: list[str] = []
+        self._seed = 0
+        self._accum = 1
+        self._micro_step = 0
+
+    def sync_aux_schedule(self, global_step: int, *, fresh_start: bool = False) -> None:
+        """Align the micro-step loop counter with ``global_step`` on fresh start or resume."""
+        self._micro_step = 0 if fresh_start else global_step * self._accum
 
     def build_model(self, cfg: OplmConfig, initialization_source: Path | None) -> nn.Module:
         """Build the head, attach the frozen LM on the process device, enable checkpointing."""
@@ -173,11 +205,15 @@ class FoldTask:
                 pae=run.loss_pae,
             ),
         )
-        # Decorrelate the in-model draws (loop count, sigma, noise, augmentation, dropout, LM
-        # masking) across ranks. This comes after construction so every rank initialises the
-        # head identically (DDP's parameter broadcast stays a no-op); a resume restores each
-        # rank's RNG from its own sidecar afterwards. Seeds CUDA too; the data stream has its own
-        # explicit (seed, epoch, shard, row) generators.
+        self._seed = cfg.train.seed
+        self._accum = cfg.train.gradient_accumulation_steps
+        self._micro_step = 0
+        # Decorrelate the in-model draws (sigma, noise, augmentation, dropout, LM masking) across
+        # ranks; loop counts use a separate rank-identical CPU generator seeded by (_seed,
+        # _micro_step) in ``step`` so DDP ranks stay lock-stepped in trunk work. This comes after
+        # construction so every rank initialises the head identically (DDP's parameter broadcast
+        # stays a no-op); a resume restores each rank's RNG from its own sidecar afterwards. Seeds
+        # CUDA too; the data stream has its own explicit epoch_seed generators.
         torch.manual_seed(cfg.train.seed + PartialState().process_index)
         return model
 
@@ -196,11 +232,18 @@ class FoldTask:
                 seed=cfg.train.seed,
                 shuffle_shards=cfg.data.shuffle_shards,
                 shuffle_rows=cfg.data.shuffle_rows,
+                drop_remainder=cfg.data.drop_last,
             )
             for entry in entries
         ]
         dataset: Any = (
-            InterleavedDataset(sources, [e.fraction for e in entries], seed=cfg.train.seed)
+            InterleavedDataset(
+                sources,
+                [e.fraction for e in entries],
+                seed=cfg.train.seed,
+                reshuffle_on_refill=cfg.data.reshuffle_on_refill,
+                drop_remainder=cfg.data.drop_last,
+            )
             if len(sources) > 1
             else sources[0]
         )
@@ -219,6 +262,7 @@ class FoldTask:
         return DataLoader(
             dataset,
             batch_size=cfg.train.batch_size,
+            drop_last=cfg.data.drop_last,
             collate_fn=collate,
             num_workers=num_workers,
             pin_memory=cfg.data.pin_memory,
@@ -229,7 +273,19 @@ class FoldTask:
     def step(self, model: nn.Module, batch: Any) -> StepResult:
         """Run the training branch on one ``FoldBatch`` and return its loss and counts."""
         assert isinstance(batch, FoldBatch), type(batch)
-        out = model(batch.features, targets=batch.targets, train=self.settings)
+        raw = _unwrap_model(model)
+        num_loops: int | None = None
+        if raw.training:
+            fold_cfg = cast("FoldConfig", raw.config)
+            gen = torch.Generator().manual_seed(_loop_seed(self._seed, self._micro_step))
+            num_loops = draw_num_loops(
+                fold_cfg.recurrence_poisson_mean,
+                fold_cfg.recurrence_min_loops,
+                fold_cfg.recurrence_max_loops,
+                generator=gen,
+            )
+            self._micro_step += 1
+        out = model(batch.features, targets=batch.targets, train=self.settings, num_loops=num_loops)
         assert isinstance(out, FoldTrainOutput)
         self.last_batch_ids = list(batch.ids)
         return StepResult(loss=out.loss, tokens=out.tokens, samples=out.chains, metrics=out.metrics)

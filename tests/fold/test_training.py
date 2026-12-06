@@ -267,3 +267,95 @@ def test_load_config_decouples_fold_adamw_from_muon_defaults_and_validates_compa
     bad.train.batch_tokens = 1024
     with pytest.raises(ValueError, match="batch_tokens"):
         validate_fold_compat(bad)
+
+
+def test_build_dataloader_wires_drop_last_and_reshuffle_on_refill(
+    tmp_path: Path, fixture_dataset: Path, lm_dir: Path
+) -> None:
+    from oplm.data.sequence.dataset import InterleavedDataset
+    from oplm.fold.data.dataset import StructureDataset
+
+    # Single source: 6 eligible rows with batch_size=4 + drop_last=True -> 1 batch of 4.
+    cfg = tiny_fold_run_cfg(tmp_path / "single", fixture_dataset, lm_dir, batch_size=4)
+    cfg.data.drop_last = True
+    loader = FoldTask().build_dataloader(cfg)
+    assert loader.drop_last is True
+    assert isinstance(loader.dataset, StructureDataset)
+    assert loader.dataset._drop_remainder is True
+    assert [len(b.ids) for b in loader] == [4]
+
+    # Multi-source: wires drop_remainder and reshuffle_on_refill onto InterleavedDataset & sources.
+    cfg_multi = tiny_fold_run_cfg(tmp_path / "multi", fixture_dataset, lm_dir, batch_size=4)
+    cfg_multi.data.drop_last = True
+    cfg_multi.data.reshuffle_on_refill = True
+    cfg_multi.data.train = {
+        "a": {"path": str(fixture_dataset), "fraction": 0.5},
+        "b": str(fixture_dataset),
+    }
+    loader_multi = FoldTask().build_dataloader(cfg_multi)
+    assert loader_multi.drop_last is True
+    assert isinstance(loader_multi.dataset, InterleavedDataset)
+    assert loader_multi.dataset._drop_remainder is True
+    assert loader_multi.dataset._reshuffle_on_refill is True
+    assert all(s._drop_remainder is True for s in loader_multi.dataset._datasets)
+
+
+def test_step_draws_rank_identical_loops_and_resumes_across_accumulation(
+    tmp_path: Path, fixture_dataset: Path, lm_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from accelerate import PartialState
+
+    configure_accelerator_device("cpu", monkeypatch)
+    PartialState(cpu=True)
+
+    cfg = tiny_fold_run_cfg(tmp_path / "sync", fixture_dataset, lm_dir, seed=7, batch_size=1)
+    cfg.train.gradient_accumulation_steps = 2
+    assert cfg.fold is not None and cfg.fold.model is not None
+    cfg.fold.model = {
+        **cfg.fold.model,
+        "recurrence_poisson_mean": 3.0,
+        "recurrence_min_loops": 1,
+        "recurrence_max_loops": 6,
+    }
+    task0 = FoldTask()
+    model0 = task0.build_model(cfg, None)
+    task1 = FoldTask()
+    model1 = task1.build_model(cfg, None)
+    batch = next(iter(task0.build_dataloader(cfg)))
+
+    loops0: list[float] = []
+    loops1: list[float] = []
+    sigmas0: list[float] = []
+    sigmas1: list[float] = []
+    with torch.no_grad():
+        for i in range(16):
+            torch.manual_seed(100 + i)
+            r0 = task0.step(model0, batch)
+            torch.manual_seed(999 + i)
+            r1 = task1.step(model1, batch)
+            loops0.append(r0.metrics["loops"])
+            loops1.append(r1.metrics["loops"])
+            sigmas0.append(r0.metrics["sigma_mean"])
+            sigmas1.append(r1.metrics["sigma_mean"])
+
+    assert loops0 == loops1
+    assert len(set(loops0)) > 1
+    assert sigmas0 != sigmas1
+
+    # Resume at global_step=3 with gradient_accumulation_steps=2 -> micro_step=6.
+    task1.sync_aux_schedule(global_step=3, fresh_start=False)
+    resumed_loops: list[float] = []
+    with torch.no_grad():
+        for i in range(6):
+            torch.manual_seed(500 + i)
+            resumed_loops.append(task1.step(model1, batch).metrics["loops"])
+    assert resumed_loops == loops0[6:12]
+
+    # Fresh start resets micro_step to 0 regardless of global_step.
+    task1.sync_aux_schedule(global_step=3, fresh_start=True)
+    fresh_loops: list[float] = []
+    with torch.no_grad():
+        for i in range(4):
+            torch.manual_seed(700 + i)
+            fresh_loops.append(task1.step(model1, batch).metrics["loops"])
+    assert fresh_loops == loops0[:4]
