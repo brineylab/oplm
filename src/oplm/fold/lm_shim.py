@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from oplm.fold.pair import outer_product_difference
 from oplm.fold.trunk import map_rows
@@ -72,7 +73,7 @@ class LanguageModelShim(nn.Module):
         mixed = torch.einsum("k,blkd->bld", weights, normed)
         return self.pair_proj(mixed)
 
-    def forward(self, hidden_states: Tensor) -> Tensor:
+    def _forward_impl(self, hidden_states: Tensor) -> Tensor:
         x = self.single_to_pair.downproject(self.mix(hidden_states))
         out_dtype = (
             torch.get_autocast_dtype("cuda")
@@ -88,6 +89,11 @@ class LanguageModelShim(nn.Module):
             return self.pair_output_norm(y).to(out_dtype)
 
         return map_rows(rows, x.shape[1], self.row_chunk_size)
+
+    def forward(self, hidden_states: Tensor) -> Tensor:
+        if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+            return checkpoint(self._forward_impl, hidden_states, use_reentrant=False)
+        return self._forward_impl(hidden_states)
 
 
 def lm_state_count(lm: nn.Module) -> int:

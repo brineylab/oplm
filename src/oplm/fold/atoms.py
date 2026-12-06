@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from oplm.fold.attention import sliding_window_attention
 from oplm.fold.pair import RelativePositionEncoding
@@ -258,6 +259,7 @@ class AtomEncoder(nn.Module):
         self.atom_norm = nn.LayerNorm(config.atom_width, eps=config.layer_norm_eps)
         self.layers = _atom_blocks(config, num_blocks, heads)
         self.atom_to_token_linear = nn.Linear(config.atom_width, out_width, bias=False)
+        self.gradient_checkpointing = False
 
     def embed(self, features: Tensor) -> Tensor:
         """``c = atom_norm(atom_linear(features))``: the per-atom conditioning and initial ``q``."""
@@ -276,8 +278,12 @@ class AtomEncoder(nn.Module):
         block_mask: BlockMask | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Returns ``(a (B, n_tokens, out_width), q (B, A, atom_width))``; ``q`` is the skip."""
+        use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
         for layer in self.layers:
-            q = layer(q, c, cos, sin, valid, block_mask)
+            if use_ckpt:
+                q = checkpoint(layer, q, c, cos, sin, valid, block_mask, use_reentrant=False)
+            else:
+                q = layer(q, c, cos, sin, valid, block_mask)
         a = scatter_atom_to_token_mean(
             F.relu(self.atom_to_token_linear(q)), atom_to_token, n_tokens, valid
         )
@@ -293,6 +299,7 @@ class AtomDecoder(nn.Module):
         self.layers = _atom_blocks(config, num_blocks, heads)
         self.norm = nn.LayerNorm(config.atom_width, eps=config.layer_norm_eps)
         self.output_linear = nn.Linear(config.atom_width, 3, bias=False)
+        self.gradient_checkpointing = False
 
     def forward(
         self,
@@ -307,8 +314,12 @@ class AtomDecoder(nn.Module):
         block_mask: BlockMask | None = None,
     ) -> Tensor:
         q = q + gather_token_to_atom(self.token_to_atom_linear(a), atom_to_token)
+        use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
         for layer in self.layers:
-            q = layer(q, c, cos, sin, valid, block_mask)
+            if use_ckpt:
+                q = checkpoint(layer, q, c, cos, sin, valid, block_mask, use_reentrant=False)
+            else:
+                q = layer(q, c, cos, sin, valid, block_mask)
         return self.output_linear(self.norm(q))
 
 
@@ -386,11 +397,18 @@ class InputsEmbedder(nn.Module):
         res_oh = F.one_hot(f.res_type, cfg.num_res_types).float() * f.token_mask[..., None].float()
         s_inputs = torch.cat([a.float(), res_oh], dim=-1)
         relpos_fn = self.relpos_rows(f)
-        p2 = self.pair_init_2(s_inputs)[:, None, :, :]
 
-        def rows(sl: slice) -> Tensor:
-            out = self.pair_init_1(s_inputs[:, sl])[:, :, None, :] + p2
-            return out + relpos_fn(sl).to(out.dtype)
+        def build_z_init(s_in: Tensor) -> Tensor:
+            p2 = self.pair_init_2(s_in)[:, None, :, :]
 
-        z_init = map_rows(rows, s_inputs.shape[1], cfg.inference_chunk_size)
+            def rows(sl: slice) -> Tensor:
+                out = self.pair_init_1(s_in[:, sl])[:, :, None, :] + p2
+                return out + relpos_fn(sl).to(out.dtype)
+
+            return map_rows(rows, s_in.shape[1], cfg.inference_chunk_size)
+
+        if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+            z_init = checkpoint(build_z_init, s_inputs, use_reentrant=False)
+        else:
+            z_init = build_z_init(s_inputs)
         return InputsEmbedding(s_inputs, z_init, relpos_fn, feats, rope)

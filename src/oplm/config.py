@@ -581,9 +581,9 @@ class FoldRunConfig:
     model: Any = field(default_factory=dict)
     crop_size: int = 384
     contiguous_prob: float = 0.5
-    atoms_per_token_budget: int = 24
+    atoms_per_token_budget: int = 14
     diffusion_samples: int = 8
-    diffusion_microbatch: int | None = None
+    diffusion_microbatch: int | None = 4
     confidence_rollout_steps: int = 20
     loss_diffusion_mse: float = 4.0
     loss_smooth_lddt: float = 1.0

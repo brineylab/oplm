@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from oplm.fold.atoms import AtomDecoder, AtomEncoder
 from oplm.fold.attention import (
@@ -180,6 +181,7 @@ class DiffusionTransformer(nn.Module):
         super().__init__()
         self.heads = config.diffusion_heads
         self.row_chunk_size = config.inference_chunk_size
+        self.gradient_checkpointing = False
         self.layers = nn.ModuleList(
             [DiffusionBlock(config) for _ in range(config.diffusion_blocks)]
         )
@@ -204,10 +206,16 @@ class DiffusionTransformer(nn.Module):
                     assert isinstance(layer, DiffusionBlock)
                     out[idx, :, :, sl, :] = layer.project_pair_bias(zc).to(out_dtype)
             return out
+        use_ckpt = self.gradient_checkpointing and self.training
         biases = []
         for layer in self.layers:
             assert isinstance(layer, DiffusionBlock)
-            biases.append(layer.project_pair_bias(z).to(out_dtype))
+            pb = (
+                checkpoint(layer.project_pair_bias, z, use_reentrant=False)
+                if use_ckpt
+                else layer.project_pair_bias(z)
+            )
+            biases.append(pb.to(out_dtype))
         return torch.stack(biases, dim=0)
 
     def forward(
@@ -220,9 +228,23 @@ class DiffusionTransformer(nn.Module):
         *,
         pair_biases: Tensor | None = None,
     ) -> Tensor:
+        use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
         for idx, layer in enumerate(self.layers):
             pb = pair_biases[idx] if pair_biases is not None else None
-            a = layer(a, s, z, token_mask, block_mask, pair_bias=pb)
+            if use_ckpt:
+
+                def _block(
+                    a_in: Tensor,
+                    s_in: Tensor,
+                    z_in: Tensor | None,
+                    pb_in: Tensor | None,
+                    blk: nn.Module = layer,
+                ) -> Tensor:
+                    return blk(a_in, s_in, z_in, token_mask, block_mask, pair_bias=pb_in)
+
+                a = checkpoint(_block, a, s, z, pb, use_reentrant=False)
+            else:
+                a = layer(a, s, z, token_mask, block_mask, pair_bias=pb)
         return a
 
 
@@ -246,6 +268,7 @@ class DiffusionConditioning(nn.Module):
         self.single_transition_1 = Transition(w, mult, eps=eps)
         self.noise_norm = nn.LayerNorm(config.fourier_dim, eps=eps)
         self.noise_proj = nn.Linear(config.fourier_dim, w, bias=False)
+        self.gradient_checkpointing = False
 
     def pair(self, z_trunk: Tensor, relpos: Tensor | Callable[[slice], Tensor]) -> Tensor:
         """``cat[z_trunk, relpos] -> LN -> proj -> two residual transitions`` (fp32 out).
@@ -254,17 +277,22 @@ class DiffusionConditioning(nn.Module):
         (:func:`~oplm.fold.trunk.map_rows`).
         """
 
-        def rows(sl: slice) -> Tensor:
-            rp = relpos[:, sl] if isinstance(relpos, torch.Tensor) else relpos(sl)
-            z = self.pair_proj(
-                self.pair_input_norm(torch.cat([z_trunk[:, sl].float(), rp.float()], -1))
-            )
-            with cuda_bf16_autocast(z.is_cuda):
-                z = z + self.pair_transition_0(z)
-                z = z + self.pair_transition_1(z)
-            return z.float()
+        def _pair_impl(z_in: Tensor) -> Tensor:
+            def rows(sl: slice) -> Tensor:
+                rp = relpos[:, sl] if isinstance(relpos, torch.Tensor) else relpos(sl)
+                z = self.pair_proj(
+                    self.pair_input_norm(torch.cat([z_in[:, sl].float(), rp.float()], -1))
+                )
+                with cuda_bf16_autocast(z.is_cuda):
+                    z = z + self.pair_transition_0(z)
+                    z = z + self.pair_transition_1(z)
+                return z.float()
 
-        return map_rows(rows, z_trunk.shape[1], self.row_chunk_size)
+            return map_rows(rows, z_in.shape[1], self.row_chunk_size)
+
+        if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+            return checkpoint(_pair_impl, z_trunk, use_reentrant=False)
+        return _pair_impl(z_trunk)
 
     def single(self, s_inputs: Tensor, t_hat: Tensor) -> Tensor:
         """``proj(LN(s_inputs)) + noise_proj(LN(fourier(0.25 log(t/σ_d))))``, two transitions."""

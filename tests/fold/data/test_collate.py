@@ -32,13 +32,13 @@ def test_collate_pads_tokens_atoms_and_lm_rows(parsed: Callable[[str], Molecular
     batch = collate_examples([a, b], crop_size=64)
     assert isinstance(batch, FoldBatch) and batch.ids == ["1crn_A", "1l2y_A"]
     f, t = batch.features, batch.targets
-    assert f.num_tokens == 64 and f.num_atoms == atom_budget(64, 24, 32) == 1536
+    assert f.num_tokens == 64 and f.num_atoms == atom_budget(64, 14, 32) == 896
     assert f.token_mask.sum(1).tolist() == [46, 20] and f.atom_mask.sum(1).tolist() == [
         int(a.features.atom_mask.sum()),
         int(b.features.atom_mask.sum()),
     ]
-    assert f.ref_pos.shape == (2, 1536, 3)
-    assert f.ref_atom_name_chars.shape == (2, 1536, 4)
+    assert f.ref_pos.shape == (2, 896, 3)
+    assert f.ref_atom_name_chars.shape == (2, 896, 4)
     assert f.lm_input_ids.shape == (2, 48) and f.lm_attention_mask.shape == (2, 48)
     assert (
         f.lm_input_ids[1, 22:].eq(VOCAB["<pad>"]).all() and f.lm_attention_mask[1, 22:].eq(0).all()
@@ -50,8 +50,8 @@ def test_collate_pads_tokens_atoms_and_lm_rows(parsed: Callable[[str], Molecular
     assert (
         torch.equal(f.res_type[0, :46], a.features.res_type[0]) and f.res_type[0, 46:].eq(0).all()
     )
-    assert t.coords.shape == (2, 1536, 3) and t.resolved.shape == (2, 1536)
-    assert t.plddt.shape == (2, 1536) and t.is_distillation.shape == (2,)
+    assert t.coords.shape == (2, 896, 3) and t.resolved.shape == (2, 896)
+    assert t.plddt.shape == (2, 896) and t.is_distillation.shape == (2,)
     assert t.is_distillation.dtype == torch.bool and not t.is_distillation.any()
     assert t.frame_atom_idx.shape == (2, 64, 3) and not t.frame_atom_idx[1, 20:].any()
     assert torch.equal(t.coords[1, : b.features.num_atoms], b.targets.coords[0])
@@ -65,7 +65,7 @@ def test_collate_of_one_matches_padding_the_example(
     padded = featurize_complex(parsed("1l2y"), pad_tokens_to=32)
     assert torch.equal(batch.features.residue_index, padded.features.residue_index)
     assert torch.equal(batch.features.ref_pos[:, : ex.features.num_atoms], ex.features.ref_pos)
-    assert batch.features.num_atoms == atom_budget(32, 24, 32)
+    assert batch.features.num_atoms == atom_budget(32, 14, 32)
 
 
 def test_multi_chain_example_rows_offset_by_chain_count(

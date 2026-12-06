@@ -247,3 +247,36 @@ def test_train_mode_masks_every_inner_lm_position_and_eval_does_not(
     with torch.no_grad():
         model(batch.features, generator=torch.Generator().manual_seed(0))
     assert torch.equal(seen[1], ids)
+
+
+def test_gradient_checkpointing_matches_plain_loss_and_gradients(batch: FoldBatch) -> None:
+    model = _model(recurrence_grad_loops=2, pair_dropout=0.25, trunk_dropout=0.1)
+    # Non-zero weights on zero-init confidence readouts so gradients flow everywhere.
+    with torch.no_grad():
+        model.confidence_head.plddt_weight.normal_(0.0, 0.05)
+        model.confidence_head.resolved_weight.normal_(0.0, 0.05)
+
+    def run(ckpt: bool) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        model.zero_grad(set_to_none=True)
+        if ckpt:
+            model.gradient_checkpointing_enable()
+        else:
+            model.gradient_checkpointing_disable()
+        torch.manual_seed(13)
+        out = model(
+            batch.features,
+            targets=batch.targets,
+            train=_SETTINGS,
+            num_loops=3,
+            generator=torch.Generator().manual_seed(19),
+        )
+        out.loss.backward()
+        grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+        return out.loss.detach(), grads
+
+    loss_plain, grads_plain = run(False)
+    loss_ckpt, grads_ckpt = run(True)
+    torch.testing.assert_close(loss_ckpt, loss_plain, rtol=1e-5, atol=1e-5)
+    assert set(grads_ckpt) == set(grads_plain)
+    for name in grads_plain:
+        torch.testing.assert_close(grads_ckpt[name], grads_plain[name], rtol=1e-4, atol=1e-4)

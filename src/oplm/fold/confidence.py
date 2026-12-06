@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from oplm.fold.atoms import intra_token_index, scatter_atom_to_token_mean
 from oplm.fold.pair import distance_bins
@@ -116,28 +117,37 @@ class ConfidenceInputEmbedder(nn.Module):
         self.single_to_pair_prod_in2 = nn.Linear(s_in, p, bias=False)
         self.single_to_pair_prod_out = nn.Linear(p, p, bias=False)
         self.row_chunk_size = config.inference_chunk_size
+        self.gradient_checkpointing = False
 
     def forward(
         self, s_inputs: Tensor, z: Tensor, relpos: Tensor | Callable[[slice], Tensor]
     ) -> Tensor:
         """Initial confidence pair; bf16 on CUDA under ``no_grad``, fp32 otherwise."""
-        s = self.single_inputs_norm(s_inputs)
-        cols = self.single_to_pair_transpose(s)[:, None, :, :]
-        prod_cols = self.single_to_pair_prod_in2(s)[:, None, :, :]
-        out_dtype = torch.bfloat16 if (z.is_cuda and not torch.is_grad_enabled()) else torch.float32
 
-        def rows(sl: slice) -> Tensor:
-            si = s[:, sl]
-            rp = relpos[:, sl] if isinstance(relpos, torch.Tensor) else relpos(sl)
-            zr = self.pair_norm(z[:, sl].float()) + rp.float()
-            zr = zr + self.single_to_pair(si)[:, :, None, :]
-            zr = zr + cols
-            zr = zr + self.single_to_pair_prod_out(
-                self.single_to_pair_prod_in1(si)[:, :, None, :] * prod_cols
+        def _impl(s_in: Tensor, z_in: Tensor) -> Tensor:
+            s = self.single_inputs_norm(s_in)
+            cols = self.single_to_pair_transpose(s)[:, None, :, :]
+            prod_cols = self.single_to_pair_prod_in2(s)[:, None, :, :]
+            out_dtype = (
+                torch.bfloat16 if (z_in.is_cuda and not torch.is_grad_enabled()) else torch.float32
             )
-            return zr.to(out_dtype)
 
-        return map_rows(rows, z.shape[1], self.row_chunk_size)
+            def rows(sl: slice) -> Tensor:
+                si = s[:, sl]
+                rp = relpos[:, sl] if isinstance(relpos, torch.Tensor) else relpos(sl)
+                zr = self.pair_norm(z_in[:, sl].float()) + rp.float()
+                zr = zr + self.single_to_pair(si)[:, :, None, :]
+                zr = zr + cols
+                zr = zr + self.single_to_pair_prod_out(
+                    self.single_to_pair_prod_in1(si)[:, :, None, :] * prod_cols
+                )
+                return zr.to(out_dtype)
+
+            return map_rows(rows, z_in.shape[1], self.row_chunk_size)
+
+        if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+            return checkpoint(_impl, s_inputs, z, use_reentrant=False)
+        return _impl(s_inputs, z)
 
 
 class RowAttentionPooling(nn.Module):

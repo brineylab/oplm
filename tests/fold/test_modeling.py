@@ -280,11 +280,27 @@ def test_from_pretrained_resolves_the_lm_from_config(tmp_path: Path) -> None:
 
 def test_gradient_checkpointing_reaches_every_pair_stack() -> None:
     model = OplmForFolding(_tiny_cfg())
+    checkpointed = [
+        model.folding_trunk,
+        model.lm_encoder,
+        model.parcae,
+        model.parcae.output_stack,
+        model.language_model,
+        model.input_embedder,
+        model.input_embedder.atom_encoder,
+        model.structure_head.conditioning,
+        model.structure_head.atom_encoder,
+        model.structure_head.token_transformer,
+        model.structure_head.atom_decoder,
+        model.confidence_head.input_embedder,
+        model.confidence_head.folding_trunk,
+    ]
     model.gradient_checkpointing_enable()
-    assert model.folding_trunk.gradient_checkpointing
-    assert model.confidence_head.folding_trunk.gradient_checkpointing
+    for mod in checkpointed:
+        assert getattr(mod, "gradient_checkpointing", False), type(mod).__name__
     model.gradient_checkpointing_disable()
-    assert not model.lm_encoder.gradient_checkpointing
+    for mod in checkpointed:
+        assert not getattr(mod, "gradient_checkpointing", True), type(mod).__name__
 
 
 def test_from_pretrained_resolves_an_esmc_identifier_through_the_adapter(
