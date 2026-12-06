@@ -342,23 +342,88 @@ def test_step_draws_rank_identical_loops_and_resumes_across_accumulation(
     assert len(set(loops0)) > 1
     assert sigmas0 != sigmas1
 
-    # Resume at global_step=3 with gradient_accumulation_steps=2 -> micro_step=6.
-    task1.sync_aux_schedule(global_step=3, fresh_start=False)
-    resumed_loops: list[float] = []
-    with torch.no_grad():
-        for i in range(6):
-            torch.manual_seed(500 + i)
-            resumed_loops.append(task1.step(model1, batch).metrics["loops"])
-    assert resumed_loops == loops0[6:12]
+    # Resume at global_step=3 with gradient_accumulation_steps=2 -> micro_step=6, even when
+    # fresh_start=True (Trainer passes fresh_start=True on fold resumes because FoldTask has no
+    # distillation aux sidecar).
+    for fresh_flag in (False, True):
+        task1.sync_aux_schedule(global_step=3, fresh_start=fresh_flag)
+        resumed_loops: list[float] = []
+        with torch.no_grad():
+            for i in range(6):
+                torch.manual_seed(500 + i)
+                resumed_loops.append(task1.step(model1, batch).metrics["loops"])
+        assert resumed_loops == loops0[6:12]
 
-    # Fresh start resets micro_step to 0 regardless of global_step.
-    task1.sync_aux_schedule(global_step=3, fresh_start=True)
+    # Genuine fresh start passes global_step=0 -> resets micro_step to 0.
+    task1.sync_aux_schedule(global_step=0, fresh_start=True)
     fresh_loops: list[float] = []
     with torch.no_grad():
         for i in range(4):
             torch.manual_seed(700 + i)
             fresh_loops.append(task1.step(model1, batch).metrics["loops"])
     assert fresh_loops == loops0[:4]
+
+
+def test_trainer_resume_preserves_loop_draws_across_gradient_accumulation(
+    tmp_path: Path, fixture_dataset: Path, lm_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real Trainer checkpoint+resume preserves rank-synced loop draws with accum > 1."""
+    from oplm.training.trainer import Trainer
+
+    configure_accelerator_device("cpu", monkeypatch)
+
+    class _LoopRecordingTask(FoldTask):
+        def __init__(self) -> None:
+            super().__init__()
+            self.loops: list[float] = []
+
+        def step(self, model, batch) -> StepResult:
+            res = super().step(model, batch)
+            self.loops.append(res.metrics["loops"])
+            return res
+
+    def make_cfg(out_dir: Path, *, max_steps: int, resume_from: str | None = None):
+        cfg = tiny_fold_run_cfg(
+            out_dir,
+            fixture_dataset,
+            lm_dir,
+            max_steps=max_steps,
+            batch_size=1,
+            save_every=2,
+            seed=7,
+            resume_from=resume_from,
+        )
+        cfg.train.gradient_accumulation_steps = 2
+        assert cfg.fold is not None and cfg.fold.model is not None
+        cfg.fold.diffusion_samples = 1
+        cfg.fold.confidence_rollout_steps = 1
+        cfg.fold.model = {
+            **cfg.fold.model,
+            "recurrence_poisson_mean": 3.0,
+            "recurrence_min_loops": 1,
+            "recurrence_max_loops": 6,
+        }
+        return cfg
+
+    full_task = _LoopRecordingTask()
+    Trainer(make_cfg(tmp_path / "full", max_steps=3), task=full_task).train()
+    assert len(full_task.loops) == 6
+
+    first_task = _LoopRecordingTask()
+    Trainer(make_cfg(tmp_path / "split", max_steps=2), task=first_task).train()
+    assert len(first_task.loops) == 4
+
+    second_task = _LoopRecordingTask()
+    Trainer(
+        make_cfg(
+            tmp_path / "split",
+            max_steps=3,
+            resume_from=str(tmp_path / "split" / "checkpoint-2"),
+        ),
+        task=second_task,
+    ).train()
+    assert len(second_task.loops) == 2
+    assert first_task.loops + second_task.loops == full_task.loops
 
 
 def test_init_from_permits_stage_mutable_overrides_and_rejects_arch_changes(tmp_path: Path) -> None:
@@ -374,7 +439,17 @@ def test_init_from_permits_stage_mutable_overrides_and_rejects_arch_changes(tmp_
                 "trunk_dropout": 0.15,
                 "recurrence_max_loops": 8,
                 "inference_num_steps": 50,
+                "trimul_backend": "reference",
                 "trimul_chunk_size": 32,
+                "inference_chunk_size": 16,
+                "inference_sigma_max": 200.0,
+                "inference_sigma_min": 1e-3,
+                "inference_rho": 5.0,
+                "inference_sigma_cap": 300.0,
+                "gamma_0": 0.5,
+                "gamma_min": 2.0,
+                "noise_scale": 1.01,
+                "step_scale": 1.2,
                 "lm_input_mask_fraction": 0.05,
             }
         ),
@@ -386,8 +461,12 @@ def test_init_from_permits_stage_mutable_overrides_and_rejects_arch_changes(tmp_
     assert loaded.folding_trunk.layers[0].dropout.p == 0.15
     assert loaded.config.recurrence_max_loops == 8
     assert loaded.config.inference_num_steps == 50
+    assert loaded.config.trimul_backend == "reference"
     assert loaded.config.trimul_chunk_size == 32
     assert loaded.folding_trunk.layers[0].tri_mul_out.chunk_size == 32
+    assert loaded.config.inference_chunk_size == 16
+    assert loaded.folding_trunk.layers[0].pair_transition.row_chunk_size == 16
+    assert loaded.config.gamma_0 == 0.5 and loaded.config.step_scale == 1.2
     assert loaded.config.lm_input_mask_fraction == 0.05
     for k, v in source.state_dict().items():
         assert torch.equal(v, loaded.state_dict()[k]), k
@@ -400,8 +479,13 @@ def test_init_from_permits_stage_mutable_overrides_and_rejects_arch_changes(tmp_
 
 
 def test_freeze_trunk_trains_only_confidence_head_and_skips_diffusion_training(
-    tmp_path: Path, fixture_dataset: Path, lm_dir: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    fixture_dataset: Path,
+    fixture_eval_valid: Path,
+    lm_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from oplm.fold.eval.tasks import FoldMonomerTask
     from oplm.training.trainer import Trainer
 
     with pytest.raises(ValueError, match="loss_confidence"):
@@ -418,6 +502,22 @@ def test_freeze_trunk_trains_only_confidence_head_and_skips_diffusion_training(
     cfg.fold.loss_confidence = 1.0
     cfg.fold.diffusion_samples = 4
     cfg.fold.confidence_rollout_steps = 2
+    cfg.data.eval = {
+        "valid": {
+            "path": str(fixture_eval_valid),
+            "type": "fold_monomer",
+            "every": {"steps": 1, "at_start": False},
+        }
+    }
+
+    eval_modes: list[tuple[bool, bool]] = []
+
+    def fake_evaluate(self: FoldMonomerTask, m: torch.nn.Module, acc: object) -> dict[str, float]:
+        assert isinstance(m, OplmForFolding)
+        eval_modes.append((m.folding_trunk.training, m.confidence_head.training))
+        return {"tm_score": 0.5, "targets": 1.0, "failed": 0.0}
+
+    monkeypatch.setattr(FoldMonomerTask, "evaluate", fake_evaluate)
 
     callback = FullRecordingCallback()
     trainer = Trainer(cfg, callbacks=[callback])
@@ -445,6 +545,12 @@ def test_freeze_trunk_trains_only_confidence_head_and_skips_diffusion_training(
 
     monkeypatch.setattr(model.structure_head, "denoise", spy_denoise)
     trainer.train()
+
+    # In-loop eval ran twice (both modules in eval) and restored only confidence_head to train.
+    assert eval_modes == [(False, False), (False, False)]
+    assert model.confidence_head.training is True
+    assert model.folding_trunk.training is False
+    assert model.structure_head.training is False
 
     # Only confidence_head weights update; all other head params stay bit-identical.
     changed_conf = False

@@ -117,9 +117,16 @@ def _repeat(k: int, *tensors: Tensor) -> tuple[Tensor, ...]:
 
 
 def _match_rows(n: int, *tensors: Tensor) -> tuple[Tensor, ...]:
-    return tuple(
-        t if t.shape[0] == n else t.repeat_interleave(n // t.shape[0], dim=0) for t in tensors
-    )
+    matched: list[Tensor] = []
+    for t in tensors:
+        rows = t.shape[0]
+        if rows == n:
+            matched.append(t)
+        elif rows > 0 and n % rows == 0:
+            matched.append(t.repeat_interleave(n // rows, dim=0))
+        else:
+            raise ValueError(f"cannot broadcast leading dim {rows} to {n}")
+    return tuple(matched)
 
 
 def _gather_atoms(values: Tensor, index: Tensor) -> Tensor:
@@ -172,8 +179,6 @@ def resolve_symmetric_atoms(
         )
         expected = _EXPECTED_SWAPPABLE_COUNT.to(device)[r_type.clamp(0, NUM_RES_TYPES - 1)]
         can_swap_tok = tok_mask & (expected > 0) & (masked_swappable_per_tok == expected)
-        if not bool(can_swap_tok.any()):
-            return t_fp32.detach()
 
         partner_offset = torch.where(
             swappable, _PARTNER_OFFSET.to(device)[atom_res, slot_safe], torch.zeros_like(slot)

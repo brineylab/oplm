@@ -11,7 +11,8 @@ zero/identity/−2 initialisations through module tags (spec §5.4).
 
 Training branch (spec §6.1): ``forward(features, targets=..., train=TrainSettings(...))`` runs
 the same prefix as inference (steps 1-3: in-model LM-input masking of ``lm_input_mask_fraction``
-inner residues, a per-rank clamped Poisson loop count drawn from the global RNG, the recurrent
+inner residues, a clamped Poisson loop count — supplied via ``num_loops`` by ``FoldTask`` from a
+rank-identical step-indexed generator, or drawn from the global RNG when omitted — the recurrent
 trunk with truncated gradients, the distogram head) and then, instead of sampling: (4) denoises
 ``diffusion_samples`` noised copies of the ground truth per example in microbatches; when
 ``diffusion_microbatch < diffusion_samples`` each denoiser call runs under activation
@@ -149,6 +150,8 @@ class TrainSettings:
     confidence_rollout_steps: int = 20
     weights: LossWeights = LossWeights()
     min_distillation_plddt: float = 0.7
+    # Skip trunk gradients and noisy diffusion training; pair with model.set_freeze_trunk(True)
+    # so frozen submodules also stay in .eval() (disabling trunk_dropout).
     freeze_trunk: bool = False
 
     def __post_init__(self) -> None:
