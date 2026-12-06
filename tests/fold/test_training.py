@@ -224,3 +224,46 @@ def test_trainer_auto_selects_fold_task_when_cfg_fold_set(
     assert isinstance(trainer.task, FoldTask)
     trainer.train()
     assert (tmp_path / "run" / "checkpoint-1" / "hf" / "config.json").is_file()
+
+
+def test_load_config_decouples_fold_adamw_from_muon_defaults_and_validates_compat(
+    tmp_path: Path, fixture_dataset: Path, lm_dir: Path
+) -> None:
+    from oplm.config import load_config, validate_fold_compat
+
+    yaml_path = tmp_path / "fold.yaml"
+    yaml_path.write_text(
+        f"fold:\n  lm: {lm_dir}\n"
+        "train:\n  optimizer: adamw\n  lr: 1.0e-3\n"
+        f"data:\n  train: {fixture_dataset}\n"
+    )
+    cfg = load_config(["--config", str(yaml_path)])
+    assert cfg.train.adamw_lr_mult == 1.0
+    assert cfg.train.weight_decay_to_init == 0.0
+    assert cfg.train.embedding_weight_decay == 0.0
+
+    # Explicit overrides are preserved.
+    overridden = load_config(
+        [
+            "--config",
+            str(yaml_path),
+            "train.adamw_lr_mult=0.5",
+            "train.weight_decay_to_init=0.05",
+            "train.embedding_weight_decay=0.02",
+        ]
+    )
+    assert overridden.train.adamw_lr_mult == 0.5
+    assert overridden.train.weight_decay_to_init == 0.05
+    assert overridden.train.embedding_weight_decay == 0.02
+
+    # Muon or token mode on a fold run fails fast in load_config and validate_fold_compat.
+    with pytest.raises(ValueError, match="adamw"):
+        load_config(["--config", str(yaml_path), "train.optimizer=muon"])
+    bad = tiny_fold_run_cfg(tmp_path / "bad", fixture_dataset, lm_dir)
+    bad.train.optimizer = "muon"
+    with pytest.raises(ValueError, match="adamw"):
+        validate_fold_compat(bad)
+    bad.train.optimizer = "adamw"
+    bad.train.batch_tokens = 1024
+    with pytest.raises(ValueError, match="batch_tokens"):
+        validate_fold_compat(bad)

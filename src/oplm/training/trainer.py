@@ -257,6 +257,7 @@ class Trainer:
 
         from oplm.config import (
             validate_distill_compat,
+            validate_fold_compat,
             validate_parallelism_compat,
             validate_token_batching,
         )
@@ -286,8 +287,9 @@ class Trainer:
         # a config built directly (tests, sweeps, notebooks) never went through
         # load_config's copy of these checks.
         validate_parallelism_compat(cfg)
-        validate_token_batching(cfg)
         validate_distill_compat(cfg)
+        validate_fold_compat(cfg)
+        validate_token_batching(cfg)
 
         # Drain trigger (Task 1.5): SIGUSR1/SIGTERM handlers plus the Slurm
         # SLURM_JOB_END_TIME wall-clock margin. Installed immediately so a signal

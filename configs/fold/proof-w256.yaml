@@ -24,6 +24,9 @@ fold:
   loss_pae: 1.0
 train:
   optimizer: adamw            # μP/Muon are the MLM defaults; the head trains with plain AdamW
+  adamw_lr_mult: 1.0
+  weight_decay_to_init: 0.0
+  embedding_weight_decay: 0.0
   lr: 1.0e-3
   min_lr: 0.0
   warmup_steps: 1000

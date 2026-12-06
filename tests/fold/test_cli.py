@@ -83,6 +83,9 @@ def test_proof_config_loads() -> None:
     cfg = load_config(["--config", str(path)])
     assert cfg.fold is not None and cfg.fold.model["pair_width"] == 256
     assert cfg.train.optimizer == "adamw" and cfg.train.ema_decay == 0.999
+    assert cfg.train.adamw_lr_mult == 1.0
+    assert cfg.train.weight_decay_to_init == 0.0
+    assert cfg.train.embedding_weight_decay == 0.0
     assert cfg.fold.crop_size == 384
     assert Path(cfg.train.output_dir).is_absolute()
     assert cfg.train.max_steps == 50_000 and cfg.train.save_every == 2000
