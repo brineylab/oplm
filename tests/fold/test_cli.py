@@ -98,6 +98,7 @@ def test_proof_config_loads() -> None:
     devices = nodes * slurm.gpus_per_node
     assert devices * cfg.train.batch_size * cfg.train.gradient_accumulation_steps == 128
     assert "'" not in slurm.install
+    assert "@fold-m2c-runs" not in slurm.install
 
 
 def test_slurm_generate_renders_a_proof_run(tmp_path: Path) -> None:
@@ -215,6 +216,40 @@ def test_eval_cli_rejects_missing_data_path_before_scoring(
     assert result.exit_code != 0 and "nope" in plain(result.output)
     assert not (out / "targets.csv").exists()
     assert "1crn_A" not in plain(result.output)
+
+
+def test_eval_cli_rejects_duplicate_malformed_schema_and_bounds(
+    tmp_path: Path, fixture_eval_cameo: Path
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    ckpt, lm = _saved_head(tmp_path)
+    base = ["fold", "eval", "--model", str(ckpt), "--lm", str(lm), "--device", "cpu"]
+    base += ["--out", str(tmp_path / "eval")]
+
+    # Duplicate target set name (two paths sharing stem "cameo").
+    other_dir = tmp_path / "other" / "cameo"
+    other_dir.mkdir(parents=True)
+    dup = runner.invoke(app, [*base, "--data", str(fixture_eval_cameo), "--data", str(other_dir)])
+    assert dup.exit_code != 0 and "duplicate" in plain(dup.output)
+
+    # Malformed NAME=PATH specs.
+    for bad_spec in (f"={fixture_eval_cameo}", "cameo="):
+        res = runner.invoke(app, [*base, "--data", bad_spec])
+        assert res.exit_code != 0 and "name" in plain(res.output).lower()
+
+    # Wrong-schema Parquet (e.g., an MLM sequence shard) reports BadParameter, not KeyError.
+    wrong_schema = tmp_path / "mlm.parquet"
+    pq.write_table(pa.table({"sequence": ["ACDEFG"]}), wrong_schema)
+    schema_res = runner.invoke(app, [*base, "--data", str(wrong_schema)])
+    assert schema_res.exit_code != 0 and schema_res.exception is not None
+    assert not isinstance(schema_res.exception, KeyError)
+
+    # Non-positive --limit and --max-length rejected cleanly (not ignored / negative-sliced).
+    for flag, val in (("--limit", "-1"), ("--limit", "0"), ("--max-length", "0")):
+        bound_res = runner.invoke(app, [*base, "--data", str(fixture_eval_cameo), flag, val])
+        assert bound_res.exit_code != 0
 
 
 def test_compare_cli_prints_the_paired_difference(tmp_path: Path) -> None:

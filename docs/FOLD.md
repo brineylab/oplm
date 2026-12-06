@@ -70,7 +70,7 @@ Dispatch (`resolve_trimul_path`) is explicit, per call, from device/dtype/width/
 | Path | When | Backward |
 | --- | --- | --- |
 | `reference` | CPU, no cuEquivariance, width not a multiple of 32, or `backend="reference"` | autograd through the staged reference |
-| `fused_autograd` | CUDA + cuEquivariance with `backend="auto"` (or any no-grad call) | cuEquivariance library backward |
+| `fused_autograd` | CUDA + cuEquivariance with `backend="auto"` | cuEquivariance library backward |
 
 `TriangleMultiplication.backend` accepts `"auto"` (default) or `"reference"`. On one B200 with
 cuEquivariance 0.12.0+ and bf16 (pinned benchmark report at
@@ -128,7 +128,7 @@ and confidence head (`confidence_head`).
   commit [`70b0daf`](https://github.com/brineylab/oplm/blob/70b0daf/docs/fold/m1/parity-rerun.log).
 
 ```bash
-oplm fold predict --model <checkpoint-dir> --chain A:MVLSPADKTNVKAAWGKVGA --out pred.cif
+oplm fold predict A:MVLSPADKTNVKAAWGKVGA --model <checkpoint-dir> --out pred.cif
 ```
 
 ## Training data
@@ -154,7 +154,7 @@ in the packaged CCD template order (`oplm.fold.data.ccd`):
 | `sequences` | `list<string>` | Full 1-letter residue sequence per chain (`X` for non-standard/unknown), length `C` |
 | `atom_coords` | `list<float32>` | Flat `3 * N_atoms` XYZ coordinates in Å, matching `sequences` expanded via `ccd.py` |
 | `atom_resolved` | `list<bool>` | Per-atom resolved mask, length `N_atoms` |
-| `atom_plddt` | `list<float32>` | Nullable per-atom pLDDT in `[0, 1]` (`None` / `NaN` for experimental structures without pLDDT), length `N_atoms` |
+| `atom_plddt` | `list<float32>` | Nullable per-atom pLDDT in `[0, 1]` (`None`/absent defaults to `1.0` where `atom_resolved` and `0.0` otherwise), length `N_atoms` |
 
 `MolecularComplex` holds the flat atom arrays (`atom_coords`, `atom_resolved`, `atom_plddt`,
 `atom_to_token`), token arrays (`token_res_type`, `token_asym_id`, `token_entity_id`,
@@ -173,7 +173,8 @@ At initialization it scans only the lightweight `["sequences", "atom_resolved"]`
 eligible rows per Parquet row group (no separate `index.parquet` required).
 
 At iteration time, a generator seeded from `(seed, epoch, shard, row)` picks one eligible chain
-uniformly (length ≤ `max_chain_length` and ≥ 1 resolved center atom), crops it with `crop_chain`
+uniformly (length ≤ `max_chain_length` and ≥ `min_resolved_residues`, default `4`, residues with
+at least one resolved atom), crops it with `crop_chain`
 (contiguous window with probability `contiguous_prob`, otherwise spatial crop around a resolved
 center with unresolved tokens filling last), and calls `featurize_complex` with the full chain as
 the LM row (`lm_positions = residue_index + 1`) and fresh per-token random rotations of the
@@ -318,7 +319,7 @@ allocated except at width 128 with 5 samples (13–17 %).
 
 **How to change it.** Everything here changes how prediction runs, not its results:
 `tests/fold/test_modeling.py::test_inference_chunk_size_matches_unchunked` checks chunked
-inference (`inference_chunk_size=7`) directly against unchunked inference (`None`). The knobs:
+inference (`inference_chunk_size=3`) directly against unchunked inference (`None`). The knobs:
 
 - `inference_chunk_size` (`FoldConfig`, default 128 rows): per-position pair work (pair
   transitions, the diffusion pair conditioning, the confidence input embedder) runs this many

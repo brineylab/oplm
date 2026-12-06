@@ -71,13 +71,14 @@ slurm:
   # One shell line inside the container, so no single quotes. A Python 3.12 venv per run (esm
   # needs >= 3.12 and transformers < 5) resolved in ONE install and checked with `uv pip check`.
   # Every node runs this line, so the venv, uv's cache, and any uv-managed Python live on
-  # node-local /tmp: four nodes building one shared venv at once would corrupt it.
+  # node-local /tmp: four nodes building one shared venv at once would corrupt it. Pin `@main`
+  # to a specific release tag or commit SHA before submitting a production cluster run.
   install: >-
-    export HF_HOME=/mnt/data/briney/hf-cache UV_CACHE_DIR=/tmp/oplm-fold-m2c/uv-cache
-    UV_PYTHON_INSTALL_DIR=/tmp/oplm-fold-m2c/python &&
+    export HF_HOME=/mnt/data/briney/hf-cache UV_CACHE_DIR=/tmp/oplm-fold/uv-cache
+    UV_PYTHON_INSTALL_DIR=/tmp/oplm-fold/python &&
     python -m pip install --quiet uv &&
-    python -m uv venv --allow-existing --seed --python 3.12 /tmp/oplm-fold-m2c/venv-w256 &&
-    python -m uv pip install --quiet --python /tmp/oplm-fold-m2c/venv-w256/bin/python
-    "oplm[train,fold,esmc] @ git+https://github.com/brineylab/oplm@fold-m2c-runs" &&
-    python -m uv pip check --python /tmp/oplm-fold-m2c/venv-w256/bin/python &&
-    source /tmp/oplm-fold-m2c/venv-w256/bin/activate
+    python -m uv venv --allow-existing --seed --python 3.12 /tmp/oplm-fold/venv-w256 &&
+    python -m uv pip install --quiet --python /tmp/oplm-fold/venv-w256/bin/python
+    "oplm[train,fold,esmc] @ git+https://github.com/brineylab/oplm@main" &&
+    python -m uv pip check --python /tmp/oplm-fold/venv-w256/bin/python &&
+    source /tmp/oplm-fold/venv-w256/bin/activate

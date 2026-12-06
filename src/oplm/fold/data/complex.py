@@ -289,9 +289,12 @@ def row_to_complex(
     fall back to experimental defaults when absent or ``None``.
 
     Raises:
-        ValueError: Chain metadata lists disagree in length, or atom arrays disagree with the
-            heavy-atom count implied by ``sequences``.
+        ValueError: Required columns are missing or null, chain metadata lists disagree in length,
+            or atom arrays disagree with the heavy-atom count implied by ``sequences``.
     """
+    for key in ("id", "chain_ids", "sequences", "atom_coords", "atom_resolved"):
+        if key not in row or row[key] is None:
+            raise ValueError(f"missing or null required column {key!r}")
     entry_id = str(row["id"])
     chain_ids = cast("list[str]", row["chain_ids"])
     sequences = cast("list[str]", row["sequences"])

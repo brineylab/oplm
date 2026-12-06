@@ -42,13 +42,17 @@ def _eligible_chain_indices(
 ) -> list[int]:
     """Chain indices within ``max_chain_length`` and ``>= min_resolved_residues`` resolved."""
     resolved_arr = np.asarray(atom_resolved, dtype=np.bool_)
+    chain_counts = [
+        np.fromiter((atom_counts.get(ch, unk_atoms) for ch in seq), dtype=np.int64, count=len(seq))
+        for seq in sequences
+    ]
+    total_atoms = sum(int(c.sum()) for c in chain_counts)
+    if resolved_arr.ndim != 1 or resolved_arr.size != total_atoms:
+        raise ValueError(f"atom_resolved has {resolved_arr.size} entries, expected {total_atoms}")
     eligible: list[int] = []
     offset = 0
-    for idx, seq in enumerate(sequences):
+    for idx, (seq, counts) in enumerate(zip(sequences, chain_counts, strict=True)):
         n_res = len(seq)
-        counts = np.fromiter(
-            (atom_counts.get(ch, unk_atoms) for ch in seq), dtype=np.int64, count=n_res
-        )
         n_atoms = int(counts.sum())
         if n_res > 0 and n_res <= max_chain_length:
             if min_resolved_residues <= 0:
@@ -120,14 +124,24 @@ class StructureDataset(ShardedProteinDataset):
             elig_rows: list[int] = []
             elig_chains: list[list[int]] = []
             for local_row, (seqs, res) in enumerate(zip(seqs_col, res_col, strict=True)):
-                chains = _eligible_chain_indices(
-                    seqs,
-                    res,
-                    atom_counts=atom_counts,
-                    unk_atoms=unk_atoms,
-                    max_chain_length=max_chain_length,
-                    min_resolved_residues=min_resolved_residues,
-                )
+                if seqs is None or res is None:
+                    raise ValueError(
+                        f"{self._shards[shard_idx].name} row {rg_offset + local_row}: "
+                        "null sequences or atom_resolved"
+                    )
+                try:
+                    chains = _eligible_chain_indices(
+                        seqs,
+                        res,
+                        atom_counts=atom_counts,
+                        unk_atoms=unk_atoms,
+                        max_chain_length=max_chain_length,
+                        min_resolved_residues=min_resolved_residues,
+                    )
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{self._shards[shard_idx].name} row {rg_offset + local_row}: {exc}"
+                    ) from exc
                 if chains:
                     elig_rows.append(local_row)
                     elig_chains.append(chains)

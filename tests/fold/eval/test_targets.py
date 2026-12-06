@@ -75,3 +75,19 @@ def test_load_targets_skips_fewer_than_three_resolved_ca(tmp_path: Path) -> None
 def test_load_targets_missing_path_raises(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         load_targets(tmp_path / "missing.parquet")
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"limit": 0}, "limit"),
+        ({"limit": -1}, "limit"),
+        ({"max_length": 0}, "max_length"),
+        ({"max_length": -5}, "max_length"),
+    ],
+)
+def test_load_targets_rejects_nonpositive_bounds(
+    fixture_dataset: Path, kwargs: dict[str, int], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        load_targets(fixture_dataset, **kwargs)
