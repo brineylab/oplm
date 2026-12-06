@@ -162,6 +162,10 @@ class TrainConfig:
     # Checkpoints are parallelism-agnostic (DCP `get_state_dict`), so the same
     # checkpoint resumes under either setting -- see docs/training.md, "Fault tolerance".
     parallelism: str = "ddp"
+    # Optional DistributedDataParallel gradient bucket cap in MB (PyTorch default: 25 MB).
+    # Larger buckets (e.g. 256) avoid NCCL small-message latency cliffs and reduce
+    # DDPOptimizer compiled subgraph count on large multi-node DDP runs. Ignored under hsdp.
+    ddp_bucket_cap_mb: int | None = None
 
     # Infrastructure
     seed: int = 42
@@ -318,6 +322,14 @@ class TrainConfig:
         ):
             raise ValueError(
                 f"gc_collect_every must be an int > 0 when set, got {self.gc_collect_every!r}"
+            )
+        if self.ddp_bucket_cap_mb is not None and (
+            isinstance(self.ddp_bucket_cap_mb, bool)
+            or not isinstance(self.ddp_bucket_cap_mb, int)
+            or self.ddp_bucket_cap_mb <= 0
+        ):
+            raise ValueError(
+                f"ddp_bucket_cap_mb must be an int > 0 when set, got {self.ddp_bucket_cap_mb!r}"
             )
         if not math.isfinite(self.adamw_lr_mult) or self.adamw_lr_mult <= 0:
             raise ValueError(f"adamw_lr_mult must be finite and > 0, got {self.adamw_lr_mult}")

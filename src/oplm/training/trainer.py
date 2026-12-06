@@ -252,7 +252,12 @@ class Trainer:
         task: TrainTask | None = None,
     ) -> None:
         from accelerate import Accelerator
-        from accelerate.utils import DataLoaderConfiguration, InitProcessGroupKwargs, set_seed
+        from accelerate.utils import (
+            DataLoaderConfiguration,
+            DistributedDataParallelKwargs,
+            InitProcessGroupKwargs,
+            set_seed,
+        )
         from rich.console import Console
 
         from oplm.config import (
@@ -322,6 +327,13 @@ class Trainer:
         # raised exception (-> nonzero exit -> requeue) within cfg.train.dist_timeout_minutes
         # instead of wedging until the Slurm time limit; on a single process it is a harmless
         # no-op (there is no process group to time out).
+        kwargs_handlers: list[Any] = [
+            InitProcessGroupKwargs(timeout=timedelta(minutes=cfg.train.dist_timeout_minutes))
+        ]
+        if cfg.train.parallelism == "ddp" and cfg.train.ddp_bucket_cap_mb is not None:
+            kwargs_handlers.append(
+                DistributedDataParallelKwargs(bucket_cap_mb=cfg.train.ddp_bucket_cap_mb)
+            )
         log_with = "wandb" if cfg.train.wandb_enabled else None
         self.accelerator = Accelerator(
             mixed_precision=cfg.train.mixed_precision,
@@ -330,9 +342,7 @@ class Trainer:
             project_dir=cfg.train.output_dir,
             dataloader_config=DataLoaderConfiguration(dispatch_batches=False),
             step_scheduler_with_optimizer=False,
-            kwargs_handlers=[
-                InitProcessGroupKwargs(timeout=timedelta(minutes=cfg.train.dist_timeout_minutes))
-            ],
+            kwargs_handlers=kwargs_handlers,
         )
         # Token mode: the global token budget fixes accumulation for this world size. Written
         # into the config and the accelerator before anything reads it, so the loop, the
