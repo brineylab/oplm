@@ -139,16 +139,16 @@ class ReferenceConformers:
         else:
             text = Path(path).read_text()
         raw = json.loads(text)
-        residues = {
-            code: ResidueTemplate(
+        residues = {}
+        for code, entry in raw["residues"].items():
+            raw_pos = torch.tensor(entry["positions"], dtype=torch.float32)
+            residues[code] = ResidueTemplate(
                 name=code,
                 atoms=tuple(entry["atoms"]),
                 elements=tuple(entry["elements"]),
                 charges=tuple(entry["charges"]),
-                positions=torch.tensor(entry["positions"], dtype=torch.float32),
+                positions=raw_pos - raw_pos.mean(dim=0),
             )
-            for code, entry in raw["residues"].items()
-        }
         return cls(residues, raw["source"])
 
     @property

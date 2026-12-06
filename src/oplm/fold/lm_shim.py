@@ -20,6 +20,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from oplm.fold.pair import outer_product_difference
+from oplm.model import OplmModel
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -94,6 +95,15 @@ def frozen_lm_hidden_states(
     must already be in eval mode on the features' device. Padded tokens are zero. Runs under
     ``torch.no_grad`` (not inference mode: the OPLM RoPE cache re-assigns buffers lazily).
     """
+    if isinstance(lm, OplmModel):
+        seq_len = int(features.lm_input_ids.shape[1])
+        max_pos = int(lm.config.max_position_embeddings)
+        if seq_len > max_pos:
+            raise ValueError(
+                f"LM input length {seq_len} (chain + BOS/EOS) exceeds OplmModel "
+                f"max_position_embeddings ({max_pos}); lower fold.lm_max_chain_length to <= "
+                f"{max_pos - 2} or use an LM with a longer context window"
+            )
     with torch.no_grad():
         out = lm(
             input_ids=features.lm_input_ids,

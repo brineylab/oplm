@@ -52,6 +52,7 @@ __all__ = [
     "PairBiasAttention",
     "StructureHead",
     "center_random_augmentation",
+    "mask_unresolved_coords",
     "random_rotations",
     "weighted_rigid_align",
 ]
@@ -287,6 +288,21 @@ def center_random_augmentation(
         x = torch.einsum("bmd,bds->bms", x, rot)
         shift = torch.randn((x.shape[0], 1, 3), dtype=x.dtype, device=x.device, generator=generator)
         return x + shift
+
+
+def mask_unresolved_coords(x_aug: Tensor, resolved: Tensor) -> Tensor:
+    """Replace unresolved coordinates with the sample's augmented resolved centroid (fp32).
+
+    Prevents unresolved atoms (which sit at ``(0, 0, 0)`` in the target tensor while still
+    having ``atom_mask == True``) from being carried to ``-R * mu_res + shift`` by
+    :func:`center_random_augmentation` and leaking the crystallographic offset into the denoiser.
+    Samples with no resolved atoms map to zeros.
+    """
+    with fp32_autocast_off(x_aug.device):
+        x = x_aug.float()
+        w = resolved[..., None].to(x.dtype)
+        mu = (x * w).sum(dim=1, keepdim=True) / w.sum(dim=1, keepdim=True).clamp(min=1.0)
+        return torch.where(resolved[..., None], x, mu)
 
 
 def weighted_rigid_align(x: Tensor, x_gt: Tensor, weights: Tensor) -> Tensor:
