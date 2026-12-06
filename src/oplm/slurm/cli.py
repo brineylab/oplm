@@ -88,8 +88,7 @@ def generate(
                 f"{progress_dir!r}: the job runs from a node-local $JOB_WORK_DIR, where a "
                 "relative path would hold the checkpoints only until the job ends"
             )
-        # A run config with a fold: block trains the structure head (docs/FOLD.md §10).
-        module = "oplm.fold.train" if run_cfg.fold is not None else "oplm.train"
+        module = "oplm.train"
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
     except KeyError as exc:

@@ -32,7 +32,7 @@ def test_monomer_features() -> None:
     assert f.num_tokens == 3 and f.num_chains == 1
     assert f.res_type.tolist() == [[14, 13, 21]]  # MET, LYS, VAL
     assert f.token_index.tolist() == [[0, 1, 2]] and f.residue_index.tolist() == [[0, 1, 2]]
-    assert f.asym_id.tolist() == [[0, 0, 0]] and f.mol_type.tolist() == [[0, 0, 0]]
+    assert f.asym_id.tolist() == [[0, 0, 0]]
     assert f.token_mask.all()
     assert f.num_atoms == 32  # 8 + 9 + 7 = 24 real atoms padded to a multiple of 32
     assert f.atom_mask[0].sum() == 24 and not f.atom_mask[0, 24:].any()
@@ -44,7 +44,6 @@ def test_monomer_features() -> None:
     assert f.ref_charge[0, 8 + 8] == 1  # LYS NZ
     assert f.ref_atom_name_chars[0, 1].tolist() == [35, 33, 0, 0]  # "CA"
     assert torch.equal(f.ref_pos[0, 24:], torch.zeros(8, 3))
-    assert f.token_bonds.shape == (1, 3, 3, 1) and not f.token_bonds.any()
     assert f.lm_input_ids.tolist() == [[0, VOCAB["M"], VOCAB["K"], VOCAB["V"], 2]]
     assert f.lm_attention_mask.all()
     assert f.lm_rows.tolist() == [[0, 0, 0]] and f.lm_positions.tolist() == [[1, 2, 3]]
@@ -71,14 +70,11 @@ def test_lm_rows_pad_to_the_longest_chain() -> None:
     assert f.lm_attention_mask[1].tolist() == [1, 1, 1, 1, 0, 0, 0]
 
 
-def test_unknown_residue_tokenization_and_bond_quirk() -> None:
+def test_unknown_residue_tokenization() -> None:
     f = featurize([ChainSpec("AXG", "A")])
     assert f.res_type[0, 1] == UNK_RES_TYPE and f.lm_input_ids[0, 2] == LM_UNKNOWN_ID
     assert f.atom_to_token[0].tolist()[:13] == [0] * 5 + [1] * 4 + [2] * 4
     assert f.distogram_atom_idx[0, 1] == 5 + 1  # UNK has no CB -> CA
-    bonds = f.token_bonds[0, :, :, 0]
-    assert bonds[1, 0] == bonds[0, 1] == bonds[1, 2] == bonds[2, 1] == 1  # the upstream X quirk
-    assert bonds[0, 2] == 0
 
 
 def test_lowercase_and_unlisted_letters_are_unknown() -> None:
@@ -132,11 +128,12 @@ def test_targets_line_up_with_the_atom_axis(parsed: Callable[[str], MolecularCom
     t = ex.targets
     n, A = c.num_atoms, ex.features.num_atoms
     assert isinstance(t, FoldTargets)
-    assert t.coords.shape == (1, A, 3) and t.resolved.shape == (1, A) and t.bfactor.shape == (1, A)
+    assert t.coords.shape == (1, A, 3) and t.resolved.shape == (1, A) and t.plddt.shape == (1, A)
+    assert t.is_distillation.shape == (1,) and not bool(t.is_distillation.item())
     assert torch.equal(t.coords[0, :n], torch.from_numpy(c.atom_coords))
     assert torch.equal(t.resolved[0, :n], torch.from_numpy(c.atom_resolved))
-    assert torch.equal(t.bfactor[0, :n], torch.from_numpy(c.atom_bfactor))
-    assert not t.coords[0, n:].any() and not t.resolved[0, n:].any()
+    assert torch.equal(t.plddt[0, :n], torch.from_numpy(c.atom_plddt))
+    assert not t.coords[0, n:].any() and not t.resolved[0, n:].any() and not t.plddt[0, n:].any()
     assert t.frame_atom_idx.shape == (1, c.num_tokens, 3)
     starts = torch.from_numpy(c.token_atom_start).long()
     assert torch.equal(t.frame_atom_idx[0], torch.stack([starts, starts + 1, starts + 2], dim=1))
@@ -193,11 +190,3 @@ def test_padding_and_multi_chain_ids(parsed: Callable[[str], MolecularComplex]) 
     assert ex.targets.frame_atom_idx.shape == (1, 128, 3)
     assert not ex.targets.frame_atom_idx[0, 66:].any()
     assert ex.id == "1jb6_A_B"
-
-
-def test_atom_names_must_match_the_template(parsed: Callable[[str], MolecularComplex]) -> None:
-    c = dataclasses.replace(parsed("1crn"))
-    c.atom_name = list(c.atom_name)
-    c.atom_name[5] = "ZZ"
-    with pytest.raises(ValueError, match="template"):
-        featurize_complex(c)

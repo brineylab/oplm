@@ -515,11 +515,12 @@ are in [data.md, *Dataset formats*](data.md#dataset-formats).
 ## Fold fields (`fold.*`)
 
 Backed by `oplm.config.FoldRunConfig`; the structure-head training block
-([FOLD.md, *Milestone 2b: losses and training*](FOLD.md#9-milestone-2b-losses-and-training-oplmfoldlosses-oplmfoldtraining)). The
-block is absent (`null`) for MLM runs, so `oplm train` is unchanged; `oplm fold train`,
-`python -m oplm.fold.train` and `oplm fold measure` require it and raise without it. Unknown
-`fold.*` keys are rejected at load time. In a fold run every `data.train` entry is a structure
-shard directory (see [FOLD.md, *Milestone 2a: training data*](FOLD.md#8-milestone-2a-training-data-oplmfolddata)) and the
+([FOLD.md, *Losses and training*](FOLD.md#losses-and-training)). The
+block is absent (`null`) for MLM runs; when `fold:` is set, `oplm train` and
+`python -m oplm.train` automatically select `FoldTask` (`oplm.fold.training`). Unknown
+`fold.*` keys are rejected at load time. In a fold run every `data.train` entry is a
+self-contained `STRUCTURE_SCHEMA` Parquet shard directory
+(see [FOLD.md, *Training data*](FOLD.md#training-data)) and the
 top-level `model.*` block (the MLM architecture) is not used.
 
 | Override | Type | Default | Valid values / notes |
@@ -542,8 +543,8 @@ top-level `model.*` block (the MLM architecture) is not used.
 
 Set `train.optimizer=adamw` explicitly in a fold run: the packaged `train` defaults are μP + Muon
 (`optimizer: muon`, `muon_adjust_lr_fn: original`), tuned for the MLM, and the head trains with plain
-AdamW. [`configs/fold/proof-w128.yaml`](../configs/fold/proof-w128.yaml) and
-[`proof-w256.yaml`](../configs/fold/proof-w256.yaml) are the complete milestone-2 run configs.
+AdamW. [`configs/fold/proof-w256.yaml`](../configs/fold/proof-w256.yaml) is the reference
+pair-width-256 fold run config.
 
 ## Examples
 

@@ -23,11 +23,9 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from oplm.fold.data.ccd import (
-    MOL_TYPE_PROTEIN,
     PROTEIN_1TO3,
     PROTEIN_RES_TYPES,
     RES_TYPE_TO_CODE,
-    UNK_RES_TYPE,
     ReferenceConformers,
     encode_atom_name,
 )
@@ -84,10 +82,8 @@ class FoldFeatures:
     asym_id: Tensor
     entity_id: Tensor
     sym_id: Tensor
-    mol_type: Tensor
     res_type: Tensor
     token_mask: Tensor  # bool
-    token_bonds: Tensor  # (B, L, L, 1) float
     distogram_atom_idx: Tensor  # (B, L) flat atom index of the representative atom
     ref_pos: Tensor  # (B, A, 3)
     ref_element: Tensor  # (B, A) atomic number, 0 = pad
@@ -134,8 +130,9 @@ class FoldTargets:
 
     coords: Tensor  # (B, A, 3) fp32 Å
     resolved: Tensor  # (B, A) bool
-    bfactor: Tensor  # (B, A) fp32
+    plddt: Tensor  # (B, A) fp32 confidence in [0, 1]
     frame_atom_idx: Tensor  # (B, L, 3) long
+    is_distillation: Tensor  # (B,) bool
 
     def to(self, device: torch.device | str, *, non_blocking: bool = False) -> FoldTargets:
         """Return a copy with every tensor on ``device``."""
@@ -226,14 +223,6 @@ def _assemble(lists: _Lists, *, pad_tokens_to: int | None, atom_pad_multiple: in
         t[0, :n_tokens] = torch.tensor(values, dtype=dtype)
         return t
 
-    token_bonds = torch.zeros(1, L, L, 1)
-    for i in range(n_tokens):  # the upstream unknown-residue bond quirk (same-chain neighbours)
-        if lists.tok_res_type[i] != UNK_RES_TYPE:
-            continue
-        for j in (i - 1, i + 1):
-            if 0 <= j < n_tokens and lists.tok_asym[j] == lists.tok_asym[i]:
-                token_bonds[0, i, j, 0] = token_bonds[0, j, i, 0] = 1.0
-
     T = max(len(r) for r in lists.lm_rows)
     lm_ids = torch.full((len(lists.lm_rows), T), _PAD, dtype=torch.long)
     lm_mask = torch.zeros(len(lists.lm_rows), T, dtype=torch.long)
@@ -260,10 +249,8 @@ def _assemble(lists: _Lists, *, pad_tokens_to: int | None, atom_pad_multiple: in
         asym_id=tok(lists.tok_asym),
         entity_id=tok(lists.tok_entity),
         sym_id=tok(lists.tok_sym),
-        mol_type=tok([MOL_TYPE_PROTEIN] * n_tokens),
         res_type=tok(lists.tok_res_type),
         token_mask=token_mask,
-        token_bonds=token_bonds,
         distogram_atom_idx=tok(lists.tok_rep_atom),
         ref_pos=atoms(lists.atom_pos, torch.float32, (3,)),
         ref_element=atoms(lists.atom_elem, torch.long),
@@ -357,17 +344,11 @@ def featurize_complex(
     lists.chain_ids = [ch.chain_id for ch in complex.chains]
     lists.lm_rows = [_lm_row(ch.sequence) for ch in complex.chains]
     starts = complex.token_atom_start
-    counts = complex.token_atom_count
     frame_rows: list[list[int]] = []
     for token in range(complex.num_tokens):
         code = RES_TYPE_TO_CODE[int(complex.token_res_type[token])]
         template = table[code]
-        start, count = int(starts[token]), int(counts[token])
-        names = complex.atom_name[start : start + count]
-        if tuple(names) != template.atoms:
-            raise ValueError(
-                f"token {token} ({code}) atoms {names} do not match the template {template.atoms}"
-            )
+        start = int(starts[token])
         lists.tok_residue.append(int(complex.token_residue_index[token]))
         lists.tok_asym.append(int(complex.token_asym_id[token]))
         lists.tok_entity.append(int(complex.token_entity_id[token]))
@@ -393,13 +374,19 @@ def featurize_complex(
     L, A, n_atoms = features.num_tokens, features.num_atoms, complex.num_atoms
     coords = torch.zeros(1, A, 3)
     resolved = torch.zeros(1, A, dtype=torch.bool)
-    bfactor = torch.zeros(1, A)
+    plddt = torch.zeros(1, A)
     coords[0, :n_atoms] = torch.from_numpy(complex.atom_coords)
     resolved[0, :n_atoms] = torch.from_numpy(complex.atom_resolved)
-    bfactor[0, :n_atoms] = torch.from_numpy(complex.atom_bfactor)
+    plddt[0, :n_atoms] = torch.from_numpy(complex.atom_plddt)
     frames = torch.zeros(1, L, 3, dtype=torch.long)
     if frame_rows:
         frames[0, : len(frame_rows)] = torch.tensor(frame_rows, dtype=torch.long)
-    targets = FoldTargets(coords=coords, resolved=resolved, bfactor=bfactor, frame_atom_idx=frames)
-    example_id = "_".join([complex.metadata.id, *lists.chain_ids])
+    targets = FoldTargets(
+        coords=coords,
+        resolved=resolved,
+        plddt=plddt,
+        frame_atom_idx=frames,
+        is_distillation=torch.tensor([complex.is_distillation], dtype=torch.bool),
+    )
+    example_id = "_".join([complex.id, *lists.chain_ids])
     return FoldExample(id=example_id, features=features, targets=targets)

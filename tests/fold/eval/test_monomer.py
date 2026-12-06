@@ -1,4 +1,4 @@
-"""score_result / score_target / summarize / CSV round trip / paired comparison (addendum §6)."""
+"""score_result / score_target / summarize / CSV round trip / paired comparison."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import math
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
-import numpy as np
 import pytest
 import torch
 
@@ -23,6 +22,9 @@ from oplm.fold.eval.monomer import (
     write_scores,
 )
 from oplm.fold.eval.targets import load_targets
+
+if TYPE_CHECKING:
+    import numpy as np
 from tests.fold.helpers import tiny_folder
 
 if TYPE_CHECKING:
@@ -40,7 +42,6 @@ def _row(key: str, tm: float, status: str = "ok") -> TargetScore:
         target_set="cameo",
         entry_id=key,
         chain_id="A",
-        auth_chain_id="A",
         length=50,
         resolved_residues=50,
         status=status,
@@ -52,34 +53,32 @@ def _row(key: str, tm: float, status: str = "ok") -> TargetScore:
     )
 
 
-def test_score_result_of_the_reference_itself_is_perfect(fixture_dataset: Path) -> None:
-    (t,), _ = load_targets(fixture_dataset, "cameo")
+def test_score_result_of_the_reference_itself_is_perfect(fixture_eval_cameo: Path) -> None:
+    (t,), _ = load_targets(fixture_eval_cameo)
     scores = score_result(t, _result(t.coords, t.atom_names, len(t.sequence)))
     assert scores["tm_score"] == pytest.approx(1.0) and scores["lddt"] == pytest.approx(1.0)
     assert scores["lddt_ca"] == pytest.approx(1.0)
     assert scores["plddt"] == pytest.approx(0.8) and scores["ptm"] == pytest.approx(0.6)
 
 
-def test_score_result_ignores_unresolved_reference_atoms(
-    fixture_dataset_early_cutoff: Path,
-) -> None:
-    (t,), _ = load_targets(fixture_dataset_early_cutoff, "valid")  # 2ds7: 40 of 51 CA resolved
+def test_score_result_ignores_unresolved_reference_atoms(fixture_eval_valid: Path) -> None:
+    (t,), _ = load_targets(fixture_eval_valid)  # 2ds7: 40 of 51 CA resolved
     pred = t.coords.copy()
-    pred[~t.resolved] = 999.0  # wherever the reference has nothing, the prediction is absurd
+    pred[~t.resolved] = 999.0
     scores = score_result(t, _result(pred, t.atom_names, len(t.sequence)))
     assert scores["tm_score"] == pytest.approx(1.0) and scores["lddt"] == pytest.approx(1.0)
 
 
-def test_score_result_rejects_a_different_atom_layout(fixture_dataset: Path) -> None:
-    (t,), _ = load_targets(fixture_dataset, "cameo")
+def test_score_result_rejects_a_different_atom_layout(fixture_eval_cameo: Path) -> None:
+    (t,), _ = load_targets(fixture_eval_cameo)
     names = list(t.atom_names)
     names[1] = "CB"
     with pytest.raises(ValueError, match="atom layout"):
         score_result(t, _result(t.coords, names, len(t.sequence)))
 
 
-def test_score_target_folds_and_scores_with_a_tiny_model(fixture_dataset: Path) -> None:
-    (t,), _ = load_targets(fixture_dataset, "cameo")
+def test_score_target_folds_and_scores_with_a_tiny_model(fixture_eval_cameo: Path) -> None:
+    (t,), _ = load_targets(fixture_eval_cameo)
     row = score_target(tiny_folder(), t, SamplingSettings(seed=0))
     assert row.status == "ok", row.error
     assert (row.entry_id, row.chain_id, row.length, row.resolved_residues) == ("1crn", "A", 46, 46)
@@ -89,9 +88,9 @@ def test_score_target_folds_and_scores_with_a_tiny_model(fixture_dataset: Path) 
 
 
 def test_score_target_records_failures(
-    fixture_dataset: Path, monkeypatch: pytest.MonkeyPatch
+    fixture_eval_cameo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (t,), _ = load_targets(fixture_dataset, "cameo")
+    (t,), _ = load_targets(fixture_eval_cameo)
 
     def boom(*args: object, **kwargs: object) -> None:
         raise RuntimeError("boom")

@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import copy
 import re
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import torch
@@ -13,11 +12,11 @@ from transformers import AutoConfig, AutoModel
 
 from oplm.fold import ChainSpec, FoldConfig, OplmForFolding, featurize
 from oplm.fold.lm_shim import lm_state_count
-from oplm.fold.modeling_fold import load_frozen_lm
 from oplm.training.ema import build_ema
 from tests.fold.helpers import tiny_fold_config, tiny_lm
 
-_KEYS = Path(__file__).parent / "data" / "esmfold2_fast_head_keys.txt"
+if TYPE_CHECKING:
+    from pathlib import Path
 
 _TINY: dict[str, Any] = dict(
     plddt_bins=10,
@@ -36,18 +35,14 @@ def _tiny_cfg(**over: Any) -> FoldConfig:
     return tiny_fold_config(**{**_TINY, **over})
 
 
-def test_state_dict_matches_released_checkpoint_patterns() -> None:
-    expected = set(_KEYS.read_text().split())
-    assert len(expected) == 213
+def test_default_model_architecture_shapes_and_prefix() -> None:
     with torch.device("meta"):
         model = OplmForFolding(FoldConfig())
     keys = list(model.state_dict())
-    assert len(keys) == 1054
     # transformers 4.x matches the prefix without a dot; a hit there silently skips loading
     assert not any(k.startswith(OplmForFolding.base_model_prefix) for k in keys)
-    patterns = {re.sub(r"\.\d+\.", ".N.", k) for k in keys}
-    assert patterns == expected
-    counts = {}
+    assert "input_embedder.token_bonds.weight" not in keys
+    counts: dict[str, int] = {}
     for k in keys:
         m = re.match(r"(.*?)\.layers\.(\d+)\.", k)
         if m:
@@ -64,6 +59,8 @@ def test_state_dict_matches_released_checkpoint_patterns() -> None:
     }
     sd = model.state_dict()
     assert sd["distogram_head.weight"].shape == (64, 256)
+    assert sd["input_embedder.pair_init_1.weight"].shape == (256, 417)
+    assert sd["structure_head.coords_linear.weight"].shape == (128, 3)
     assert sd["structure_head.conditioning.pair_transition_0.mlp.gate_up_proj.weight"].shape == (
         1024,
         256,
@@ -72,7 +69,7 @@ def test_state_dict_matches_released_checkpoint_patterns() -> None:
         3072,
         768,
     )
-    assert sd["confidence_head.plddt_weight"].shape == (23, 384, 50)
+    assert sd["confidence_head.plddt_weight"].shape == (14, 384, 50)
     assert sd["language_model.layer_weights"].shape == (25,)
 
 
@@ -146,9 +143,7 @@ def test_forward_end_to_end_is_deterministic_under_a_generator() -> None:
     model.attach_lm(tiny_lm())
     f = _features()
     with torch.no_grad():
-        out = model(
-            f, num_samples=2, generator=torch.Generator().manual_seed(3), return_intermediates=True
-        )
+        out = model(f, num_samples=2, generator=torch.Generator().manual_seed(3))
         again = model(f, num_samples=2, generator=torch.Generator().manual_seed(3))
     L, A = f.num_tokens, f.num_atoms
     assert out.coords.shape == (2, A, 3) and out.distogram_logits.shape == (1, L, L, 8)
@@ -156,18 +151,23 @@ def test_forward_end_to_end_is_deterministic_under_a_generator() -> None:
     assert out.s_inputs.shape == (1, L, model.config.single_inputs_width)
     assert out.confidence.ptm.shape == (2,) and out.confidence.pair_chains_iptm.shape == (2, 3, 3)
     assert torch.isfinite(out.coords).all() and torch.isfinite(out.confidence.pae).all()
-    assert out.intermediates is not None and len(out.intermediates["states"]) == 2
-    assert set(out.intermediates) >= {
-        "s_inputs",
-        "z_init",
-        "relpos",
-        "bonds",
-        "lm_z",
-        "z0",
-        "states",
-    }
     torch.testing.assert_close(out.coords, again.coords)
     torch.testing.assert_close(out.distogram_logits, again.distogram_logits)
+
+
+def test_inference_chunk_size_matches_unchunked() -> None:
+    torch.manual_seed(0)
+    whole = OplmForFolding(_tiny_cfg(inference_chunk_size=None)).eval()
+    chunked = OplmForFolding(_tiny_cfg(inference_chunk_size=3)).eval()
+    chunked.load_state_dict(whole.state_dict())
+    f = _features()
+    hs = torch.randn(1, f.num_tokens, 3, 32)
+    with torch.no_grad():
+        a = whole(f, lm_hidden_states=hs, generator=torch.Generator().manual_seed(5))
+        b = chunked(f, lm_hidden_states=hs, generator=torch.Generator().manual_seed(5))
+    torch.testing.assert_close(b.pair, a.pair, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(b.coords, a.coords, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(b.confidence.plddt, a.confidence.plddt, atol=1e-5, rtol=1e-5)
 
 
 def test_inference_encodes_the_lm_pair_once_with_the_same_result() -> None:
@@ -240,20 +240,6 @@ def test_from_pretrained_resolves_the_lm_from_config(tmp_path: Path) -> None:
     bad.save_pretrained(tmp_path / "bad")
     with pytest.raises(ValueError, match="lm_hidden_size"):
         OplmForFolding.from_pretrained(tmp_path / "bad")
-
-
-def test_esmc_heads_reload_without_an_lm(tmp_path: Path) -> None:
-    """A ``<repo>#esmc`` head skips LM auto-resolution; only that suffix is rejected."""
-    OplmForFolding(_tiny_cfg(lm_name_or_path="biohub/ESMFold2-Fast#esmc")).save_pretrained(
-        tmp_path / "fold"
-    )
-    assert OplmForFolding.from_pretrained(tmp_path / "fold").lm is None
-    with pytest.raises(ValueError, match="bundled"):
-        load_frozen_lm("x#esmc")
-    with pytest.raises(ValueError, match="bundled"):  # an explicit #esmc override still fails
-        OplmForFolding.from_pretrained(tmp_path / "fold", lm_name_or_path="x#esmc")
-    tiny_lm().save_pretrained(tmp_path / "dir#1" / "lm")
-    assert lm_state_count(load_frozen_lm(tmp_path / "dir#1" / "lm")) == 3
 
 
 def test_gradient_checkpointing_reaches_every_pair_stack() -> None:

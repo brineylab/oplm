@@ -56,7 +56,6 @@ class TargetScore:
     target_set: str
     entry_id: str
     chain_id: str
-    auth_chain_id: str
     length: int
     resolved_residues: int
     status: str  # "ok" or "failed"
@@ -107,7 +106,6 @@ def score_target(
         target_set=target.target_set,
         entry_id=target.entry_id,
         chain_id=target.chain_id,
-        auth_chain_id=target.auth_chain_id,
         length=len(target.sequence),
         resolved_residues=int(target.resolved[target.ca_index].sum()),
         status="ok",

@@ -269,12 +269,16 @@ class Trainer:
         self._data_fingerprint = train_data_fingerprint(cfg.data.train)
         self.callbacks = list(callbacks or [])
         # Objective-specific model/data/step (docs/training.md, "Training tasks"). The default
-        # reproduces MLM training exactly; distill blocks select DistillMLMTask; fold stages
-        # pass FoldTask (milestone 2).
+        # reproduces MLM training; distill blocks select DistillMLMTask; fold blocks select
+        # FoldTask lazily so MLM runs never import oplm.fold.
         if task is not None:
             self.task: TrainTask = task
         elif cfg.distill is not None:
             self.task = DistillMLMTask(cfg.distill)
+        elif cfg.fold is not None:
+            from oplm.fold.training import FoldTask
+
+            self.task = FoldTask()
         else:
             self.task = MLMTask()
 

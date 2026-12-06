@@ -346,7 +346,7 @@ def test_generate_rejects_non_keyvalue_override(tmp_path: Path) -> None:
     assert "KEY=VALUE" in plain(result.output)
 
 
-def test_generate_launches_the_fold_entry_for_a_fold_config(tmp_path: Path) -> None:
+def test_generate_uses_oplm_train_for_a_fold_config(tmp_path: Path) -> None:
     config = tmp_path / "fold.yaml"
     config.write_text(_SLURM_BLOCK + "fold:\n  lm: esmc:esmc_600m\n")
     result = runner.invoke(
@@ -364,7 +364,7 @@ def test_generate_launches_the_fold_entry_for_a_fold_config(tmp_path: Path) -> N
     )
     assert result.exit_code == 0, plain(result.stdout)
     text = (tmp_path / "out" / "oplm-run.sbatch").read_text()
-    assert "-m oplm.fold.train" in text and "-m oplm.train " not in text
+    assert "-m oplm.train" in text and "oplm.fold.train" not in text
 
 
 def test_generate_keeps_the_mlm_entry_without_a_fold_block(tmp_path: Path) -> None:

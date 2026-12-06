@@ -182,7 +182,7 @@ def test_denoiser_shapes_edm_limits_and_zero_init_names() -> None:
     head, inp, f = _head_and_inputs(cfg, num_samples=2)
     assert head.single_to_token.weight.abs().sum() == 0 and head.coords_linear.weight.shape == (
         32,
-        6,
+        3,
     )
     assert {
         "conditioning.fourier.frequencies",
