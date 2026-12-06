@@ -110,7 +110,7 @@ class ConfidenceInputEmbedder(nn.Module):
         self.single_to_pair_prod_out = nn.Linear(p, p, bias=False)
         self.row_chunk_size = config.inference_chunk_size
 
-    def forward(self, s_inputs: Tensor, z: Tensor, relpos: Tensor, bonds: Tensor) -> Tensor:
+    def forward(self, s_inputs: Tensor, z: Tensor, relpos: Tensor) -> Tensor:
         """fp32 pair; per position, so at inference it runs in row chunks (``map_rows``)."""
         s = self.single_inputs_norm(s_inputs)
         cols = self.single_to_pair_transpose(s)[:, None, :, :]
@@ -118,7 +118,7 @@ class ConfidenceInputEmbedder(nn.Module):
 
         def rows(sl: slice) -> Tensor:
             si = s[:, sl]
-            zr = self.pair_norm(z[:, sl].float()) + relpos[:, sl].float() + bonds[:, sl].float()
+            zr = self.pair_norm(z[:, sl].float()) + relpos[:, sl].float()
             zr = zr + self.single_to_pair(si)[:, :, None, :]
             zr = zr + cols
             return zr + self.single_to_pair_prod_out(
@@ -196,7 +196,6 @@ class ConfidenceHead(nn.Module):
         s_inputs: Tensor,
         z: Tensor,
         relpos: Tensor,
-        bonds: Tensor,
         coords: Tensor,
         distogram_atom_idx: Tensor,
         token_mask: Tensor,
@@ -208,7 +207,7 @@ class ConfidenceHead(nn.Module):
 
         Row ``b · S + j`` of every output is sample ``j`` of example ``b``. The pair embedding
         that does not depend on coordinates is computed once; each sample then runs the pair
-        trunk on its own, so memory does not grow with the sample count (docs/FOLD.md §12).
+        trunk on its own, so memory does not grow with the sample count.
 
         Raises:
             ValueError: ``coords.shape[0]`` is not a multiple of the trunk batch ``z.shape[0]``.
@@ -219,7 +218,7 @@ class ConfidenceHead(nn.Module):
             )
         num_samples = coords.shape[0] // z.shape[0]
         with fp32_autocast_off(z.device):  # logits and scores stay fp32 (spec §5.4)
-            base = self.input_embedder(s_inputs, z, relpos, bonds)
+            base = self.input_embedder(s_inputs, z, relpos)
             per_sample = [
                 self._score(
                     base,

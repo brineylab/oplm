@@ -9,15 +9,11 @@ from typing import Any
 import pytest
 import torch
 from torch.nn import functional as F
-from torch.utils.checkpoint import checkpoint
-
-from oplm.fold import trimul as trimul_module
 from oplm.fold.trimul import (
     TriangleMultiplication,
     cueq_available,
     resolve_trimul_path,
     trimul_contract,
-    trimul_mixed,
     trimul_post,
     trimul_pre,
     trimul_reference,
@@ -193,122 +189,17 @@ def _grads(m: TriangleMultiplication, z: torch.Tensor) -> dict[str, torch.Tensor
 
 def test_resolve_path_is_reference_on_cpu_regardless_of_backend() -> None:
     z = torch.randn(1, 4, 4, 32)
-    for backend in ("auto", "fused", "fused_forward_reference_backward", "reference"):
+    for backend in ("auto", "reference"):
         assert resolve_trimul_path(z, needs_grad=True, backend=backend) == "reference"
         assert resolve_trimul_path(z, needs_grad=False, backend=backend) == "reference"
     assert isinstance(cueq_available(), bool)
 
 
-@pytest.mark.parametrize("direction", DIRECTIONS)
-def test_mixed_path_matches_reference_gradients(direction: str) -> None:
-    m = _module(direction)
-    z, mask = _inputs(n=6)
-    z.requires_grad_(True)
-    calls = {"fused": 0}
-
-    def fake_fused(
-        z_: torch.Tensor,
-        direction_: str,
-        mask_: torch.Tensor | None,
-        *weights: torch.Tensor,
-        eps: float,
-    ) -> torch.Tensor:
-        calls["fused"] += 1
-        assert not torch.is_grad_enabled()  # the fused forward never builds a graph
-        return trimul_reference(z_, direction_, mask_, *weights, eps=eps, chunk_size=None)
-
-    out = trimul_mixed(
-        z, direction, mask, *m.kernel_weights(), eps=m.eps, chunk_size=2, fused_fn=fake_fused
-    )
-    out.square().sum().backward()
-    mixed = _grads(m, z)
-    assert calls["fused"] == 1
-
-    m(z, mask).square().sum().backward()
-    reference = _grads(m, z)
-    assert mixed.keys() == reference.keys()
-    for name in reference:
-        torch.testing.assert_close(mixed[name], reference[name], rtol=1e-5, atol=1e-6)
-
-
-def test_mixed_path_under_checkpoint_recomputes_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    m = _module("outgoing")
-    z, mask = _inputs(n=6)
-    z.requires_grad_(True)
-    calls = {"fused": 0, "reference": 0}
-    real_reference = trimul_module.trimul_reference
-
-    def counting_reference(*args: Any, **kwargs: Any) -> torch.Tensor:
-        calls["reference"] += 1
-        return real_reference(*args, **kwargs)
-
-    def fake_fused(
-        z_: torch.Tensor,
-        direction_: str,
-        mask_: torch.Tensor | None,
-        *weights: torch.Tensor,
-        eps: float,
-    ) -> torch.Tensor:
-        calls["fused"] += 1
-        return real_reference(z_, direction_, mask_, *weights, eps=eps, chunk_size=None)
-
-    monkeypatch.setattr(trimul_module, "trimul_reference", counting_reference)
-
-    def block(z_: torch.Tensor) -> torch.Tensor:
-        return trimul_mixed(
-            z_, "outgoing", mask, *m.kernel_weights(), eps=m.eps, chunk_size=2, fused_fn=fake_fused
-        )
-
-    checkpoint(block, z, use_reentrant=False).square().sum().backward()
-    assert calls == {"fused": 2, "reference": 1}  # forward + recompute; one backward pass
-    mixed = _grads(m, z)
-
-    monkeypatch.setattr(trimul_module, "trimul_reference", real_reference)
-    m(z, mask).square().sum().backward()
-    reference = _grads(m, z)
-    for name in reference:
-        torch.testing.assert_close(mixed[name], reference[name], rtol=1e-5, atol=1e-6)
-
-
 def test_module_backend_knob_validates() -> None:
-    with pytest.raises(ValueError, match="backend"):
-        TriangleMultiplication(32, "outgoing", backend="triton")  # type: ignore[arg-type]
+    for bad in ("triton", "fused", "fused_forward_reference_backward"):
+        with pytest.raises(ValueError, match="backend"):
+            TriangleMultiplication(32, "outgoing", backend=bad)  # type: ignore[arg-type]
     assert TriangleMultiplication(32, "outgoing", backend="reference").backend == "reference"
-
-
-def test_mixed_path_replays_autocast_in_backward() -> None:
-    """bf16 pair tensor, fp32 params, autocast on: the recompute must replay the autocast state."""
-    m = _module("outgoing")
-    z, mask = _inputs(n=6)
-    z16 = z.bfloat16().requires_grad_(True)
-
-    def fake_fused(
-        z_: torch.Tensor,
-        direction_: str,
-        mask_: torch.Tensor | None,
-        *weights: torch.Tensor,
-        eps: float,
-    ) -> torch.Tensor:
-        return trimul_reference(z_, direction_, mask_, *weights, eps=eps, chunk_size=None)
-
-    with torch.autocast("cpu", dtype=torch.bfloat16):
-        out = trimul_mixed(
-            z16, "outgoing", mask, *m.kernel_weights(), eps=m.eps, chunk_size=2, fused_fn=fake_fused
-        )
-        loss = out.float().square().sum()
-    loss.backward()  # outside the autocast block, as in a training step
-    mixed = _grads(m, z16)
-
-    z16_ref = z.bfloat16().requires_grad_(True)
-    with torch.autocast("cpu", dtype=torch.bfloat16):
-        ref_loss = m(z16_ref, mask).float().square().sum()
-    ref_loss.backward()
-    reference = _grads(m, z16_ref)
-    assert mixed.keys() == reference.keys()
-    for name in reference:
-        # bf16 accumulation-order noise: measured worst error is 6e-3 of each tensor's max.
-        atol = 2e-2 * reference[name].abs().max().item()
-        torch.testing.assert_close(mixed[name], reference[name], rtol=2e-2, atol=atol)
 
 
 # --- GPU parity (slow; skipped without CUDA + cuEquivariance) ---------------------------
@@ -317,10 +208,6 @@ _requires_cueq = pytest.mark.skipif(
     not (torch.cuda.is_available() and cueq_available()),
     reason="needs CUDA and the `fold` extra (cuequivariance-torch)",
 )
-# Tolerance policy (spec §9): the fused bf16 error against the fp32 reference may be at
-# most 4x the bf16 *reference* error against the same fp32 oracle, plus a small floor. The
-# floor is relative to the fp32 reference's max magnitude for that tensor (not absolute):
-# mean-reduced losses make gradients tiny, and an absolute floor would pass zero gradients.
 _ERR_MULT = 4.0
 _ERR_FLOOR = 1e-2
 
@@ -330,10 +217,10 @@ _ERR_FLOOR = 1e-2
 @pytest.mark.parametrize("width", [128, 256])
 @pytest.mark.parametrize("length", [128, 512, 1024])
 @pytest.mark.parametrize("direction", DIRECTIONS)
-@pytest.mark.parametrize("backend", ["fused", "fused_forward_reference_backward"])
-def test_fused_paths_match_fp32_reference_within_bf16_tolerance(
-    width: int, length: int, direction: str, backend: str
+def test_fused_path_matches_fp32_reference_within_bf16_tolerance(
+    width: int, length: int, direction: str
 ) -> None:
+    backend = "auto"
     torch.manual_seed(0)
     ref32 = TriangleMultiplication(width, direction, backend="reference").cuda()
     z32 = torch.randn(1, length, length, width, device="cuda", requires_grad=True)

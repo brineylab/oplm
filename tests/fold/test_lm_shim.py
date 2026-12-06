@@ -29,8 +29,6 @@ def test_single_to_pair_matches_upstream_transcription() -> None:
     expected = stp.output_fc2(F.gelu(stp.output_fc1(pair)))
     torch.testing.assert_close(stp(x), expected)
     assert stp.output_fc1.weight.shape == (16, 32) and stp.downproject.bias is not None
-    rows, cols = torch.tensor([4, 0]), torch.tensor([1, 3, 2])
-    torch.testing.assert_close(stp(x, rows=rows, cols=cols), expected[:, rows][:, :, cols])
 
 
 def test_shim_mixes_states_with_softmax_weights_and_names() -> None:

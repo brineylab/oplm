@@ -21,16 +21,13 @@ straight pass-through: ``p_in_weight = proj_bundle.weight[:2D]``,
 from __future__ import annotations
 
 from importlib import import_module
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch import nn
-from torch.autograd.function import once_differentiable
 from torch.nn import functional as F
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from torch import Tensor
 
 __all__ = [
@@ -43,7 +40,6 @@ __all__ = [
     "fused_trimul",
     "resolve_trimul_path",
     "trimul_contract",
-    "trimul_mixed",
     "trimul_post",
     "trimul_pre",
     "trimul_reference",
@@ -53,14 +49,9 @@ Direction = Literal["outgoing", "incoming"]
 TRIMUL_EPS = 1e-5
 _EINSUM: dict[str, str] = {"outgoing": "bikd,bjkd->bijd", "incoming": "bkid,bkjd->bijd"}
 
-Backend = Literal["auto", "fused", "fused_forward_reference_backward", "reference"]
-TriMulPath = Literal["fused_autograd", "fused_forward_reference_backward", "reference"]
-_VALID_BACKENDS: tuple[str, ...] = (
-    "auto",
-    "fused",
-    "fused_forward_reference_backward",
-    "reference",
-)
+Backend = Literal["auto", "reference"]
+TriMulPath = Literal["fused_autograd", "reference"]
+_VALID_BACKENDS: tuple[str, ...] = ("auto", "reference")
 _FUSED_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 try:
@@ -74,24 +65,13 @@ def cueq_available() -> bool:
     return _cueq_trimul is not None
 
 
-def resolve_trimul_path(z: Tensor, *, needs_grad: bool, backend: Backend) -> TriMulPath:
-    """Pick the execution path for one call (design §5.2).
-
-    ``"reference"`` whenever cuEquivariance is absent, ``z`` is not on CUDA, the width is
-    not a multiple of 32, the dtype is unsupported, or the backend says so. Otherwise a
-    call with no gradient requirement uses the fused forward directly; a gradient call
-    uses the library's autograd unless ``backend`` selects the mixed path. ``"auto"``
-    trusts the library's autograd until ``oplm fold bench-kernels`` says otherwise --
-    the recorded choice then goes into the stage config.
-    """
+def resolve_trimul_path(z: Tensor, *, needs_grad: bool = False, backend: Backend) -> TriMulPath:
+    """Pick the execution path for one call: cuEquivariance on CUDA when ``auto``, else reference."""
+    del needs_grad
     if backend == "reference" or not cueq_available() or not z.is_cuda:
         return "reference"
     if z.shape[-1] % 32 or z.dtype not in _FUSED_DTYPES:
         return "reference"
-    if not needs_grad or backend == "fused":
-        return "fused_autograd"
-    if backend == "fused_forward_reference_backward":
-        return "fused_forward_reference_backward"
     return "fused_autograd"
 
 
@@ -124,84 +104,6 @@ def fused_trimul(
         p_out_weight=p_out_weight,
         g_out_weight=g_out_weight,
         eps=eps,
-    )
-
-
-class _FusedForwardReferenceBackward(torch.autograd.Function):
-    """Fused inference kernel forward; the staged reference recomputed in backward.
-
-    One recomputation boundary: the forward saves only its inputs (pair block, mask,
-    weights -- what an activation checkpoint saves anyway); the backward rebuilds the
-    staged reference graph under ``enable_grad`` and backpropagates through it, so
-    reference activations exist only inside the backward call. Composes with
-    ``torch.utils.checkpoint``: the outer checkpoint re-runs the cheap fused forward,
-    then this backward runs the reference exactly once. Autograd runs ``backward`` outside
-    the forward's autocast context, so the forward's autocast state is recorded and
-    replayed around the recompute (same as ``torch.utils.checkpoint``).
-    """
-
-    @staticmethod
-    def forward(
-        ctx: Any,
-        z: Tensor,
-        mask: Tensor | None,
-        direction: Direction,
-        eps: float,
-        chunk_size: int | None,
-        fused_fn: Callable[..., Tensor],
-        *weights: Tensor,
-    ) -> Tensor:
-        ctx.direction, ctx.eps, ctx.chunk_size = direction, eps, chunk_size
-        ctx.mask = mask  # not differentiated; may be None
-        ctx.device_type = z.device.type
-        ctx.autocast_enabled = torch.is_autocast_enabled(ctx.device_type)
-        ctx.autocast_dtype = torch.get_autocast_dtype(ctx.device_type)
-        ctx.save_for_backward(z, *weights)
-        with torch.no_grad():
-            return fused_fn(z, direction, mask, *weights, eps=eps)
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx: Any, grad_out: Tensor) -> tuple[Tensor | None, ...]:
-        z, *weights = ctx.saved_tensors
-        needs = ctx.needs_input_grad
-        with (
-            torch.enable_grad(),
-            torch.autocast(
-                device_type=ctx.device_type, dtype=ctx.autocast_dtype, enabled=ctx.autocast_enabled
-            ),
-        ):
-            z_live = z.detach().requires_grad_(needs[0])
-            weights_live = [
-                w.detach().requires_grad_(need) for w, need in zip(weights, needs[6:], strict=True)
-            ]
-            out = trimul_reference(
-                z_live,
-                ctx.direction,
-                ctx.mask,
-                *weights_live,
-                eps=ctx.eps,
-                chunk_size=ctx.chunk_size,
-            )
-            inputs = [t for t in (z_live, *weights_live) if t.requires_grad]
-            grads = iter(torch.autograd.grad(out, inputs, grad_out, allow_unused=True))
-        dz = next(grads) if z_live.requires_grad else None
-        dweights = [next(grads) if w.requires_grad else None for w in weights_live]
-        return (dz, None, None, None, None, None, *dweights)
-
-
-def trimul_mixed(
-    z: Tensor,
-    direction: Direction,
-    mask: Tensor | None,
-    *weights: Tensor,
-    eps: float = TRIMUL_EPS,
-    chunk_size: int | None = 64,
-    fused_fn: Callable[..., Tensor] = fused_trimul,
-) -> Tensor:
-    """Fused forward, reference backward. ``fused_fn`` is injectable so CPU tests can drive it."""
-    return _FusedForwardReferenceBackward.apply(
-        z, mask, direction, eps, chunk_size, fused_fn, *weights
     )
 
 
@@ -370,16 +272,9 @@ class TriangleMultiplication(nn.Module):
 
     def forward(self, z: Tensor, mask: Tensor | None = None) -> Tensor:
         weights = self.kernel_weights()
-        needs_grad = torch.is_grad_enabled() and (
-            z.requires_grad or any(w.requires_grad for w in weights)
-        )
-        path = resolve_trimul_path(z, needs_grad=needs_grad, backend=self.backend)
+        path = resolve_trimul_path(z, backend=self.backend)
         if path == "reference":
             return trimul_reference(
                 z, self.direction, mask, *weights, eps=self.eps, chunk_size=self.chunk_size
             )
-        if path == "fused_autograd":
-            return fused_trimul(z, self.direction, mask, *weights, eps=self.eps)
-        return trimul_mixed(
-            z, self.direction, mask, *weights, eps=self.eps, chunk_size=self.chunk_size
-        )
+        return fused_trimul(z, self.direction, mask, *weights, eps=self.eps)

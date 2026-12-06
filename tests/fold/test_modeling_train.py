@@ -139,8 +139,9 @@ def test_training_forward_with_no_resolved_atoms_is_finite(batch: FoldBatch) -> 
     targets = type(targets)(
         coords=targets.coords,
         resolved=torch.zeros_like(targets.resolved),
-        bfactor=targets.bfactor,
+        plddt=targets.plddt,
         frame_atom_idx=targets.frame_atom_idx,
+        is_distillation=targets.is_distillation,
     )
     out = model(batch.features, targets=targets, train=_SETTINGS)
     assert torch.isfinite(out.loss)
@@ -170,9 +171,11 @@ def test_train_mode_draws_loops_and_eval_uses_the_config(batch: FoldBatch) -> No
     out = model(batch.features, targets=batch.targets, train=_SETTINGS)
     assert out.metrics["loops"] == 2.0
     model.eval()
+    calls: list[int] = []
+    model.folding_trunk.register_forward_hook(lambda *_: calls.append(1))
     with torch.no_grad():
-        inference = model(batch.features, return_intermediates=True)
-    assert len(inference.intermediates["states"]) == model.config.inference_num_loops
+        model(batch.features)
+    assert len(calls) == model.config.inference_num_loops
 
 
 def test_distogram_logits_and_loss_stay_fp32_under_an_outer_bf16_autocast(

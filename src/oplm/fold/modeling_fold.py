@@ -131,7 +131,6 @@ class FoldOutput:
     confidence: ConfidenceOutput
     s_inputs: Tensor  # (B, L, single_inputs_width)
     pair: Tensor  # (B, L, L, pair) fp32 final pair (after readout + coda)
-    intermediates: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -173,13 +172,10 @@ def load_frozen_lm(
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
 ) -> nn.Module:
-    """Load a frozen encoder: ``esmc:<name>`` loads the frozen ESM-C adapter; OPLM paths and Hub ids
-    load the bare encoder; the ``<repo>#esmc`` form raises.
+    """Load a frozen encoder: ``esmc:<name>`` loads the frozen ESM-C adapter; OPLM paths and Hub
+    ids load the bare encoder.
 
     Raises:
-        ValueError: ``name_or_path`` has the ``<repo>#esmc`` form written by
-            ``fold_config_from_upstream``: the head was trained against the ESMC bundled in
-            that repo, which is not an OPLM; pass ``lm_hidden_states`` to ``forward`` instead.
         ImportError: ``name_or_path`` has the ``esmc:`` prefix but the ``esm`` package is
             missing (install ``oplm[esmc]`` on Python >= 3.12).
     """
@@ -188,11 +184,6 @@ def load_frozen_lm(
         from oplm.fold.esmc import load_esmc
 
         return load_esmc(esmc_name, revision=revision, device=device, dtype=dtype)
-    if str(name_or_path).endswith("#esmc"):
-        raise ValueError(
-            f"{name_or_path!r} names a language model bundled in an upstream checkpoint, not an "
-            "OPLM; run the head with precomputed lm_hidden_states (see docs/FOLD.md §7)"
-        )
     lm = OplmModel.from_pretrained(str(name_or_path), revision=revision)
     if dtype is not None:
         lm = lm.to(dtype)
@@ -293,8 +284,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
     ) -> Any:
         """Load the head, then attach ``lm`` or resolve the LM from the config (override wins).
 
-        No LM is attached when neither is given and ``config.lm_name_or_path`` is unset or has
-        the ``<repo>#esmc`` form (a head trained against upstream's bundled ESMC); call
+        No LM is attached when neither is given and ``config.lm_name_or_path`` is unset; call
         :meth:`attach_lm` or pass ``lm_hidden_states`` to ``forward``. An auto-resolved LM goes
         to the head's device, in bf16 when that is CUDA; an ``lm`` passed in keeps the caller's
         device and dtype.
@@ -302,8 +292,6 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         result = super().from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
         model = result[0] if isinstance(result, tuple) else result
         source = lm_name_or_path or model.config.lm_name_or_path
-        if lm_name_or_path is None and str(source).endswith("#esmc"):
-            source = None  # not an OPLM: run the head with precomputed lm_hidden_states
         if lm is not None:
             model.attach_lm(lm)
         elif source is not None:
@@ -330,9 +318,8 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         num_steps: int | None = None,
         z0: Tensor | None = None,
         generator: torch.Generator | None = None,
-        return_intermediates: bool = False,
     ) -> FoldOutput | FoldTrainOutput:
-        """Predict a structure, or with ``targets`` run the training branch (spec §6.1).
+        """Predict a structure, or with ``targets`` run the training branch.
 
         Args:
             features: Output of :func:`oplm.fold.featurize` or a collated batch.
@@ -350,8 +337,6 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             z0: Initial pair state; drawn from ``generator`` when ``None``.
             generator: RNG for the initial state and the samplers (deterministic when set);
                 must live on the model's device (a CPU generator fails with CUDA tensors).
-            return_intermediates: Also return the stage tensors used by the parity tests;
-                ignored when ``targets`` is given.
 
         Raises:
             RuntimeError: No LM is attached and ``lm_hidden_states`` is ``None``.
@@ -393,9 +378,6 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             if z0 is None:
                 z0 = self.parcae.init_state(emb.z_init, generator=generator)
             drop = cfg.pair_dropout if self.training else 0.0
-            # Only intermediates read these after their stage; drop the rest (docs/FOLD.md §12).
-            kept_lm_z = lm_z if return_intermediates else None
-            kept_z0 = z0 if return_intermediates else None
             if drop == 0 and not torch.is_grad_enabled():
                 # Loop-invariant without dropout or gradients: encode once and free the LM pair.
                 inject = _constant(
@@ -408,14 +390,13 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     lm_t = F.dropout(lm_z, drop, training=True) if drop > 0 else lm_z
                     return emb.z_init + self.lm_encoder(lm_t.to(emb.z_init.dtype), pair_mask)
 
-            z, states = self.parcae.run(
+            z = self.parcae.run(
                 self.folding_trunk,
                 inject,
                 z0=z0.to(emb.z_init.dtype),
                 pair_mask=pair_mask,
                 num_loops=loops,
                 grad_loops=cfg.recurrence_grad_loops if self.training else None,
-                return_states=return_intermediates,
             )
             del inject, z0  # the injection and the initial state are not read again
             z = self.parcae.readout(z, pair_mask)
@@ -440,13 +421,11 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             num_samples=samples,
         )
         coords = self.structure_head.sample(inp, num_steps=num_steps, generator=generator)
-        conditioned_pair = inp.z if return_intermediates else None
         del inp  # the fp32 conditioning pair is not needed by the confidence head
         confidence = self.confidence_head(
             s_inputs=emb.s_inputs,
             z=z,
             relpos=emb.relpos,
-            bonds=emb.bonds,
             coords=coords,
             distogram_atom_idx=f.distogram_atom_idx,
             token_mask=f.token_mask,
@@ -454,26 +433,12 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             atom_mask=f.atom_mask,
             asym_id=f.asym_id,
         )
-        intermediates = None
-        if return_intermediates:
-            intermediates = {
-                "s_inputs": emb.s_inputs,
-                "z_init": emb.z_init,
-                "relpos": emb.relpos,
-                "bonds": emb.bonds,
-                "lm_z": kept_lm_z,
-                "z0": kept_z0,
-                "states": states,
-                "pair": z,
-                "conditioned_pair": conditioned_pair,
-            }
         return FoldOutput(
             distogram_logits=distogram_logits,
             coords=coords,
             confidence=confidence,
             s_inputs=emb.s_inputs,
             pair=z,
-            intermediates=intermediates,
         )
 
     def _train_branch(
@@ -564,7 +529,6 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 s_inputs=emb.s_inputs.detach(),
                 z=z.detach(),
                 relpos=emb.relpos.detach(),
-                bonds=emb.bonds.detach(),
                 coords=rollout,
                 distogram_atom_idx=f.distogram_atom_idx,
                 token_mask=f.token_mask,

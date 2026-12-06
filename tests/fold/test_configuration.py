@@ -11,7 +11,8 @@ def test_defaults_match_the_released_fast_checkpoint() -> None:
     cfg = FoldConfig()
     assert (cfg.pair_width, cfg.token_width, cfg.atom_width) == (256, 768, 128)
     assert cfg.inputs_token_width == 384
-    assert cfg.single_inputs_width == 451
+    assert cfg.single_inputs_width == 417
+    assert cfg.max_atoms_per_token == 14
     assert cfg.atom_feature_dim == 389
     assert cfg.relpos_feature_dim == 139
     assert (cfg.trunk_blocks, cfg.lm_encoder_blocks, cfg.coda_blocks) == (24, 4, 2)
@@ -40,6 +41,8 @@ def test_defaults_match_the_released_fast_checkpoint() -> None:
         ("inference_num_loops", 0, "inference_num_loops"),
         ("lm_num_hidden_states", 0, "lm_num_hidden_states"),
         ("trimul_backend", "triton", "trimul_backend"),
+        ("trimul_backend", "fused", "trimul_backend"),
+        ("trimul_backend", "fused_forward_reference_backward", "trimul_backend"),
         ("attention_backend", "sdpa", "attention_backend"),
         ("confidence_min_dist", 60.0, "confidence_min_dist"),
         ("distogram_max_dist", 1.0, "distogram_min_dist"),

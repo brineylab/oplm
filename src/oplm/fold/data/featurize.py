@@ -23,11 +23,9 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from oplm.fold.data.ccd import (
-    MOL_TYPE_PROTEIN,
     PROTEIN_1TO3,
     PROTEIN_RES_TYPES,
     RES_TYPE_TO_CODE,
-    UNK_RES_TYPE,
     ReferenceConformers,
     encode_atom_name,
 )
@@ -84,10 +82,8 @@ class FoldFeatures:
     asym_id: Tensor
     entity_id: Tensor
     sym_id: Tensor
-    mol_type: Tensor
     res_type: Tensor
     token_mask: Tensor  # bool
-    token_bonds: Tensor  # (B, L, L, 1) float
     distogram_atom_idx: Tensor  # (B, L) flat atom index of the representative atom
     ref_pos: Tensor  # (B, A, 3)
     ref_element: Tensor  # (B, A) atomic number, 0 = pad
@@ -227,14 +223,6 @@ def _assemble(lists: _Lists, *, pad_tokens_to: int | None, atom_pad_multiple: in
         t[0, :n_tokens] = torch.tensor(values, dtype=dtype)
         return t
 
-    token_bonds = torch.zeros(1, L, L, 1)
-    for i in range(n_tokens):  # the upstream unknown-residue bond quirk (same-chain neighbours)
-        if lists.tok_res_type[i] != UNK_RES_TYPE:
-            continue
-        for j in (i - 1, i + 1):
-            if 0 <= j < n_tokens and lists.tok_asym[j] == lists.tok_asym[i]:
-                token_bonds[0, i, j, 0] = token_bonds[0, j, i, 0] = 1.0
-
     T = max(len(r) for r in lists.lm_rows)
     lm_ids = torch.full((len(lists.lm_rows), T), _PAD, dtype=torch.long)
     lm_mask = torch.zeros(len(lists.lm_rows), T, dtype=torch.long)
@@ -261,10 +249,8 @@ def _assemble(lists: _Lists, *, pad_tokens_to: int | None, atom_pad_multiple: in
         asym_id=tok(lists.tok_asym),
         entity_id=tok(lists.tok_entity),
         sym_id=tok(lists.tok_sym),
-        mol_type=tok([MOL_TYPE_PROTEIN] * n_tokens),
         res_type=tok(lists.tok_res_type),
         token_mask=token_mask,
-        token_bonds=token_bonds,
         distogram_atom_idx=tok(lists.tok_rep_atom),
         ref_pos=atoms(lists.atom_pos, torch.float32, (3,)),
         ref_element=atoms(lists.atom_elem, torch.long),
