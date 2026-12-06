@@ -170,7 +170,8 @@ def pair_biased_attention(
         q: Queries ``(B, H, N, d)``.
         k: Keys ``(B, H, N, d)``.
         v: Values ``(B, H, N, d)``.
-        bias: Additive pair bias ``(B, H, N, N)`` (any float dtype; read inside the kernel).
+        bias: Additive pair bias ``(B_bias, H, N, N)`` where ``B_bias`` equals or divides ``B``
+            (any float dtype; broadcast across samples without copying).
         key_mask: ``(B, N)`` bool, True for valid keys; ``None`` means all valid. A batch
             row with no valid key returns zeros.
         backend: ``"auto"``, ``"dense"`` or ``"flex"``.
@@ -181,9 +182,22 @@ def pair_biased_attention(
     Returns:
         ``(B, H, N, d)`` in ``v``'s dtype.
     """
+    b_q = q.shape[0]
+    b_bias = bias.shape[0]
+    if b_bias != b_q and (b_bias < 1 or b_q % b_bias != 0):
+        raise ValueError(f"bias batch size {b_bias} must equal or divide query batch size {b_q}")
+    samples = b_q // b_bias
+
     if resolve_attention_backend(q, backend) == "dense":
         scale = q.shape[-1] ** -0.5
-        logits = torch.matmul(q.float(), k.float().transpose(-1, -2)) * scale + bias.float()
+        logits = torch.matmul(q.float(), k.float().transpose(-1, -2)) * scale
+        if samples == 1:
+            logits = logits + bias.float()
+        else:
+            b_h, n_q, n_k = q.shape[1], q.shape[2], k.shape[2]
+            logits = (logits.view(b_bias, samples, b_h, n_q, n_k) + bias[:, None].float()).view(
+                b_q, b_h, n_q, n_k
+            )
         if key_mask is not None:
             logits = logits.masked_fill(~key_mask[:, None, None, :], torch.finfo(logits.dtype).min)
         attn = torch.softmax(logits, dim=-1)
@@ -193,9 +207,15 @@ def pair_biased_attention(
         return torch.matmul(attn.to(v.dtype), v)
 
     n_q = q.shape[2]
+    if samples == 1:
 
-    def score_mod(score: Tensor, b: Tensor, h: Tensor, qi: Tensor, ki: Tensor) -> Tensor:
-        return score + bias[b, h, qi, ki]
+        def score_mod(score: Tensor, b: Tensor, h: Tensor, qi: Tensor, ki: Tensor) -> Tensor:
+            return score + bias[b, h, qi, ki].to(score.dtype)
+
+    else:
+
+        def score_mod(score: Tensor, b: Tensor, h: Tensor, qi: Tensor, ki: Tensor) -> Tensor:
+            return score + bias[b // samples, h, qi, ki].to(score.dtype)
 
     if block_mask is None and key_mask is not None:
         block_mask = pair_bias_block_mask(key_mask, n_q)

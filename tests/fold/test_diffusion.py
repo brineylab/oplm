@@ -320,8 +320,15 @@ def test_prepare_ignores_outer_autocast() -> None:
     cfg = tiny_fold_config()
     _, plain, _ = _head_and_inputs(cfg, num_samples=2)
     _, autocast, _ = _head_and_inputs(cfg, num_samples=2, prepare_autocast=True)
-    assert autocast.z.dtype == autocast.c.dtype == torch.float32
-    torch.testing.assert_close(autocast.z, plain.z, rtol=0, atol=1e-6)
+    assert autocast.pair_biases.dtype == autocast.c.dtype == torch.float32
+    assert autocast.pair_biases.shape == (
+        cfg.diffusion_blocks,
+        1,
+        cfg.diffusion_heads,
+        8,
+        8,
+    )
+    torch.testing.assert_close(autocast.pair_biases, plain.pair_biases, rtol=0, atol=1e-6)
     torch.testing.assert_close(autocast.c, plain.c, rtol=0, atol=1e-6)
 
 
@@ -366,10 +373,18 @@ def test_expand_matches_prepare_with_num_samples() -> None:
         base = head.prepare(**kwargs, num_samples=1)
         three = head.expand(base, 3)
         direct = head.prepare(**kwargs, num_samples=3)
-    assert three.s_inputs.shape[0] == 3 and three.c.shape[0] == 3 and three.z.shape[0] == 1
+    assert three.s_inputs.shape[0] == 3 and three.c.shape[0] == 3
+    assert three.pair_biases.shape == (
+        cfg.diffusion_blocks,
+        1,
+        cfg.diffusion_heads,
+        f.num_tokens,
+        f.num_tokens,
+    )
+    assert three.pair_biases is base.pair_biases
     torch.testing.assert_close(three.atom_mask, base.atom_mask.repeat_interleave(3, 0))
     torch.testing.assert_close(three.c, direct.c)
-    torch.testing.assert_close(three.z, direct.z)
+    torch.testing.assert_close(three.pair_biases, direct.pair_biases)
     assert head.expand(base, 1) is base
 
 
@@ -409,3 +424,42 @@ def test_mask_unresolved_coords_removes_crystallographic_origin_leak() -> None:
     torch.testing.assert_close(aug_shifted[0], aug_base[0], atol=1e-4, rtol=0)
     # All-unresolved row produces finite zeros instead of NaN.
     assert torch.equal(aug_base[1], torch.zeros(5, 3))
+
+
+def test_project_pair_biases_row_chunking_and_reuse_in_denoise_and_sample() -> None:
+    from oplm.fold.diffusion import DiffusionTransformer
+
+    torch.manual_seed(0)
+    whole = DiffusionTransformer(tiny_fold_config(inference_chunk_size=None)).eval()
+    chunked = DiffusionTransformer(tiny_fold_config(inference_chunk_size=3)).eval()
+    chunked.load_state_dict(whole.state_dict())
+    z = torch.randn(2, 7, 7, 32)
+    with torch.no_grad():
+        pb_whole = whole.project_pair_biases(z)
+        pb_chunked = chunked.project_pair_biases(z)
+    assert pb_whole.shape == (len(whole.layers), 2, 4, 7, 7)
+    torch.testing.assert_close(pb_chunked, pb_whole, rtol=1e-6, atol=1e-6)
+
+    # Once prepared, denoise and sample reuse precomputed pair_biases and never call pair_bias_proj.
+    cfg = tiny_fold_config()
+    head, inp, f = _head_and_inputs(cfg, num_samples=2)
+    assert not hasattr(inp, "z")
+    calls = 0
+
+    def _count(*_args: object, **_kwargs: object) -> None:
+        nonlocal calls
+        calls += 1
+
+    handles = [
+        layer.pair_bias_proj.register_forward_hook(_count)
+        for layer in head.token_transformer.layers
+    ]
+    try:
+        with torch.no_grad():
+            x = torch.randn(2, f.num_atoms, 3)
+            head.denoise(x, torch.full((2,), 10.0), inp)
+            head.sample(inp, num_steps=2, generator=torch.Generator().manual_seed(0))
+    finally:
+        for handle in handles:
+            handle.remove()
+    assert calls == 0
