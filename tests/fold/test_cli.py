@@ -284,3 +284,20 @@ def test_compare_cli_prints_the_paired_difference(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     out = json.loads(result.output)
     assert out["n"] == 3.0 and out["mean_diff"] == pytest.approx(0.1)
+
+
+def test_training_memory_sweep_script_help() -> None:
+    import subprocess
+    import sys
+
+    script = Path("docs/fold/training_memory_sweep.py")
+    assert script.is_file(), f"missing {script}"
+    proc = subprocess.run(
+        [sys.executable, str(script), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    for flag in ("--out", "--crops", "--batch-size", "--diffusion-microbatch", "--widths"):
+        assert flag in proc.stdout, flag
