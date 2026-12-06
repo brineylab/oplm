@@ -143,7 +143,11 @@ def collate_examples(
         **{
             fld.name: torch.cat(
                 [
-                    _pad(getattr(ex.targets, fld.name), 1, L if fld.name == "frame_atom_idx" else A)
+                    getattr(ex.targets, fld.name)
+                    if fld.name == "is_distillation"
+                    else _pad(
+                        getattr(ex.targets, fld.name), 1, L if fld.name == "frame_atom_idx" else A
+                    )
                     for ex in examples
                 ],
                 dim=0,

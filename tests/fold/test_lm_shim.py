@@ -8,7 +8,7 @@ from torch.nn import functional as F
 
 from oplm.fold.configuration_fold import FoldConfig
 from oplm.fold.data.collate import collate_examples
-from oplm.fold.data.featurize import ChainSpec, FoldExample, FoldTargets, featurize
+from oplm.fold.data.featurize import ChainSpec, FoldExample, featurize
 from oplm.fold.lm_shim import (
     LanguageModelShim,
     SingleToPair,
@@ -17,7 +17,7 @@ from oplm.fold.lm_shim import (
     mask_lm_inputs,
 )
 from oplm.model.tokenization_oplm import VOCAB
-from tests.fold.helpers import tiny_lm
+from tests.fold.helpers import dummy_targets, tiny_lm
 
 
 def test_single_to_pair_matches_upstream_transcription() -> None:
@@ -92,22 +92,12 @@ def test_state_count_follows_the_executed_depth() -> None:
     assert lm_state_count(tiny_lm(num_loops=2)) == 5  # 2 layers x 2 loops + embedding
 
 
-def _targets(features) -> FoldTargets:
-    L, A = features.num_tokens, features.num_atoms
-    return FoldTargets(
-        coords=torch.zeros(1, A, 3),
-        resolved=torch.zeros(1, A, dtype=torch.bool),
-        bfactor=torch.zeros(1, A),
-        frame_atom_idx=torch.zeros(1, L, 3, dtype=torch.long),
-    )
-
-
 def test_frozen_lm_states_gather_a_batch_like_single_examples() -> None:
     lm = tiny_lm()
     a = featurize([ChainSpec("MKVLA", "A")])
     b = featurize([ChainSpec("GGS", "B"), ChainSpec("WW", "C")])
     batch = collate_examples(
-        [FoldExample("a", a, _targets(a)), FoldExample("b", b, _targets(b))], crop_size=8
+        [FoldExample("a", a, dummy_targets(a)), FoldExample("b", b, dummy_targets(b))], crop_size=8
     )
     states = frozen_lm_hidden_states(lm, batch.features)
     assert states.shape == (2, 8, 3, 32)

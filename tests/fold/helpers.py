@@ -85,8 +85,9 @@ def dummy_targets(features: FoldFeatures) -> FoldTargets:
     return FoldTargets(
         coords=torch.zeros(1, A, 3),
         resolved=torch.zeros(1, A, dtype=torch.bool),
-        bfactor=torch.zeros(1, A),
+        plddt=torch.zeros(1, A),
         frame_atom_idx=torch.zeros(1, L, 3, dtype=torch.long),
+        is_distillation=torch.zeros(1, dtype=torch.bool),
     )
 
 
