@@ -234,12 +234,12 @@ def smooth_lddt(
         raise ValueError(f"tile must be >= 1; got {tile!r}")
     with fp32_autocast_off(pred.device):
         out = []
-        zero_hook = 0.0 * pred[:, :1].sum(dim=(1, 2))
+        zero_hook = pred[:, :0].sum(dim=(1, 2)).float()
         for n in range(pred.shape[0]):
             idx = mask[n].nonzero(as_tuple=True)[0]
             k = idx.numel()
             if k < 2:
-                out.append(pred.new_zeros(()) + zero_hook[n])
+                out.append(pred.new_zeros((), dtype=torch.float32) + zero_hook[n])
                 continue
             t_c = target[n, idx].float()
             with torch.no_grad():
@@ -263,7 +263,7 @@ def smooth_lddt(
                 jj = torch.cat(jj_chunks) if jj_chunks else None
                 d_true = torch.cat(d_true_chunks) if d_true_chunks else None
             if ii is None or jj is None or d_true is None:
-                out.append(pred.new_ones(()) + zero_hook[n])
+                out.append(pred.new_ones((), dtype=torch.float32) + zero_hook[n])
                 continue
             p_c = pred[n, idx].float()
             d_pred = torch.sqrt(((p_c[ii] - p_c[jj]) ** 2).sum(-1) + 1e-8)
@@ -365,7 +365,7 @@ def plddt_loss(
             pred.shape[0], target, resolved, atom_mask, token_mask, rep_atom_idx
         )
         bins = float(logits.shape[-1])
-        zero_hook = 0.0 * logits.sum(dim=(1, 2))
+        zero_hook = logits[:, :0].sum(dim=(1, 2)).float()
         out = []
         for n in range(pred.shape[0]):
             with torch.no_grad():
@@ -398,7 +398,7 @@ def plddt_loss(
                         )
                         sup_atoms = active_atoms[sup]
             if sup_atoms is None or lddt is None:
-                out.append(logits.new_zeros(()) + zero_hook[n])
+                out.append(logits.new_zeros((), dtype=torch.float32) + zero_hook[n])
                 continue
             ce = _binned_cross_entropy(logits[n, sup_atoms], lddt, bins)
             out.append(ce.mean())
