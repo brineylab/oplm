@@ -231,6 +231,7 @@ class Recurrence(nn.Module):
         self.out_proj = nn.Linear(width, width, bias=False)
         self.out_proj._init_identity = True  # ty: ignore[unresolved-attribute]  # read by _init_weights
         self.output_stack = PairStack(coda_blocks, width, **block_kwargs)
+        self.gradient_checkpointing = False
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -295,10 +296,23 @@ class Recurrence(nn.Module):
         a = a.to(z0.dtype).view(1, 1, 1, -1)
         b_mat = b_mat.to(z0.dtype)
         no_grad_loops = 0 if grad_loops is None else max(num_loops - grad_loops, 0)
+        use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
         z = z0
         for t in range(num_loops):
-            ctx = torch.no_grad() if t < no_grad_loops else contextlib.nullcontext()
-            with ctx:
+            if t < no_grad_loops:
+                with torch.no_grad():
+                    z = a * z + F.linear(self.input_norm(inject(t)).to(z.dtype), b_mat)
+                    z = trunk(z, pair_mask)
+            elif use_ckpt:
+
+                def _step(z_prev: Tensor, a_in: Tensor, b_in: Tensor, loop_idx: int = t) -> Tensor:
+                    z_next = a_in * z_prev + F.linear(
+                        self.input_norm(inject(loop_idx)).to(z_prev.dtype), b_in
+                    )
+                    return trunk(z_next, pair_mask)
+
+                z = checkpoint(_step, z, a, b_mat, use_reentrant=False)
+            else:
                 # one expression: the fp32 normalized injection is freed before the trunk runs
                 z = a * z + F.linear(self.input_norm(inject(t)).to(z.dtype), b_mat)
                 z = trunk(z, pair_mask)

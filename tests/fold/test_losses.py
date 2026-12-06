@@ -460,3 +460,99 @@ def test_resolve_symmetric_atoms_couples_phe_ring_and_skips_partial_resolved_asp
         f.atom_mask[:1],
     )
     assert torch.equal(sym_asp, target)
+
+
+def test_smooth_lddt_sparse_tiling_matches_dense_and_handles_edge_cases(
+    batch: FoldBatch,
+) -> None:
+    pred_base = _pred(batch, noise=0.8)
+    target = batch.targets.coords
+    mask = batch.targets.resolved
+
+    # Explicit dense reference formula (forward + backward on pred).
+    p_ref = pred_base.detach().clone().requires_grad_(True)
+    ref_vals = []
+    for n in range(p_ref.shape[0]):
+        idx = mask[n].nonzero(as_tuple=True)[0]
+        d_true = pair_distances(target[n, idx].float())
+        d_pred = pair_distances(p_ref[n, idx].float())
+        pair = (d_true < 15.0) & ~torch.eye(idx.numel(), dtype=torch.bool)
+        diff = (d_true - d_pred).abs()
+        eps = sum(torch.sigmoid(t - diff) for t in (0.5, 1.0, 2.0, 4.0)) / 4.0
+        ref_vals.append(1.0 - (eps * pair).sum() / (pair.sum() + 1e-5))
+    ref = torch.stack(ref_vals)
+    ref.sum().backward()
+
+    p_got = pred_base.detach().clone().requires_grad_(True)
+    got = smooth_lddt(p_got, target, mask, tile=17)
+    torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
+    got.sum().backward()
+    assert p_got.grad is not None and p_ref.grad is not None
+    torch.testing.assert_close(p_got.grad, p_ref.grad, rtol=1e-5, atol=1e-5)
+
+    # Edge cases: row 0 has 1 masked atom (< 2 -> 0.0), row 1 has 3 atoms 100 Å apart (-> 1.0).
+    p_edge = torch.tensor(
+        [
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [200.0, 0.0, 0.0]],
+        ],
+        requires_grad=True,
+    )
+    t_edge = p_edge.detach().clone()
+    m_edge = torch.tensor([[True, False, False], [True, True, True]])
+    edge_loss = smooth_lddt(p_edge, t_edge, m_edge, tile=2)
+    torch.testing.assert_close(edge_loss, torch.tensor([0.0, 1.0]))
+    edge_loss.sum().backward()
+    assert p_edge.grad is not None and torch.isfinite(p_edge.grad).all()
+    assert torch.equal(p_edge.grad, torch.zeros_like(p_edge))
+
+
+def test_plddt_loss_compacted_matches_dense_grads_and_empty_neighbors(
+    batch: FoldBatch,
+) -> None:
+    f, t = batch.features, batch.targets
+    pred = _pred(batch, noise=1.0)
+    torch.manual_seed(7)
+    logits_base = torch.randn(2, f.num_atoms, 10)
+    l_got = logits_base.clone().requires_grad_(True)
+    ours = plddt_loss(
+        l_got, pred, t.coords, t.resolved, f.atom_mask, f.token_mask, t.frame_atom_idx[..., 1]
+    )
+    ours.sum().backward()
+
+    # Uncompacted dense reference for gradient parity.
+    l_ref = logits_base.clone().requires_grad_(True)
+    rep_idx = t.frame_atom_idx[..., 1]
+    t_reps = torch.gather(t.coords.float(), 1, rep_idx[..., None].expand(-1, -1, 3))
+    p_reps = torch.gather(pred.float(), 1, rep_idx[..., None].expand(-1, -1, 3))
+    rep_ok = torch.gather(t.resolved, 1, rep_idx) & f.token_mask
+    d_true = torch.sqrt(((t.coords.float()[:, :, None] - t_reps[:, None]) ** 2).sum(-1) + 1e-8)
+    d_pred = torch.sqrt(((pred.float()[:, :, None] - p_reps[:, None]) ** 2).sum(-1) + 1e-8)
+    own = rep_idx[:, None, :] == torch.arange(pred.shape[1])[None, :, None]
+    scored = t.resolved[:, :, None] & rep_ok[:, None, :] & ~own & (d_true < 15.0)
+    l1 = (d_true - d_pred).abs()
+    score = sum((l1 < th).float() for th in (0.5, 1.0, 2.0, 4.0)) / 4.0
+    n_scored = scored.float().sum(-1)
+    lddt = (1e-10 + (score * scored).sum(-1)) * (1.0 / (1e-10 + n_scored))
+    target_bin = torch.floor(lddt * 10.0).long().clamp(0, 9)
+    ce = F.cross_entropy(l_ref.reshape(-1, 10), target_bin.reshape(-1), reduction="none").reshape(
+        2, -1
+    )
+    sup = (t.resolved & f.atom_mask & (n_scored > 0)).float()
+    ref = (ce * sup).sum(-1) / sup.sum(-1).clamp(min=1.0)
+    ref.sum().backward()
+
+    torch.testing.assert_close(ours, ref, rtol=1e-5, atol=1e-5)
+    assert l_got.grad is not None and l_ref.grad is not None
+    torch.testing.assert_close(l_got.grad, l_ref.grad, rtol=1e-5, atol=1e-5)
+
+    # Zero-neighbor case: every atom separated by > 15 Å -> loss 0.0 and finite zero grad.
+    far_coords = t.coords.clone()
+    far_coords[:] = torch.arange(f.num_atoms, dtype=torch.float32)[None, :, None] * 100.0
+    l_far = logits_base.clone().requires_grad_(True)
+    far_loss = plddt_loss(
+        l_far, far_coords, far_coords, t.resolved, f.atom_mask, f.token_mask, rep_idx
+    )
+    torch.testing.assert_close(far_loss, torch.zeros(2))
+    far_loss.sum().backward()
+    assert l_far.grad is not None and torch.equal(l_far.grad, torch.zeros_like(l_far))
