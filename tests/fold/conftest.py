@@ -59,3 +59,23 @@ def fixture_dataset(tmp_path_factory: pytest.TempPathFactory) -> Path:
     pq.write_table(table.slice(0, 3), root / "shard-00000.parquet", row_group_size=2)
     pq.write_table(table.slice(3, 3), root / "shard-00001.parquet", row_group_size=2)
     return root
+
+
+@pytest.fixture(scope="session")
+def fixture_eval_cameo(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Self-contained Parquet eval set holding 1crn (46 fully resolved residues)."""
+    root = tmp_path_factory.mktemp("eval_cameo")
+    table = pq.read_table(STRUCTURES_PARQUET)
+    path = root / "cameo.parquet"
+    pq.write_table(table.slice(0, 1), path)
+    return path
+
+
+@pytest.fixture(scope="session")
+def fixture_eval_valid(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Self-contained Parquet eval set holding 2ds7 (51 residues, 40 CA resolved)."""
+    root = tmp_path_factory.mktemp("eval_valid")
+    table = pq.read_table(STRUCTURES_PARQUET)
+    path = root / "valid.parquet"
+    pq.write_table(table.slice(4, 1), path)
+    return path

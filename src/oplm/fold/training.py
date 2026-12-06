@@ -193,7 +193,6 @@ class FoldTask:
         sources = [
             StructureDataset(
                 entry.path,
-                split="train",
                 crop_size=run.crop_size,
                 contiguous_prob=run.contiguous_prob,
                 max_chain_length=run.lm_max_chain_length,

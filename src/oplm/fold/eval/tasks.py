@@ -34,7 +34,6 @@ _POSITIVE = ("max_targets", "max_length", "num_loops", "num_steps", "num_samples
 class FoldMonomerTaskConfig:
     """The extra keys of a ``type: fold_monomer`` entry under ``data.eval``."""
 
-    target_set: str = "valid"
     max_targets: int | None = None
     max_length: int | None = None  # None: the model's lm_max_chain_length
     num_loops: int | None = None  # None: the checkpoint's inference default
@@ -43,8 +42,6 @@ class FoldMonomerTaskConfig:
     seed: int = 0
 
     def __post_init__(self) -> None:
-        if not isinstance(self.target_set, str) or not self.target_set:
-            raise ValueError(f"fold_monomer target_set must be a name, got {self.target_set!r}")
         for name in _POSITIVE:
             value = getattr(self, name)
             if value is not None and (
@@ -113,7 +110,10 @@ class FoldMonomerTask(EvalTask["OplmForFolding"]):
         if self._targets is None:
             max_length = self.tcfg.max_length or model.config.lm_max_chain_length
             self._targets, _ = load_targets(
-                self.path, self.tcfg.target_set, max_length=max_length, limit=self.tcfg.max_targets
+                self.path,
+                target_set=self.name,
+                max_length=max_length,
+                limit=self.tcfg.max_targets,
             )
         share = self._targets[accelerator.process_index :: accelerator.num_processes]
         local = [score_target(model, target, self.tcfg.sampling) for target in share]
