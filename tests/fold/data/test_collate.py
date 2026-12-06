@@ -51,6 +51,8 @@ def test_collate_pads_tokens_atoms_and_lm_rows(parsed: Callable[[str], Molecular
         torch.equal(f.res_type[0, :46], a.features.res_type[0]) and f.res_type[0, 46:].eq(0).all()
     )
     assert t.coords.shape == (2, 1536, 3) and t.resolved.shape == (2, 1536)
+    assert t.plddt.shape == (2, 1536) and t.is_distillation.shape == (2,)
+    assert t.is_distillation.dtype == torch.bool and not t.is_distillation.any()
     assert t.frame_atom_idx.shape == (2, 64, 3) and not t.frame_atom_idx[1, 20:].any()
     assert torch.equal(t.coords[1, : b.features.num_atoms], b.targets.coords[0])
 

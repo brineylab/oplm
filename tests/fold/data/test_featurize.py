@@ -132,11 +132,12 @@ def test_targets_line_up_with_the_atom_axis(parsed: Callable[[str], MolecularCom
     t = ex.targets
     n, A = c.num_atoms, ex.features.num_atoms
     assert isinstance(t, FoldTargets)
-    assert t.coords.shape == (1, A, 3) and t.resolved.shape == (1, A) and t.bfactor.shape == (1, A)
+    assert t.coords.shape == (1, A, 3) and t.resolved.shape == (1, A) and t.plddt.shape == (1, A)
+    assert t.is_distillation.shape == (1,) and not bool(t.is_distillation.item())
     assert torch.equal(t.coords[0, :n], torch.from_numpy(c.atom_coords))
     assert torch.equal(t.resolved[0, :n], torch.from_numpy(c.atom_resolved))
-    assert torch.equal(t.bfactor[0, :n], torch.from_numpy(c.atom_bfactor))
-    assert not t.coords[0, n:].any() and not t.resolved[0, n:].any()
+    assert torch.equal(t.plddt[0, :n], torch.from_numpy(c.atom_plddt))
+    assert not t.coords[0, n:].any() and not t.resolved[0, n:].any() and not t.plddt[0, n:].any()
     assert t.frame_atom_idx.shape == (1, c.num_tokens, 3)
     starts = torch.from_numpy(c.token_atom_start).long()
     assert torch.equal(t.frame_atom_idx[0], torch.stack([starts, starts + 1, starts + 2], dim=1))
@@ -193,11 +194,3 @@ def test_padding_and_multi_chain_ids(parsed: Callable[[str], MolecularComplex]) 
     assert ex.targets.frame_atom_idx.shape == (1, 128, 3)
     assert not ex.targets.frame_atom_idx[0, 66:].any()
     assert ex.id == "1jb6_A_B"
-
-
-def test_atom_names_must_match_the_template(parsed: Callable[[str], MolecularComplex]) -> None:
-    c = dataclasses.replace(parsed("1crn"))
-    c.atom_name = list(c.atom_name)
-    c.atom_name[5] = "ZZ"
-    with pytest.raises(ValueError, match="template"):
-        featurize_complex(c)

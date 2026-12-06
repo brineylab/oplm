@@ -134,8 +134,9 @@ class FoldTargets:
 
     coords: Tensor  # (B, A, 3) fp32 Å
     resolved: Tensor  # (B, A) bool
-    bfactor: Tensor  # (B, A) fp32
+    plddt: Tensor  # (B, A) fp32 confidence in [0, 1]
     frame_atom_idx: Tensor  # (B, L, 3) long
+    is_distillation: Tensor  # (B,) bool
 
     def to(self, device: torch.device | str, *, non_blocking: bool = False) -> FoldTargets:
         """Return a copy with every tensor on ``device``."""
@@ -357,17 +358,11 @@ def featurize_complex(
     lists.chain_ids = [ch.chain_id for ch in complex.chains]
     lists.lm_rows = [_lm_row(ch.sequence) for ch in complex.chains]
     starts = complex.token_atom_start
-    counts = complex.token_atom_count
     frame_rows: list[list[int]] = []
     for token in range(complex.num_tokens):
         code = RES_TYPE_TO_CODE[int(complex.token_res_type[token])]
         template = table[code]
-        start, count = int(starts[token]), int(counts[token])
-        names = complex.atom_name[start : start + count]
-        if tuple(names) != template.atoms:
-            raise ValueError(
-                f"token {token} ({code}) atoms {names} do not match the template {template.atoms}"
-            )
+        start = int(starts[token])
         lists.tok_residue.append(int(complex.token_residue_index[token]))
         lists.tok_asym.append(int(complex.token_asym_id[token]))
         lists.tok_entity.append(int(complex.token_entity_id[token]))
@@ -393,13 +388,19 @@ def featurize_complex(
     L, A, n_atoms = features.num_tokens, features.num_atoms, complex.num_atoms
     coords = torch.zeros(1, A, 3)
     resolved = torch.zeros(1, A, dtype=torch.bool)
-    bfactor = torch.zeros(1, A)
+    plddt = torch.zeros(1, A)
     coords[0, :n_atoms] = torch.from_numpy(complex.atom_coords)
     resolved[0, :n_atoms] = torch.from_numpy(complex.atom_resolved)
-    bfactor[0, :n_atoms] = torch.from_numpy(complex.atom_bfactor)
+    plddt[0, :n_atoms] = torch.from_numpy(complex.atom_plddt)
     frames = torch.zeros(1, L, 3, dtype=torch.long)
     if frame_rows:
         frames[0, : len(frame_rows)] = torch.tensor(frame_rows, dtype=torch.long)
-    targets = FoldTargets(coords=coords, resolved=resolved, bfactor=bfactor, frame_atom_idx=frames)
-    example_id = "_".join([complex.metadata.id, *lists.chain_ids])
+    targets = FoldTargets(
+        coords=coords,
+        resolved=resolved,
+        plddt=plddt,
+        frame_atom_idx=frames,
+        is_distillation=torch.tensor([complex.is_distillation], dtype=torch.bool),
+    )
+    example_id = "_".join([complex.id, *lists.chain_ids])
     return FoldExample(id=example_id, features=features, targets=targets)

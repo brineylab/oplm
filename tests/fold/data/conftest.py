@@ -9,5 +9,5 @@ from __future__ import annotations
 from pathlib import Path
 
 FOLD_FIXTURES = Path(__file__).parents[2] / "fixtures" / "fold"
-MMCIF_DIR = FOLD_FIXTURES / "mmcif"  # the archive root for preprocessing tests
-FIXTURE_IDS = ("1crn", "1ejg", "4hhb", "2ds7", "1jb6", "1l2y")
+STRUCTURES_PARQUET = FOLD_FIXTURES / "structures.parquet"
+FIXTURE_IDS = ("1crn", "1ejg", "1jb6", "1l2y", "2ds7", "4hhb")
