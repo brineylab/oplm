@@ -133,3 +133,14 @@ def test_lm_input_masking_touches_only_inner_positions() -> None:
         assert torch.equal(ids[row, lengths[row] :], f.lm_input_ids[row, lengths[row] :])
     assert torch.equal(mask_lm_inputs(f, 0.0, VOCAB["<mask>"]).lm_input_ids, f.lm_input_ids)
     assert masked.token_mask is f.token_mask  # everything but the ids is shared
+
+
+def test_frozen_lm_hidden_states_rejects_chain_exceeding_oplm_context() -> None:
+    import pytest
+
+    lm = tiny_lm(max_position_embeddings=8)
+    ok_f = featurize([ChainSpec("ACDEFG", "A")])  # 6 + BOS + EOS = 8
+    assert frozen_lm_hidden_states(lm, ok_f).shape == (1, 6, 3, 32)
+    too_long = featurize([ChainSpec("ACDEFGH", "A")])  # 7 + BOS + EOS = 9 > 8
+    with pytest.raises(ValueError, match="max_position_embeddings"):
+        frozen_lm_hidden_states(lm, too_long)

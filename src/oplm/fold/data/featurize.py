@@ -359,7 +359,7 @@ def featurize_complex(
         lists.tok_lm_pos.append(int(complex.token_residue_index[token]) + 1)
         positions = template.positions
         if generator is not None:
-            positions = (positions - positions.mean(0)) @ _random_rotation(generator).T
+            positions = positions @ _random_rotation(generator).T
         for name, element, charge, pos in zip(
             template.atoms, template.elements, template.charges, positions, strict=True
         ):

@@ -46,7 +46,11 @@ from oplm.fold.attention import (
 )
 from oplm.fold.confidence import ConfidenceHead, ConfidenceOutput, symmetrized_distogram
 from oplm.fold.configuration_fold import FoldConfig
-from oplm.fold.diffusion import StructureHead, center_random_augmentation
+from oplm.fold.diffusion import (
+    StructureHead,
+    center_random_augmentation,
+    mask_unresolved_coords,
+)
 from oplm.fold.esmc import parse_esmc_name
 from oplm.fold.lm_shim import (
     LanguageModelShim,
@@ -249,6 +253,15 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 "lm_num_hidden_states mismatch: config expects "
                 f"{self.config.lm_num_hidden_states}, LM produces {states}"
             )
+        if isinstance(lm, OplmModel) and self.config.lm_max_chain_length is not None:
+            needed = self.config.lm_max_chain_length + 2
+            max_pos = int(lm.config.max_position_embeddings)
+            if needed > max_pos:
+                raise ValueError(
+                    f"fold.lm_max_chain_length + 2 ({needed}, including BOS/EOS) exceeds "
+                    f"OplmModel max_position_embeddings ({max_pos}); set "
+                    f"fold.lm_max_chain_length <= {max_pos - 2}"
+                )
         lm.eval()
         for p in lm.parameters():
             p.requires_grad_(False)
@@ -491,7 +504,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             x_gt = t.coords.float().repeat_interleave(S, 0)
             res_s = resolved.repeat_interleave(S, 0)
             w_s = res_s.float()
-            x_aug = center_random_augmentation(x_gt, w_s)
+            x_aug = mask_unresolved_coords(center_random_augmentation(x_gt, w_s), res_s)
             sigma = cfg.sigma_data * torch.exp(
                 cfg.train_noise_log_mean
                 + cfg.train_noise_log_std * torch.randn(B * S, device=device)

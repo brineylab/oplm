@@ -66,3 +66,10 @@ def test_inverse_tables() -> None:
         and RES_TYPE_TO_CODE[22] == "UNK"
         and len(RES_TYPE_TO_CODE) == 21
     )
+
+
+def test_reference_conformers_are_centered_on_load() -> None:
+    table = ReferenceConformers.load()
+    for code in table.codes:
+        centroid = table[code].positions.mean(dim=0)
+        torch.testing.assert_close(centroid, torch.zeros(3), atol=1e-6, rtol=0, msg=code)
