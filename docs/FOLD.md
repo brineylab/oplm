@@ -326,18 +326,42 @@ constant number of units, so the maximum length on a device of `M` GiB is about
 `sqrt(M · 2³⁰ / (units · pair_width · 2))`. Compare phases by `start_gib` (pair state held when the
 phase begins) and `peak_gib` (its transient high-water mark).
 
-**Pre-Phase-3 reference** (job 35784, measured at `788fece`, code identical to `6468578`; one B200
-with 178 GiB, cuEquivariance 0.13.0, `expandable_segments`;
-[`fold/inference-memory/788fece.json`](fold/inference-memory/788fece.json)):
+**Current** (measured at `65bbf5a`, flyloft job `d2d16f24` on `coreweave-barcelona`; one NVIDIA B200
+with 178.4 GiB, PyTorch 2.11.0+cu130, cuEquivariance 0.14.0, `expandable_segments:True`;
+[`fold/inference-memory/65bbf5a.json`](fold/inference-memory/65bbf5a.json)):
 
 | Width | Samples | Largest that ran | First OOM | OOM phase | Peak (units) |
 | --- | --- | --- | --- | --- | --- |
-| 128 | 1 | 6144 (173 GiB) | 7168 | before the trunk | 19 |
-| 128 | 5 | 4096 (114 GiB) | 5120 | confidence head | 29 |
-| 256 | 1 | 4096 (149 GiB) | 5120 | before the trunk | 19 |
-| 256 | 5 | 3072 (103 GiB) | 4096 | confidence head | 23 |
+| 256 | 1 | 5632 (167.8 GiB) | 6144 | `lm_encoder` / `parcae.run` | 11 |
+| 256 | 5 | 5632 (167.8 GiB) | 6144 | `lm_encoder` / `parcae.run` | 11 |
 
-`main` now includes the Phase 3 single-GPU inference and long-crop training memory pass:
+At width 256, 5632 tokens (`pair_unit_gib = 15.125 GiB`), peak allocated memory is identical for 1
+and 5 samples (`167.84 GiB`, reserved `169.27 GiB`, `< 0.9%` fragmentation overhead): `parcae.run`
+enters with 2 held units (`inj_pair` and `z0`) and peaks at 11 units (9 units transient for fused
+trimul + residual), `parcae.readout` and `confidence_head.forward` each enter with 1 held unit and
+peak at 10 units (`152.7–152.8 GiB`), and `structure_head.prepare` / `sample` peak at 3.8 / 1.8
+units (`58.8` / `28.3 GiB`). Compared to the pre-Phase-3 reference at `788fece`
+([`fold/inference-memory/788fece.json`](fold/inference-memory/788fece.json): width 256 capped at
+4096 tokens / 19 units for `S=1` and 3072 tokens / 23 units for `S=5`), peak memory at 4096 tokens
+drops from 149 GiB to 89.2 GiB (`S=1`) and maximum 5-sample complex length increases from 3072 to
+5632 tokens (+83%).
+
+**Single-GPU checkpointed training** (same B200 job `d2d16f24`, width 256, `batch_size=1`,
+`diffusion_samples=8`, `diffusion_microbatch=4`, `loops=3`, `grad_loops=2`,
+`atoms_per_token_budget=14`, full forward + backward + AdamW step;
+[`fold/inference-memory/65bbf5a-training.json`](fold/inference-memory/65bbf5a-training.json)):
+
+| Crop | Peak allocated (GiB) | Peak reserved (GiB) | Step time (s) |
+| --- | --- | --- | --- |
+| 384 | 8.1 | 9.0 | 1.24 |
+| 768 | 24.1 | 26.5 | 4.36 |
+| 1024 | 40.7 | 43.7 | 7.83 |
+| 1280 | 62.0 | 67.0 | 12.19 |
+| 1536 | 88.0 | 93.9 | 17.59 |
+| 1792 | 118.8 | 128.9 | 24.17 |
+| 2048 | 154.3 | 164.8 | 30.84 |
+
+These numbers reflect the Phase 3 single-GPU inference and long-crop training memory pass:
 per-layer LM gather + commuted `layer_weights` mix + row-chunked bf16 `LanguageModelShim`,
 on-demand row-sliced `relpos_fn` (no held `emb.relpos`), early `lm_z`/`z_init`/`z` release,
 precomputed 12-layer bf16 DiT `pair_biases` broadcast inside `pair_biased_attention`, bf16
@@ -345,9 +369,7 @@ precomputed 12-layer bf16 DiT `pair_biases` broadcast inside `pair_biased_attent
 `plddt_weight`/`resolved_weight` readouts, `return_pair_logits=False` in `fold()` and
 `inference_length_sweep.py`, plus tiled sparse `< 15 Å` `smooth_lddt`, compacted `plddt_loss`,
 nested loop + module activation checkpointing, and protein defaults (`atoms_per_token_budget = 14`,
-`diffusion_microbatch = 4`). Rerun `docs/fold/inference-length-sweep.sbatch` and
-[`docs/fold/training_memory_sweep.py`](fold/training_memory_sweep.py) on a B200 to replace the
-table above with post-Phase-3 numbers.
+`diffusion_microbatch = 4`).
 
 **How to change it.** Everything here changes how prediction runs, not its results:
 `tests/fold/test_modeling.py::test_inference_chunk_size_matches_unchunked` checks chunked
