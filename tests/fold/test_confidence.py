@@ -323,3 +323,141 @@ def test_confidence_pair_stack_runs_bf16_on_cuda_for_training_and_inference(grad
     if grad:
         out.plddt_logits.sum().backward()
         assert head.folding_trunk.layers[0].tri_mul_out.proj_bundle.weight.grad is not None
+
+
+def test_contracted_plddt_and_resolved_readouts_match_gather_backward() -> None:
+    cfg = _cfg()
+    torch.manual_seed(0)
+    head = ConfidenceHead(cfg).train()
+    with torch.no_grad():
+        head.plddt_weight.normal_()
+        head.resolved_weight.normal_()
+    f = featurize([ChainSpec("MKV", "A"), ChainSpec("GG", "B")], pad_tokens_to=8)
+    L, A = f.num_tokens, f.num_atoms
+    single = torch.randn(2, L, cfg.inputs_token_width, requires_grad=True)
+    atom_to_token = f.atom_to_token.expand(2, A)
+
+    # Reference: gather single to atoms and index weight[slot].
+    s_ref = single.detach().clone().requires_grad_(True)
+    ln_p_ref = nn.LayerNorm(cfg.inputs_token_width, eps=cfg.layer_norm_eps)
+    ln_p_ref.load_state_dict(head.plddt_layernorm.state_dict())
+    w_p_ref = head.plddt_weight.detach().clone().requires_grad_(True)
+    ln_r_ref = nn.LayerNorm(cfg.inputs_token_width, eps=cfg.layer_norm_eps)
+    ln_r_ref.load_state_dict(head.resolved_layernorm.state_dict())
+    w_r_ref = head.resolved_weight.detach().clone().requires_grad_(True)
+    s_atoms = gather_token_to_atom(s_ref, atom_to_token)
+    slot = intra_token_index(atom_to_token).clamp(max=w_p_ref.shape[0] - 1)
+    p_ref = torch.einsum("...c,...cb->...b", ln_p_ref(s_atoms), w_p_ref[slot])
+    r_ref = torch.einsum("...c,...cb->...b", ln_r_ref(s_atoms), w_r_ref[slot])
+
+    p_got, r_got = head._atom_readouts(single, atom_to_token)
+    torch.testing.assert_close(p_got, p_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(r_got, r_ref, rtol=1e-5, atol=1e-5)
+
+    (p_ref.square().sum() + r_ref.square().sum()).backward()
+    (p_got.square().sum() + r_got.square().sum()).backward()
+    assert single.grad is not None and s_ref.grad is not None
+    torch.testing.assert_close(single.grad, s_ref.grad, rtol=1e-4, atol=1e-4)
+    assert head.plddt_weight.grad is not None and w_p_ref.grad is not None
+    torch.testing.assert_close(head.plddt_weight.grad, w_p_ref.grad, rtol=1e-4, atol=1e-4)
+    assert head.resolved_weight.grad is not None and w_r_ref.grad is not None
+    torch.testing.assert_close(head.resolved_weight.grad, w_r_ref.grad, rtol=1e-4, atol=1e-4)
+    assert head.plddt_layernorm.weight.grad is not None and ln_p_ref.weight.grad is not None
+    torch.testing.assert_close(
+        head.plddt_layernorm.weight.grad, ln_p_ref.weight.grad, rtol=1e-4, atol=1e-4
+    )
+    assert head.resolved_layernorm.weight.grad is not None and ln_r_ref.weight.grad is not None
+    torch.testing.assert_close(
+        head.resolved_layernorm.weight.grad, ln_r_ref.weight.grad, rtol=1e-4, atol=1e-4
+    )
+
+
+def test_return_pair_logits_false_matches_scores_and_releases_sole_owner_z(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+    import weakref
+
+    cfg = _cfg()
+    torch.manual_seed(0)
+    whole = ConfidenceHead(
+        tiny_fold_config(
+            plddt_bins=10, pae_bins=8, pde_bins=8, confidence_dist_bins=5, inference_chunk_size=None
+        )
+    ).eval()
+    chunked = ConfidenceHead(
+        tiny_fold_config(
+            plddt_bins=10, pae_bins=8, pde_bins=8, confidence_dist_bins=5, inference_chunk_size=3
+        )
+    ).eval()
+    chunked.load_state_dict(whole.state_dict())
+    with torch.no_grad():
+        whole.plddt_weight.normal_()
+        whole.resolved_weight.normal_()
+        chunked.load_state_dict(whole.state_dict())
+
+    chains = [ChainSpec("MKV", "A"), ChainSpec("GG", "B")]
+    f = featurize(chains, pad_tokens_to=8)
+    g = torch.Generator().manual_seed(0)
+    L, A = f.num_tokens, f.num_atoms
+    s_inputs = torch.randn(1, L, cfg.single_inputs_width, generator=g)
+    z_orig = torch.randn(1, L, L, cfg.pair_width, generator=g)
+    relpos = torch.randn(1, L, L, cfg.pair_width, generator=g)
+    coords = torch.randn(2, A, 3, generator=g) * 5
+
+    with torch.no_grad():
+        full_out = whole(
+            s_inputs=s_inputs,
+            z=z_orig,
+            relpos=relpos,
+            coords=coords,
+            distogram_atom_idx=f.distogram_atom_idx,
+            token_mask=f.token_mask,
+            atom_to_token=f.atom_to_token,
+            atom_mask=f.atom_mask,
+            asym_id=f.asym_id,
+        )
+
+    z_box = [z_orig.clone()]
+    z_ref = weakref.ref(z_box[0])
+    z_alive_in_score: list[bool] = []
+    real_score = chunked._score
+
+    def wrapped_score(*args: object, **kwargs: object) -> ConfidenceOutput:
+        gc.collect()
+        z_alive_in_score.append(z_ref() is not None)
+        return real_score(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(chunked, "_score", wrapped_score)
+    with torch.no_grad():
+        slim_out = chunked(
+            s_inputs=s_inputs,
+            z=z_box,
+            relpos=relpos,
+            coords=coords,
+            distogram_atom_idx=f.distogram_atom_idx,
+            token_mask=f.token_mask,
+            atom_to_token=f.atom_to_token,
+            atom_mask=f.atom_mask,
+            asym_id=f.asym_id,
+            return_pair_logits=False,
+        )
+
+    assert z_box == []
+    assert z_alive_in_score == [False, False]
+    assert slim_out.pae_logits is None and slim_out.pde_logits is None
+    for name in (
+        "plddt_logits",
+        "plddt_per_atom",
+        "plddt",
+        "pae",
+        "pde",
+        "resolved_logits",
+        "ptm",
+        "iptm",
+        "pair_chains_iptm",
+        "complex_plddt",
+    ):
+        torch.testing.assert_close(
+            getattr(slim_out, name), getattr(full_out, name), rtol=1e-5, atol=1e-5
+        )

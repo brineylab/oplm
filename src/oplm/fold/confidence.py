@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
-from oplm.fold.atoms import gather_token_to_atom, intra_token_index, scatter_atom_to_token_mean
+from oplm.fold.atoms import intra_token_index, scatter_atom_to_token_mean
 from oplm.fold.pair import distance_bins
 from oplm.fold.trunk import (
     PairStack,
@@ -48,6 +48,11 @@ __all__ = [
 ]
 
 _EPS = 1e-6
+
+
+def _project_pair_rows(norm: nn.Module, head: nn.Module, pair: Tensor, chunk: int | None) -> Tensor:
+    """Apply ``head(norm(pair[:, sl].float()))`` in row chunks so bf16 CUDA pair stays 1 unit."""
+    return map_rows(lambda sl: head(norm(pair[:, sl].float())), pair.shape[1], chunk)
 
 
 def symmetrized_distogram(head: nn.Linear, z: Tensor) -> Tensor:
@@ -115,10 +120,11 @@ class ConfidenceInputEmbedder(nn.Module):
     def forward(
         self, s_inputs: Tensor, z: Tensor, relpos: Tensor | Callable[[slice], Tensor]
     ) -> Tensor:
-        """fp32 pair; per position, so at inference it runs in row chunks (``map_rows``)."""
+        """Initial confidence pair; bf16 on CUDA under ``no_grad``, fp32 otherwise."""
         s = self.single_inputs_norm(s_inputs)
         cols = self.single_to_pair_transpose(s)[:, None, :, :]
         prod_cols = self.single_to_pair_prod_in2(s)[:, None, :, :]
+        out_dtype = torch.bfloat16 if (z.is_cuda and not torch.is_grad_enabled()) else torch.float32
 
         def rows(sl: slice) -> Tensor:
             si = s[:, sl]
@@ -126,9 +132,10 @@ class ConfidenceInputEmbedder(nn.Module):
             zr = self.pair_norm(z[:, sl].float()) + rp.float()
             zr = zr + self.single_to_pair(si)[:, :, None, :]
             zr = zr + cols
-            return zr + self.single_to_pair_prod_out(
+            zr = zr + self.single_to_pair_prod_out(
                 self.single_to_pair_prod_in1(si)[:, :, None, :] * prod_cols
             )
+            return zr.to(out_dtype)
 
         return map_rows(rows, z.shape[1], self.row_chunk_size)
 
@@ -141,10 +148,18 @@ class RowAttentionPooling(nn.Module):
         self.attn_proj = nn.Linear(pair_width, 1, bias=False)
         self.out_proj = nn.Linear(pair_width, single_width, bias=False)
 
-    def forward(self, z: Tensor, token_mask: Tensor) -> Tensor:
-        scores = self.attn_proj(z).squeeze(-1) + torch.where(token_mask[:, None, :], 0.0, -1e9)
-        weights = torch.softmax(scores, dim=-1)
-        return self.out_proj(torch.einsum("bnm,bnmd->bnd", weights, z))
+    def forward(
+        self, z: Tensor, token_mask: Tensor, *, row_chunk_size: int | None = None
+    ) -> Tensor:
+        mask_bias = torch.where(token_mask[:, None, :], 0.0, -1e9)
+
+        def rows(sl: slice) -> Tensor:
+            zr = z[:, sl].float()
+            scores = self.attn_proj(zr).squeeze(-1) + mask_bias
+            weights = torch.softmax(scores, dim=-1)
+            return self.out_proj(torch.einsum("bnm,bnmd->bnd", weights, zr))
+
+        return map_rows(rows, z.shape[1], row_chunk_size)
 
 
 @dataclass
@@ -154,9 +169,9 @@ class ConfidenceOutput:
     plddt_logits: Tensor  # (N, A, plddt_bins)
     plddt_per_atom: Tensor  # (N, A) in [0, 1]
     plddt: Tensor  # (N, L) masked mean over each token's atoms
-    pae_logits: Tensor  # (N, L, L, pae_bins)
+    pae_logits: Tensor | None  # (N, L, L, pae_bins); None when return_pair_logits=False
     pae: Tensor  # (N, L, L) Å
-    pde_logits: Tensor
+    pde_logits: Tensor | None  # (N, L, L, pde_bins); None when return_pair_logits=False
     pde: Tensor
     resolved_logits: Tensor  # (N, A, 2)
     ptm: Tensor  # (N,)
@@ -199,7 +214,7 @@ class ConfidenceHead(nn.Module):
         self,
         *,
         s_inputs: Tensor,
-        z: Tensor,
+        z: Tensor | list[Tensor],
         relpos: Tensor | Callable[[slice], Tensor],
         coords: Tensor,
         distogram_atom_idx: Tensor,
@@ -207,23 +222,33 @@ class ConfidenceHead(nn.Module):
         atom_to_token: Tensor,
         atom_mask: Tensor,
         asym_id: Tensor,
+        return_pair_logits: bool = True,
     ) -> ConfidenceOutput:
         """Score ``coords (B·S, A, 3)`` against the base-batch trunk tensors, per sample.
 
         Row ``b · S + j`` of every output is sample ``j`` of example ``b``. The pair embedding
         that does not depend on coordinates is computed once; each sample then runs the pair
-        trunk on its own, so memory does not grow with the sample count.
+        trunk on its own, so memory does not grow with the sample count. Pass a 1-element
+        ``[z]`` list to transfer sole ownership so ``z`` is freed immediately after
+        ``input_embedder`` (even while ``nn.Module.__call__`` holds ``kwargs``), and pass
+        ``return_pair_logits=False`` at inference to discard ``pae_logits`` and ``pde_logits``
+        as soon as their summary metrics are computed.
 
         Raises:
             ValueError: ``coords.shape[0]`` is not a multiple of the trunk batch ``z.shape[0]``.
         """
-        if coords.shape[0] % z.shape[0]:
+        z_t = z if isinstance(z, torch.Tensor) else z.pop()
+        del z
+        if coords.shape[0] % z_t.shape[0]:
             raise ValueError(
-                f"coords batch {coords.shape[0]} is not a multiple of the trunk batch {z.shape[0]}"
+                f"coords batch {coords.shape[0]} is not a multiple of "
+                f"the trunk batch {z_t.shape[0]}"
             )
-        num_samples = coords.shape[0] // z.shape[0]
-        with fp32_autocast_off(z.device):  # logits and scores stay fp32 (spec §5.4)
-            base = self.input_embedder(s_inputs, z, relpos)
+        num_samples = coords.shape[0] // z_t.shape[0]
+        device = z_t.device
+        with fp32_autocast_off(device):  # logits and scores stay fp32 (spec §5.4)
+            base = self.input_embedder(s_inputs, z_t, relpos)
+            del z_t  # drop sole-owner caller reference before scoring samples
             per_sample = [
                 self._score(
                     base,
@@ -233,71 +258,124 @@ class ConfidenceHead(nn.Module):
                     atom_to_token,
                     atom_mask,
                     asym_id,
+                    return_pair_logits=return_pair_logits,
                 )
                 for j in range(num_samples)
             ]
-        return ConfidenceOutput(
-            **{
-                f.name: torch.stack([getattr(o, f.name) for o in per_sample], 1).flatten(0, 1)
-                for f in fields(ConfidenceOutput)
-            }
+        stacked: dict[str, Tensor | None] = {}
+        for f in fields(ConfidenceOutput):
+            vals = [getattr(o, f.name) for o in per_sample]
+            stacked[f.name] = None if vals[0] is None else torch.stack(vals, 1).flatten(0, 1)
+        return ConfidenceOutput(**stacked)  # ty: ignore[invalid-argument-type]  # dataclass fields match stacked keys
+
+    def _atom_readouts(self, single: Tensor, atom_to_token: Tensor) -> tuple[Tensor, Tensor]:
+        """Contract ``plddt_weight`` and ``resolved_weight`` at token resolution, then gather."""
+        k_max = self.plddt_weight.shape[0]
+        slot = intra_token_index(atom_to_token).clamp(max=k_max - 1)
+        flat_idx = atom_to_token * k_max + slot  # (B, A)
+        plddt_tok = torch.einsum("nlc,kcb->nlkb", self.plddt_layernorm(single), self.plddt_weight)
+        plddt_logits = plddt_tok.flatten(1, 2).gather(
+            1, flat_idx[..., None].expand(-1, -1, self.plddt_weight.shape[-1])
         )
+        resolved_tok = torch.einsum(
+            "nlc,kcb->nlkb", self.resolved_layernorm(single), self.resolved_weight
+        )
+        resolved_logits = resolved_tok.flatten(1, 2).gather(
+            1, flat_idx[..., None].expand(-1, -1, self.resolved_weight.shape[-1])
+        )
+        return plddt_logits, resolved_logits
 
     def _score(
         self,
-        pair: Tensor,
+        base: Tensor,
         coords: Tensor,
         distogram_atom_idx: Tensor,
         token_mask: Tensor,
         atom_to_token: Tensor,
         atom_mask: Tensor,
         asym_id: Tensor,
+        *,
+        return_pair_logits: bool = True,
     ) -> ConfidenceOutput:
-        """One sample per example: ``pair`` and ``coords`` share the batch dimension."""
+        """One sample per example: ``base`` and ``coords`` share the batch dimension."""
         rep_coords = torch.gather(
             coords.float(), 1, distogram_atom_idx[..., None].expand(-1, -1, 3)
         )
-        bins = distance_bins(
-            rep_coords,
-            self.boundaries,  # ty: ignore[invalid-argument-type]  # registered buffer typed Tensor | Module
-        )
-        pair = pair + self.dist_bin_pairwise_embed(bins)
         pair_mask = token_mask[:, :, None].float() * token_mask[:, None, :].float()
-        with cuda_bf16_autocast(pair.is_cuda):
-            # bf16 pair stream on CUDA, as the main trunk; an fp32 input would run the fused
-            # trimul in fp32 at twice the memory (docs/FOLD.md, *Inference memory and maximum
-            # length*). Training and inference both come through here.
-            trunk_in = pair.to(torch.bfloat16) if pair.is_cuda else pair
-            delta = self.folding_trunk(trunk_in, pair_mask)
-        pair = pair + delta.float()  # upstream quirk: ``delta`` already includes the residual
-        single = self.row_attention_pooling(pair, token_mask)
-        pae_logits = self.pae_head(self.pae_layernorm(pair))
-        pde_logits = self.pde_head(self.pde_layernorm(pair))
-        s_atoms = gather_token_to_atom(single, atom_to_token)
-        slot = intra_token_index(atom_to_token).clamp(max=self.plddt_weight.shape[0] - 1)
-        plddt_logits = torch.einsum(
-            "...c,...cb->...b", self.plddt_layernorm(s_atoms), self.plddt_weight[slot]
+        chunk = self.input_embedder.row_chunk_size
+        n_tok = base.shape[1]
+        if not torch.is_grad_enabled():
+            trunk_dtype = torch.bfloat16 if base.is_cuda else base.dtype
+            boundaries = self.boundaries
+            assert isinstance(boundaries, torch.Tensor)
+
+            def add_dist_rows(sl: slice) -> Tensor:
+                d = torch.cdist(
+                    rep_coords[:, sl], rep_coords, compute_mode="donot_use_mm_for_euclid_dist"
+                )
+                bins = (d.unsqueeze(-1) > boundaries).sum(-1).long()
+                return (base[:, sl].float() + self.dist_bin_pairwise_embed(bins).float()).to(
+                    trunk_dtype
+                )
+
+            trunk_in = map_rows(add_dist_rows, n_tok, chunk)
+            with cuda_bf16_autocast(base.is_cuda):
+                delta = self.folding_trunk(trunk_in, pair_mask)
+            # In-place residual on freshly allocated trunk_in (upstream quirk: delta already
+            # includes the residual); stays bf16 on CUDA to avoid a 2-unit fp32 pair copy.
+            scored = trunk_in.add_(delta.to(trunk_in.dtype))
+            del trunk_in, delta
+        else:
+            bins = distance_bins(
+                rep_coords,
+                self.boundaries,  # ty: ignore[invalid-argument-type]  # registered buffer
+            )
+            pair = base + self.dist_bin_pairwise_embed(bins)
+            with cuda_bf16_autocast(pair.is_cuda):
+                # bf16 pair stream on CUDA, as the main trunk; an fp32 input would run the fused
+                # trimul in fp32 at twice the memory (docs/FOLD.md, *Inference memory and maximum
+                # length*). Training and inference both come through here.
+                trunk_in = pair.to(torch.bfloat16) if pair.is_cuda else pair
+                delta = self.folding_trunk(trunk_in, pair_mask)
+            scored = pair + delta.float()  # upstream quirk: ``delta`` already includes the residual
+            del pair, trunk_in, delta
+
+        single = self.row_attention_pooling(scored, token_mask, row_chunk_size=chunk)
+        pae_logits_t = _project_pair_rows(self.pae_layernorm, self.pae_head, scored, chunk)
+        pae = categorical_mean(pae_logits_t, 0.0, self.config.pae_max_dist)
+        ptm, iptm, pair_chains_iptm = tm_scores(
+            pae_logits_t, token_mask, asym_id, max_dist=self.config.pae_max_dist
         )
-        resolved_logits = torch.einsum(
-            "...c,...cb->...b", self.resolved_layernorm(s_atoms), self.resolved_weight[slot]
-        )
+        pae_logits: Tensor | None = pae_logits_t
+        del pae_logits_t
+        if not return_pair_logits:
+            del pae_logits
+            pae_logits = None
+
+        pde_logits_t = _project_pair_rows(self.pde_layernorm, self.pde_head, scored, chunk)
+        del scored
+        pde = categorical_mean(pde_logits_t, 0.0, self.config.pae_max_dist)
+        pde_logits: Tensor | None = pde_logits_t
+        del pde_logits_t
+        if not return_pair_logits:
+            del pde_logits
+            pde_logits = None
+
+        plddt_logits, resolved_logits = self._atom_readouts(single, atom_to_token)
         plddt_per_atom = categorical_mean(plddt_logits, 0.0, 1.0)
         plddt = scatter_atom_to_token_mean(
-            plddt_per_atom[..., None], atom_to_token, token_mask.shape[1], atom_mask
+            plddt_per_atom[..., None], atom_to_token, n_tok, atom_mask
         )[..., 0]
         atom_f = atom_mask.float()
         complex_plddt = (plddt_per_atom * atom_f).sum(-1) / atom_f.sum(-1).clamp(min=1.0)
-        ptm, iptm, pair_chains_iptm = tm_scores(
-            pae_logits, token_mask, asym_id, max_dist=self.config.pae_max_dist
-        )
         return ConfidenceOutput(
             plddt_logits=plddt_logits,
             plddt_per_atom=plddt_per_atom,
             plddt=plddt,
             pae_logits=pae_logits,
-            pae=categorical_mean(pae_logits, 0.0, self.config.pae_max_dist),
+            pae=pae,
             pde_logits=pde_logits,
-            pde=categorical_mean(pde_logits, 0.0, self.config.pae_max_dist),
+            pde=pde,
             resolved_logits=resolved_logits,
             ptm=ptm,
             iptm=iptm,
