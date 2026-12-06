@@ -16,7 +16,10 @@ from oplm.training.ema import build_ema
 from tests.fold.helpers import tiny_fold_config, tiny_lm
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
+
+    from oplm.fold.data.complex import MolecularComplex
 
 _TINY: dict[str, Any] = dict(
     plddt_bins=10,
@@ -341,4 +344,82 @@ def test_train_branch_is_invariant_to_crystallographic_offset_with_unresolved_at
 
     torch.testing.assert_close(
         torch.tensor(run(shifted)), torch.tensor(run(coords)), atol=1e-4, rtol=1e-4
+    )
+
+
+def test_distillation_coord_mask_and_resolved_loss_supervision(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    from oplm.config import FoldRunConfig
+    from oplm.fold.data.collate import collate_examples
+    from oplm.fold.data.featurize import FoldTargets, featurize_complex
+    from oplm.fold.modeling_fold import TrainSettings
+
+    assert FoldRunConfig().min_distillation_plddt == 0.7
+    for bad in (True, float("nan"), -0.1, 1.1):
+        with pytest.raises(ValueError, match="min_distillation_plddt"):
+            FoldRunConfig(min_distillation_plddt=bad)  # type: ignore[arg-type]
+
+    ex = featurize_complex(parsed("1crn"))
+    batch = collate_examples([ex, ex], crop_size=64)
+    f, t = batch.features, batch.targets
+
+    torch.manual_seed(0)
+    model = OplmForFolding(_tiny_cfg(pair_dropout=0.0, lm_input_mask_fraction=0.0)).train()
+    hs = torch.randn(2, f.num_tokens, 3, 32)
+    settings = TrainSettings(
+        diffusion_samples=2, confidence_rollout_steps=2, min_distillation_plddt=0.7
+    )
+
+    def forward_with(coords: torch.Tensor, plddt: torch.Tensor, is_distill: torch.Tensor) -> Any:
+        targets = FoldTargets(
+            coords=coords,
+            resolved=t.resolved,
+            plddt=plddt,
+            frame_atom_idx=t.frame_atom_idx,
+            is_distillation=is_distill,
+        )
+        torch.manual_seed(17)
+        return model(
+            f,
+            targets=targets,
+            train=settings,
+            lm_hidden_states=hs,
+            num_loops=1,
+            generator=torch.Generator().manual_seed(17),
+        )
+
+    # 1. Low-pLDDT distillation atoms are excluded from all geometry/distance losses.
+    plddt = torch.full_like(t.plddt, 0.9)
+    low = torch.zeros_like(t.resolved)
+    low[0, 10:40] = True
+    low[1, 50:80] = True
+    plddt[low] = 0.3
+    perturbed = t.coords.clone()
+    perturbed[low] += 50.0
+    is_both_distill = torch.tensor([True, True])
+    with torch.no_grad():
+        base_out = forward_with(t.coords, plddt, is_both_distill)
+        pert_out = forward_with(perturbed, plddt, is_both_distill)
+    for key in ("distogram", "diffusion_mse", "smooth_lddt", "plddt", "pde", "pae"):
+        assert base_out.metrics[key] == pytest.approx(pert_out.metrics[key], abs=1e-5), key
+
+    # 2. All-distillation batch: resolved metric is 0.0, loss finite, zero grad on resolved_weight.
+    model.zero_grad(set_to_none=True)
+    all_distill_out = forward_with(t.coords, plddt, is_both_distill)
+    assert all_distill_out.metrics["resolved"] == 0.0
+    assert torch.isfinite(all_distill_out.loss)
+    all_distill_out.loss.backward()
+    grad = model.confidence_head.resolved_weight.grad
+    assert grad is None or torch.equal(grad, torch.zeros_like(grad))
+
+    # 3. Mixed batch (sample 0 experimental, sample 1 distillation): resolved_loss is NOT diluted.
+    with torch.no_grad():
+        mixed_out = forward_with(t.coords, plddt, torch.tensor([False, True]))
+        both_exp_out = forward_with(t.coords, plddt, torch.tensor([False, False]))
+    # Both rows share identical coordinates/resolved masks; single-experimental resolved matches
+    # both-experimental resolved rather than being halved by the distillation row.
+    assert mixed_out.metrics["resolved"] > 0.0
+    assert mixed_out.metrics["resolved"] == pytest.approx(
+        both_exp_out.metrics["resolved"], rel=1e-4, abs=1e-4
     )

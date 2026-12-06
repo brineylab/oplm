@@ -25,6 +25,7 @@ __all__ = [
     "PROTEIN_3TO1",
     "PROTEIN_RES_TYPES",
     "RES_TYPE_TO_CODE",
+    "SYMMETRIC_SWAP_PAIRS",
     "UNK_RES_TYPE",
     "ReferenceConformers",
     "ResidueTemplate",
@@ -161,3 +162,12 @@ class ReferenceConformers:
 
 PROTEIN_3TO1: dict[str, str] = {code: letter for letter, code in PROTEIN_1TO3.items()}
 RES_TYPE_TO_CODE: dict[int, str] = {res_type: code for code, res_type in PROTEIN_RES_TYPES.items()}
+# Planar C2-symmetric side-chain heavy-atom swap pairs in ResidueTemplate.atoms slot order.
+# Coupled pairs (PHE/TYR) flip together as one 180-degree ring rotation.
+SYMMETRIC_SWAP_PAIRS: dict[str, tuple[tuple[int, int], ...]] = {
+    "ARG": ((9, 10),),  # NH1 <-> NH2
+    "ASP": ((6, 7),),  # OD1 <-> OD2
+    "GLU": ((7, 8),),  # OE1 <-> OE2
+    "PHE": ((6, 7), (8, 9)),  # CD1 <-> CD2 and CE1 <-> CE2
+    "TYR": ((6, 7), (8, 9)),  # CD1 <-> CD2 and CE1 <-> CE2
+}

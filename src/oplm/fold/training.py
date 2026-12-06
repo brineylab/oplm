@@ -204,6 +204,7 @@ class FoldTask:
                 confidence=run.loss_confidence,
                 pae=run.loss_pae,
             ),
+            min_distillation_plddt=run.min_distillation_plddt,
         )
         self._seed = cfg.train.seed
         self._accum = cfg.train.gradient_accumulation_steps

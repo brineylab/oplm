@@ -37,6 +37,8 @@ from typing import TYPE_CHECKING
 import torch
 from torch.nn import functional as F
 
+from oplm.fold.atoms import intra_token_index
+from oplm.fold.data.ccd import NUM_RES_TYPES, PROTEIN_RES_TYPES, SYMMETRIC_SWAP_PAIRS
 from oplm.fold.diffusion import weighted_rigid_align
 from oplm.fold.trunk import fp32_autocast_off
 
@@ -54,12 +56,33 @@ __all__ = [
     "pair_distances",
     "pde_loss",
     "plddt_loss",
+    "resolve_symmetric_atoms",
     "resolved_loss",
     "smooth_lddt",
     "token_frames",
 ]
 
 _LDDT_THRESHOLDS = (0.5, 1.0, 2.0, 4.0)
+_MAX_SYM_SLOT = 16
+
+
+def _build_symmetry_tables() -> tuple[Tensor, Tensor, Tensor]:
+    """Lookup tables keyed by ``(res_type, intra_token_slot)`` for planar C2 swaps."""
+    swappable = torch.zeros(NUM_RES_TYPES, _MAX_SYM_SLOT, dtype=torch.bool)
+    partner_offset = torch.zeros(NUM_RES_TYPES, _MAX_SYM_SLOT, dtype=torch.long)
+    expected = torch.zeros(NUM_RES_TYPES, dtype=torch.long)
+    for code, pairs in SYMMETRIC_SWAP_PAIRS.items():
+        rt = PROTEIN_RES_TYPES[code]
+        expected[rt] = 2 * len(pairs)
+        for i_slot, j_slot in pairs:
+            swappable[rt, i_slot] = True
+            swappable[rt, j_slot] = True
+            partner_offset[rt, i_slot] = j_slot - i_slot
+            partner_offset[rt, j_slot] = i_slot - j_slot
+    return swappable, partner_offset, expected
+
+
+_SWAPPABLE_SLOT, _PARTNER_OFFSET, _EXPECTED_SWAPPABLE_COUNT = _build_symmetry_tables()
 
 
 @dataclass(frozen=True)
@@ -93,11 +116,88 @@ def _repeat(k: int, *tensors: Tensor) -> tuple[Tensor, ...]:
     return tuple(t.repeat_interleave(k, dim=0) for t in tensors)
 
 
+def _match_rows(n: int, *tensors: Tensor) -> tuple[Tensor, ...]:
+    return tuple(
+        t if t.shape[0] == n else t.repeat_interleave(n // t.shape[0], dim=0) for t in tensors
+    )
+
+
 def _gather_atoms(values: Tensor, index: Tensor) -> Tensor:
     """``values (N, A, ...)`` at ``index (N, L)`` -> ``(N, L, ...)``."""
     if values.ndim == 2:
         return torch.gather(values, 1, index)
     return torch.gather(values, 1, index[..., None].expand(-1, -1, values.shape[-1]))
+
+
+def resolve_symmetric_atoms(
+    pred: Tensor,
+    target: Tensor,
+    mask: Tensor,
+    res_type: Tensor,
+    token_mask: Tensor,
+    atom_to_token: Tensor,
+    atom_mask: Tensor,
+) -> Tensor:
+    """Resolve planar C2 side-chain atom ambiguities (ARG, ASP, GLU, PHE, TYR) on ``target``.
+
+    Aligns ``target`` onto detached ``pred`` using non-swappable masked atoms (so rigid
+    transformations and flipped rotamers do not perturb the frame) and independently chooses
+    between keeping or flipping each symmetric residue's coupled swap pairs. A residue may swap
+    only when every atom in its swap pairs is masked-in, preventing a resolved atom from ever
+    being paired with an unresolved ``(0, 0, 0)`` coordinate.
+
+    Returns a detached ``(N, A, 3)`` fp32 copy of ``target`` in its original coordinate frame.
+    """
+    with fp32_autocast_off(pred.device), torch.no_grad():
+        N, A, _ = pred.shape
+        device = pred.device
+        t_coords, m_in, r_type, tok_mask, a2t, a_mask = _match_rows(
+            N, target, mask, res_type, token_mask, atom_to_token, atom_mask
+        )
+        t_fp32 = t_coords.float()
+        L = r_type.shape[1]
+        if A == 0 or L == 0:
+            return t_fp32.detach()
+
+        valid_atom = a_mask & tok_mask.gather(1, a2t)
+        m = m_in & valid_atom
+        slot = intra_token_index(a2t)
+        in_range = slot < _MAX_SYM_SLOT
+        slot_safe = slot.clamp(max=_MAX_SYM_SLOT - 1)
+        atom_res = r_type.gather(1, a2t).clamp(0, NUM_RES_TYPES - 1)
+
+        swappable = _SWAPPABLE_SLOT.to(device)[atom_res, slot_safe] & in_range & valid_atom
+        masked_swappable_per_tok = torch.zeros(N, L, dtype=torch.long, device=device).scatter_add_(
+            1, a2t, (swappable & m).long()
+        )
+        expected = _EXPECTED_SWAPPABLE_COUNT.to(device)[r_type.clamp(0, NUM_RES_TYPES - 1)]
+        can_swap_tok = tok_mask & (expected > 0) & (masked_swappable_per_tok == expected)
+        if not bool(can_swap_tok.any()):
+            return t_fp32.detach()
+
+        partner_offset = torch.where(
+            swappable, _PARTNER_OFFSET.to(device)[atom_res, slot_safe], torch.zeros_like(slot)
+        )
+        partner_idx = (torch.arange(A, device=device)[None, :] + partner_offset).clamp(0, A - 1)
+
+        anchor_m = m & ~swappable
+        align_w = torch.where(anchor_m.sum(dim=-1, keepdim=True) >= 3, anchor_m, m).float()
+        p_fp32 = pred.detach().float()
+        t_aligned = weighted_rigid_align(t_fp32, p_fp32, align_w)
+        t_aligned_swapped = _gather_atoms(t_aligned, partner_idx)
+        t_swapped = _gather_atoms(t_fp32, partner_idx)
+
+        err_keep_atom = ((p_fp32 - t_aligned) ** 2).sum(-1) * swappable.float()
+        err_swap_atom = ((p_fp32 - t_aligned_swapped) ** 2).sum(-1) * swappable.float()
+        err_keep_tok = torch.zeros(N, L, dtype=torch.float32, device=device).scatter_add_(
+            1, a2t, err_keep_atom
+        )
+        err_swap_tok = torch.zeros(N, L, dtype=torch.float32, device=device).scatter_add_(
+            1, a2t, err_swap_atom
+        )
+        do_swap_tok = can_swap_tok & (err_swap_tok < err_keep_tok)
+        do_swap_atom = do_swap_tok.gather(1, a2t) & swappable
+        return torch.where(do_swap_atom[..., None], t_swapped, t_fp32).detach()
 
 
 def diffusion_mse(pred: Tensor, target: Tensor, weights: Tensor) -> Tensor:
@@ -223,9 +323,8 @@ def plddt_loss(
     center atom (CA), ``frame_atom_idx[..., 1]``.
     """
     with fp32_autocast_off(logits.device):
-        k = pred.shape[0] // target.shape[0]
-        t_coords, t_res, a_mask, tok, rep_idx = _repeat(
-            k, target, resolved, atom_mask, token_mask, rep_atom_idx
+        t_coords, t_res, a_mask, tok, rep_idx = _match_rows(
+            pred.shape[0], target, resolved, atom_mask, token_mask, rep_atom_idx
         )
         A = pred.shape[1]
         t_reps, p_reps = (
@@ -259,8 +358,9 @@ def pae_loss(
 ) -> Tensor:
     """Per-rollout PAE cross-entropy ``(N,)`` over valid (frame ``i``, resolved CA ``j``) pairs."""
     with fp32_autocast_off(logits.device):
-        k = pred.shape[0] // target.shape[0]
-        t_coords, t_res, tok, fidx = _repeat(k, target, resolved, token_mask, frame_atom_idx)
+        t_coords, t_res, tok, fidx = _match_rows(
+            pred.shape[0], target, resolved, token_mask, frame_atom_idx
+        )
         true_frames, true_centers, true_ok = token_frames(t_coords, fidx, t_res, tok)
         pred_frames, pred_centers, pred_ok = token_frames(pred, fidx, torch.ones_like(t_res), tok)
         delta = express_in_frames(true_frames, true_centers) - express_in_frames(
@@ -286,8 +386,9 @@ def pde_loss(
 ) -> Tensor:
     """Per-rollout PDE cross-entropy ``(N,)`` over pairs of resolved representative atoms."""
     with fp32_autocast_off(logits.device):
-        k = pred.shape[0] // target.shape[0]
-        t_coords, t_res, tok, rep_idx = _repeat(k, target, resolved, token_mask, rep_atom_idx)
+        t_coords, t_res, tok, rep_idx = _match_rows(
+            pred.shape[0], target, resolved, token_mask, rep_atom_idx
+        )
         rep_ok = _gather_atoms(t_res, rep_idx) & tok
         err = (
             pair_distances(_gather_atoms(t_coords.float(), rep_idx))

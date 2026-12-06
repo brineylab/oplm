@@ -590,6 +590,7 @@ class FoldRunConfig:
     loss_distogram: float = 0.03
     loss_confidence: float = 1e-4
     loss_pae: float = 1.0
+    min_distillation_plddt: float = 0.7
 
     def __post_init__(self) -> None:
         """Validate the block (crop multiples, probabilities, counts, weights)."""
@@ -629,6 +630,15 @@ class FoldRunConfig:
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"fold.{name} must be finite and >= 0, got {value}")
+        if (
+            isinstance(self.min_distillation_plddt, bool)
+            or not math.isfinite(self.min_distillation_plddt)
+            or not 0.0 <= self.min_distillation_plddt <= 1.0
+        ):
+            raise ValueError(
+                "fold.min_distillation_plddt must be finite and in [0, 1], "
+                f"got {self.min_distillation_plddt!r}"
+            )
 
 
 _CANONICAL_AMINO_ACIDS = frozenset("LAGVSERTIDPKQNFYMHWC")
