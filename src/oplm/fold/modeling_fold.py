@@ -63,9 +63,11 @@ from oplm.fold.losses import (
     diffusion_mse,
     distogram_loss,
     edm_weight,
+    masked_mean,
     pae_loss,
     pde_loss,
     plddt_loss,
+    resolve_symmetric_atoms,
     resolved_loss,
     smooth_lddt,
 )
@@ -145,12 +147,18 @@ class TrainSettings:
     diffusion_microbatch: int | None = None  # samples per denoiser call; None = all at once
     confidence_rollout_steps: int = 20
     weights: LossWeights = LossWeights()
+    min_distillation_plddt: float = 0.7
 
     def __post_init__(self) -> None:
         if self.diffusion_samples < 1 or self.confidence_rollout_steps < 1:
             raise ValueError("diffusion_samples and confidence_rollout_steps must be >= 1")
         if self.diffusion_microbatch is not None and self.diffusion_microbatch < 1:
             raise ValueError("diffusion_microbatch must be >= 1 or None")
+        if (
+            isinstance(self.min_distillation_plddt, bool)
+            or not 0.0 <= self.min_distillation_plddt <= 1.0
+        ):
+            raise ValueError("min_distillation_plddt must be in [0, 1]")
 
 
 @dataclass
@@ -483,10 +491,14 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         t = targets.to(device)
         with fp32_autocast_off(device):
             resolved = t.resolved & f.atom_mask
+            coord_mask = resolved & (
+                ~t.is_distillation[:, None] | (t.plddt >= s.min_distillation_plddt)
+            )
+            supervise_resolved = ~t.is_distillation
             disto = distogram_loss(
                 distogram_logits,
                 t.coords,
-                resolved,
+                coord_mask,
                 f.token_mask,
                 f.distogram_atom_idx,
                 min_dist=cfg.distogram_min_dist,
@@ -508,7 +520,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             S = s.diffusion_samples
             micro = S if s.diffusion_microbatch is None else min(s.diffusion_microbatch, S)
             x_gt = t.coords.float().repeat_interleave(S, 0)
-            res_s = resolved.repeat_interleave(S, 0)
+            res_s = coord_mask.repeat_interleave(S, 0)
             w_s = res_s.float()
             x_aug = mask_unresolved_coords(center_random_augmentation(x_gt, w_s), res_s)
             sigma = cfg.sigma_data * torch.exp(
@@ -535,8 +547,17 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     else run(x_noisy[index], sigma[index])
                 )
                 x_den = x_den.index_put((index,), pred)
-            mse = diffusion_mse(x_den, x_aug, w_s)
-            lddt = smooth_lddt(x_den, x_aug, res_s)
+            x_aug_sym = resolve_symmetric_atoms(
+                x_den,
+                x_aug,
+                res_s,
+                f.res_type,
+                f.token_mask,
+                f.atom_to_token,
+                f.atom_mask,
+            )
+            mse = diffusion_mse(x_den, x_aug_sym, w_s)
+            lddt = smooth_lddt(x_den, x_aug_sym, res_s)
             diffusion_term = (edm_weight(sigma, cfg.sigma_data) * mse).mean()
             lddt_term = lddt.mean()
             # Confidence: a no-grad rollout, then the head on detached trunk outputs.
@@ -555,11 +576,20 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 atom_mask=f.atom_mask,
                 asym_id=f.asym_id,
             )
+            t_rollout_sym = resolve_symmetric_atoms(
+                rollout,
+                t.coords,
+                coord_mask,
+                f.res_type,
+                f.token_mask,
+                f.atom_to_token,
+                f.atom_mask,
+            )
             plddt = plddt_loss(
                 conf.plddt_logits,
                 rollout,
-                t.coords,
-                resolved,
+                t_rollout_sym,
+                coord_mask,
                 f.atom_mask,
                 f.token_mask,
                 t.frame_atom_idx[..., 1],
@@ -568,7 +598,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 conf.pde_logits,
                 rollout,
                 t.coords,
-                resolved,
+                coord_mask,
                 f.token_mask,
                 f.distogram_atom_idx,
                 max_dist=cfg.pae_max_dist,
@@ -577,13 +607,16 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 conf.pae_logits,
                 rollout,
                 t.coords,
-                resolved,
+                coord_mask,
                 f.token_mask,
                 t.frame_atom_idx,
                 max_dist=cfg.pae_max_dist,
             )
             res = resolved_loss(conf.resolved_logits, resolved, f.atom_mask)
-            confidence = (plddt + pde + res + w.pae * pae).mean()
+            res_term = masked_mean(
+                res, supervise_resolved.repeat_interleave(res.shape[0] // B, 0), (0,)
+            )
+            confidence = plddt.mean() + pde.mean() + res_term + w.pae * pae.mean()
             loss = (
                 w.diffusion_mse * diffusion_term
                 + w.smooth_lddt * lddt_term
@@ -598,7 +631,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             "plddt": plddt.mean().item(),
             "pde": pde.mean().item(),
             "pae": pae.mean().item(),
-            "resolved": res.mean().item(),
+            "resolved": res_term.item(),
             "loops": float(loops),
             "sigma_mean": sigma.mean().item(),
         }

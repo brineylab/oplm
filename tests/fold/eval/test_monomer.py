@@ -77,6 +77,39 @@ def test_score_result_rejects_a_different_atom_layout(fixture_eval_cameo: Path) 
         score_result(t, _result(t.coords, names, len(t.sequence)))
 
 
+def test_score_result_resolves_c2_symmetric_side_chains(fixture_eval_cameo: Path) -> None:
+    from oplm.fold.data.ccd import PROTEIN_1TO3, SYMMETRIC_SWAP_PAIRS
+    from oplm.fold.diffusion import random_rotations
+    from oplm.fold.eval.metrics import lddt as raw_lddt
+
+    (t,), _ = load_targets(fixture_eval_cameo)  # 1crn: contains R, D, E, F, Y
+    flipped = t.coords.copy()
+    seen: set[str] = set()
+    for res_idx, letter in enumerate(t.sequence):
+        code = PROTEIN_1TO3[letter]
+        if code not in SYMMETRIC_SWAP_PAIRS:
+            continue
+        seen.add(code)
+        start = int((t.residue_index == res_idx).nonzero()[0][0])
+        for i_slot, j_slot in SYMMETRIC_SWAP_PAIRS[code]:
+            ai, aj = start + i_slot, start + j_slot
+            flipped[ai], flipped[aj] = flipped[aj].copy(), flipped[ai].copy()
+    assert seen == set(SYMMETRIC_SWAP_PAIRS)
+
+    rot = random_rotations(
+        1,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        generator=torch.Generator().manual_seed(3),
+    )[0].numpy()
+    pred = flipped @ rot + 5.0
+    assert raw_lddt(pred, t.coords, t.resolved, residue_index=t.residue_index) < 0.99
+    scores = score_result(t, _result(pred, t.atom_names, len(t.sequence)))
+    assert scores["lddt"] == pytest.approx(1.0, abs=1e-5)
+    assert scores["lddt_ca"] == pytest.approx(1.0, abs=1e-5)
+    assert scores["tm_score"] == pytest.approx(1.0, abs=1e-5)
+
+
 def test_score_target_folds_and_scores_with_a_tiny_model(fixture_eval_cameo: Path) -> None:
     (t,), _ = load_targets(fixture_eval_cameo)
     row = score_target(tiny_folder(), t, SamplingSettings(seed=0))
