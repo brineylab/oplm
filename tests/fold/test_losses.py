@@ -556,3 +556,38 @@ def test_plddt_loss_compacted_matches_dense_grads_and_empty_neighbors(
     torch.testing.assert_close(far_loss, torch.zeros(2))
     far_loss.sum().backward()
     assert l_far.grad is not None and torch.equal(l_far.grad, torch.zeros_like(l_far))
+
+
+def test_empty_mask_smooth_lddt_and_plddt_stay_fp32_and_ignore_masked_inf() -> None:
+    pred_bf16 = torch.zeros(2, 4, 3, dtype=torch.bfloat16, requires_grad=True)
+    with torch.no_grad():
+        pred_bf16[0, 0, 0] = float("inf")
+        pred_bf16[1, 0, 0] = float("nan")
+    target = torch.tensor(
+        [
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [200.0, 0.0, 0.0], [300.0, 0.0, 0.0]],
+        ]
+    )
+    mask = torch.tensor([[False, False, False, False], [False, True, True, True]])
+    s_loss = smooth_lddt(pred_bf16, target, mask)
+    assert s_loss.dtype == torch.float32
+    torch.testing.assert_close(s_loss, torch.tensor([0.0, 1.0]))
+    s_loss.sum().backward()
+    assert pred_bf16.grad is not None and torch.isfinite(pred_bf16.grad).all()
+
+    logits_bf16 = torch.zeros(1, 4, 10, dtype=torch.bfloat16, requires_grad=True)
+    with torch.no_grad():
+        logits_bf16[0, 0, 0] = float("inf")
+    p_loss = plddt_loss(
+        logits_bf16,
+        target[:1],
+        target[:1],
+        torch.zeros(1, 4, dtype=torch.bool),
+        torch.ones(1, 4, dtype=torch.bool),
+        torch.ones(1, 2, dtype=torch.bool),
+        torch.tensor([[0, 2]]),
+    )
+    assert p_loss.dtype == torch.float32 and torch.equal(p_loss, torch.zeros(1))
+    p_loss.sum().backward()
+    assert logits_bf16.grad is not None and torch.isfinite(logits_bf16.grad).all()

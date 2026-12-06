@@ -301,3 +301,34 @@ def test_training_memory_sweep_script_help() -> None:
     assert proc.returncode == 0, proc.stderr
     for flag in ("--out", "--crops", "--batch-size", "--diffusion-microbatch", "--widths"):
         assert flag in proc.stdout, flag
+
+
+def test_training_memory_sweep_synthetic_protein_batch_builds_valid_packed_batch() -> None:
+    import importlib.util
+
+    from oplm.fold.data.ccd import ReferenceConformers
+    from oplm.fold.losses import token_frames
+
+    spec = importlib.util.spec_from_file_location(
+        "training_memory_sweep", Path("docs/fold/training_memory_sweep.py")
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    batch = mod.synthetic_protein_batch(
+        batch_size=1,
+        crop_size=128,
+        atoms_per_token_budget=14,
+        conformers=ReferenceConformers.load(),
+    )
+    f, t = batch.features, batch.targets
+    assert f.num_tokens == 128 and f.num_atoms == 128 * 14
+    assert int(f.token_mask.sum()) == 128
+    # Valid non-collinear backbone frames and realistic globular < 15 Å neighbor density.
+    _, _, ok = token_frames(t.coords, t.frame_atom_idx, t.resolved, f.token_mask)
+    assert int(ok.sum()) == 128
+    real_coords = t.coords[0, t.resolved[0]]
+    d = torch.cdist(real_coords, real_coords)
+    mean_neighbors = float(((d < 15.0).sum(dim=-1) - 1).float().mean())
+    assert 50.0 <= mean_neighbors <= 400.0, f"unrealistic packing density: {mean_neighbors:.1f}"

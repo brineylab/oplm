@@ -25,7 +25,7 @@ import numpy as np
 import torch
 
 from oplm.fold.configuration_fold import FoldConfig
-from oplm.fold.data.ccd import PROTEIN_RES_TYPES, ReferenceConformers
+from oplm.fold.data.ccd import PROTEIN_1TO3, ReferenceConformers
 from oplm.fold.data.collate import FoldBatch, collate_examples
 from oplm.fold.data.complex import ChainInfo, from_chains_and_atoms
 from oplm.fold.data.featurize import featurize_complex
@@ -34,28 +34,6 @@ from oplm.fold.predict import prefer_expandable_segments
 
 GIB = 2**30
 AMINO = "ACDEFGHIKLMNPQRSTVWY"
-_ONE_TO_THREE = {
-    "A": "ALA",
-    "C": "CYS",
-    "D": "ASP",
-    "E": "GLU",
-    "F": "PHE",
-    "G": "GLY",
-    "H": "HIS",
-    "I": "ILE",
-    "K": "LYS",
-    "L": "LEU",
-    "M": "MET",
-    "N": "ASN",
-    "P": "PRO",
-    "Q": "GLN",
-    "R": "ARG",
-    "S": "SER",
-    "T": "THR",
-    "V": "VAL",
-    "W": "TRP",
-    "Y": "TYR",
-}
 
 
 def synthetic_protein_batch(
@@ -69,14 +47,14 @@ def synthetic_protein_batch(
     """Build a globular synthetic protein ``FoldBatch`` with valid frames and realistic packing."""
     rng = np.random.default_rng(seed)
     examples = []
-    radius = 2.2 * (crop_size ** (1.0 / 3.0))
+    radius = 4.0 * (crop_size ** (1.0 / 3.0))
     for b in range(batch_size):
         seq = "".join(AMINO[int(i)] for i in rng.integers(0, len(AMINO), size=crop_size))
         coords_list: list[np.ndarray] = []
-        # Fibonacci-sphere radial layering gives realistic protein packing (~100-250 atoms < 15 A).
+        # Fibonacci-sphere radial layering gives realistic protein packing (~200-350 atoms < 15 A).
         golden = math.pi * (3.0 - math.sqrt(5.0))
         for i, aa in enumerate(seq):
-            tmpl = conformers[PROTEIN_RES_TYPES[_ONE_TO_THREE[aa]]]
+            tmpl = conformers[PROTEIN_1TO3[aa]]
             frac = (i + 0.5) / crop_size
             r = radius * (frac ** (1.0 / 3.0))
             y = 1.0 - 2.0 * ((i * 0.61803398875) % 1.0)
@@ -86,7 +64,7 @@ def synthetic_protein_batch(
                 [r * rad_xz * math.cos(theta), r * y, r * rad_xz * math.sin(theta)],
                 dtype=np.float32,
             )
-            coords_list.append(tmpl.positions.astype(np.float32) + center[None, :])
+            coords_list.append(tmpl.positions.numpy() + center[None, :])
         atom_coords = np.concatenate(coords_list, axis=0)
         atom_resolved = np.ones(atom_coords.shape[0], dtype=np.bool_)
         complex_obj = from_chains_and_atoms(
