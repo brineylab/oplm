@@ -226,13 +226,16 @@ def test_inputs_embedder_shapes_padding_and_names() -> None:
     f = featurize([ChainSpec("MKV", "A")], pad_tokens_to=8)
     with torch.no_grad():
         out = emb(f)
-    assert out.s_inputs.shape == (1, 8, 417) and out.z_init.shape == (1, 8, 8, 256)
-    assert out.relpos.shape == (1, 8, 8, 256)
+    assert out.s_inputs.shape == (1, 8, 417) and out.z_init is not None
+    assert out.z_init.shape == (1, 8, 8, 256)
+    assert not hasattr(out, "relpos")
+    assert out.relpos_fn(slice(None)).shape == (1, 8, 8, 256)
+    assert out.relpos_fn(slice(5, 6)).shape == (1, 1, 8, 256)
     # order: [atom aggregation 384 | res_type one-hot 33]
     assert out.s_inputs[0, 0, 384 + 14] == 1
     assert out.s_inputs[0, 3:].abs().sum() == 0  # padded tokens: no atoms, zeroed one-hots
     assert (out.s_inputs[0, :3, :384] >= 0).all()  # relu'd aggregation
-    torch.testing.assert_close(out.z_init[0, 5, 6], out.relpos[0, 5, 6])  # bias-free inits
+    torch.testing.assert_close(out.z_init[0, 5, 6], out.relpos_fn(slice(5, 6))[0, 0, 6])
     assert {
         "atom_encoder.atom_linear.weight",
         "pair_init_1.weight",
@@ -241,3 +244,30 @@ def test_inputs_embedder_shapes_padding_and_names() -> None:
     } <= set(emb.state_dict())
     assert "token_bonds.weight" not in emb.state_dict()
     assert emb.rel_pos.embed.weight.shape == (256, 139)
+
+
+def test_inputs_embedder_row_chunking_matches_whole_without_grad() -> None:
+    torch.manual_seed(0)
+    whole_cfg = FoldConfig(
+        trunk_blocks=1,
+        lm_encoder_blocks=1,
+        coda_blocks=1,
+        attention_backend="dense",
+        inference_chunk_size=None,
+    )
+    chunk_cfg = FoldConfig(
+        trunk_blocks=1,
+        lm_encoder_blocks=1,
+        coda_blocks=1,
+        attention_backend="dense",
+        inference_chunk_size=3,
+    )
+    whole = InputsEmbedder(whole_cfg).eval()
+    chunked = InputsEmbedder(chunk_cfg).eval()
+    chunked.load_state_dict(whole.state_dict())
+    f = featurize([ChainSpec("MKVLAG", "A")], pad_tokens_to=8)
+    with torch.no_grad():
+        a, b = whole(f), chunked(f)
+    assert a.z_init is not None and b.z_init is not None
+    torch.testing.assert_close(b.z_init, a.z_init)
+    torch.testing.assert_close(b.relpos_fn(slice(None)), a.relpos_fn(slice(None)))

@@ -90,7 +90,7 @@ def collate_examples(
     examples: Sequence[FoldExample],
     *,
     crop_size: int,
-    atoms_per_token_budget: int = 24,
+    atoms_per_token_budget: int = 14,
     atom_pad_multiple: int = 32,
 ) -> FoldBatch:
     """Stack examples into one :class:`FoldBatch`.
@@ -159,7 +159,7 @@ def collate_rows(
     rows: Sequence[Mapping[str, object]],
     *,
     crop_size: int,
-    atoms_per_token_budget: int = 24,
+    atoms_per_token_budget: int = 14,
     atom_pad_multiple: int = 32,
 ) -> FoldBatch:
     """``collate_examples`` over ``StructureDataset`` rows (``{"id", "example"}`` dicts)."""

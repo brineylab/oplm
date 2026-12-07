@@ -794,6 +794,8 @@ def test_fold_block_defaults_to_none_and_parses_from_overrides(tmp_path: Path) -
     from oplm.config import FoldRunConfig, load_config, serialize_config
 
     assert load_config([]).fold is None
+    defaults = FoldRunConfig()
+    assert defaults.atoms_per_token_budget == 14 and defaults.diffusion_microbatch == 4
     cfg = load_config(
         ["fold.crop_size=256", "fold.model.pair_width=128", "fold.diffusion_microbatch=4"]
     )

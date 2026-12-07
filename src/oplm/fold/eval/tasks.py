@@ -1,7 +1,8 @@
 """``fold_monomer``: held-out monomer accuracy as an eval task (addendum §6, spec §8).
 
-In training the Trainer passes the live model (never the EMA copy) every ``every`` steps;
-``oplm fold eval`` scores saved EMA weights offline with the same scoring code.
+In training the Trainer passes the EMA model once ``n_averaged > 0`` (falling back to the
+unwrapped live model before the first EMA update) every ``every`` steps; ``oplm fold eval`` scores
+saved EMA weights offline with the same scoring code.
 """
 
 from __future__ import annotations
@@ -101,7 +102,7 @@ class FoldMonomerTask(EvalTask["OplmForFolding"]):
         Rank 0 logs a warning for each target that failed, with its error.
 
         Args:
-            model: The live folding model (never the EMA copy), in eval mode.
+            model: The folding model in eval mode (EMA copy when ``n_averaged > 0``, else live).
             accelerator: The Accelerator; ranks take every ``num_processes``-th target.
 
         Returns:
