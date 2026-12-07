@@ -50,12 +50,22 @@ class _FixedBatchTask(FoldTask):
     def step(self, model, batch) -> StepResult:
         return super().step(model, self.fixed)
 
-    def score(self, model, seed: int = 123) -> float:
-        """Loss of the fixed batch in train mode under ``seed`` (noise, masks, loops repeat)."""
+    def score(self, model, seeds: tuple[int, ...] = tuple(range(123, 131))) -> float:
+        """Mean train-mode loss of the fixed batch over fixed seeds (noise, masks, loops repeat)."""
         model.train()
-        torch.manual_seed(seed)
-        with torch.no_grad():
-            return float(super().step(model, self.fixed).loss)
+        rng_state = torch.random.get_rng_state()
+        saved_step = self._micro_step
+        try:
+            losses: list[float] = []
+            with torch.no_grad():
+                for idx, s in enumerate(seeds):
+                    self._micro_step = idx
+                    torch.manual_seed(s)
+                    losses.append(float(super().step(model, self.fixed).loss))
+            return sum(losses) / len(losses)
+        finally:
+            self._micro_step = saved_step
+            torch.random.set_rng_state(rng_state)
 
 
 def test_build_fold_config_infers_lm_shape_and_rejects_bad_keys() -> None:
@@ -137,10 +147,10 @@ def test_trainer_overfits_one_chain(
 
     configure_accelerator_device("cpu", monkeypatch)
     cfg = tiny_fold_run_cfg(
-        tmp_path / "run", fixture_dataset, lm_dir, max_steps=40, batch_size=1, lr=2e-3
+        tmp_path / "run", fixture_dataset, lm_dir, max_steps=80, batch_size=1, lr=2e-3
     )
     cfg.data.train = str(fixture_dataset)
-    cfg.train.scheduler, cfg.train.stable_steps = "wsd_linear", 40  # constant lr: no decay
+    cfg.train.scheduler, cfg.train.stable_steps = "wsd_linear", 80  # constant lr: no decay
     task = _FixedBatchTask()
     task.fixed = next(iter(task.build_dataloader(cfg)))
     callback = FullRecordingCallback()
@@ -149,7 +159,7 @@ def test_trainer_overfits_one_chain(
     trainer.train()
     after = task.score(trainer.model)
     losses = [m["train/loss"] for _, m in callback.train_logs]
-    assert len(losses) == 40 and all(torch.isfinite(torch.tensor(losses)).tolist())
+    assert len(losses) == 80 and all(torch.isfinite(torch.tensor(losses)).tolist())
     assert after < 0.9 * before, (before, after)
     assert "train/distogram" in callback.train_logs[0][1]
 

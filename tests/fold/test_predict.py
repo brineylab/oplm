@@ -75,6 +75,8 @@ def test_fold_result_layout_and_determinism() -> None:
     assert a.atom_chain_index.tolist() == [0] * 24 + [1] * 8 + [2] * 8
     assert 0.0 <= a.ptm <= 1.0 and 0.0 <= a.iptm <= 1.0 and a.pae.shape == (7, 7)
     assert a.best_sample in (0, 1) and a.output.coords.shape[0] == 2
+    assert a.output.distogram_logits is None and a.output.pair is None
+    assert a.output.confidence.pae_logits is None and a.output.confidence.pde_logits is None
     torch.testing.assert_close(a.coords, b.coords)
 
 

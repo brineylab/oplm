@@ -224,3 +224,38 @@ def test_pair_update_block_row_chunking_matches_without_grad() -> None:
     z, mask = _pair(n=7), torch.ones(1, 7, 7)
     with torch.no_grad():
         torch.testing.assert_close(chunked(z, mask), whole(z, mask))
+
+
+def test_recurrence_nested_checkpointing_matches_plain_with_dropout_and_non_grad_z0() -> None:
+    torch.manual_seed(0)
+    rec = Recurrence(_W, coda_blocks=1, dropout=0.25, trimul_backend="reference").train()
+    trunk = PairStack(2, _W, dropout=0.25, trimul_backend="reference").train()
+    z_init = _pair(seed=1)
+    z0 = rec.init_state(z_init, generator=torch.Generator().manual_seed(2))
+    assert not z0.requires_grad
+    mask = torch.ones(1, 6, 6)
+
+    def run(ckpt: bool) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        rec.zero_grad(set_to_none=True)
+        trunk.zero_grad(set_to_none=True)
+        rec.gradient_checkpointing = ckpt
+        trunk.gradient_checkpointing = ckpt
+        torch.manual_seed(11)
+        out = rec.run(
+            trunk,
+            lambda _t: F.dropout(z_init, p=0.25, training=True),
+            z0=z0,
+            pair_mask=mask,
+            num_loops=3,
+            grad_loops=2,
+        )
+        out.square().sum().backward()
+        grads = [p.grad.clone() for m in (rec, trunk) for p in m.parameters() if p.grad is not None]
+        return out.detach(), grads
+
+    out_plain, grads_plain = run(False)
+    out_ckpt, grads_ckpt = run(True)
+    assert len(grads_ckpt) == len(grads_plain) and len(grads_ckpt) > 0
+    torch.testing.assert_close(out_ckpt, out_plain, rtol=1e-5, atol=1e-5)
+    for g_c, g_p in zip(grads_ckpt, grads_plain, strict=True):
+        torch.testing.assert_close(g_c, g_p, rtol=1e-5, atol=1e-5)

@@ -118,6 +118,7 @@ def run_case(
                     num_samples=samples,
                     num_steps=steps,
                     generator=torch.Generator(device="cuda").manual_seed(0),
+                    return_pair_logits=False,
                 )
             torch.cuda.synchronize()
         tracker.peak = max(tracker.peak, torch.cuda.max_memory_allocated())

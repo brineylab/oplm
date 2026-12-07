@@ -82,8 +82,10 @@ error against the fp32 reference than the bf16 reference (`1.10e-2` vs `1.73e-2`
 
 ## Attention primitives
 
-- `pair_biased_attention(q, k, v, bias, key_mask)`: logits `q·k/√d + bias[b,h,i,j]`, keys masked by
-  `key_mask`; a batch row with no valid key returns zeros.
+- `pair_biased_attention(q, k, v, bias, key_mask)`: logits `q·k/√d + bias[b // S,h,i,j]`, keys
+  masked by `key_mask`; accepts a base-batch `bias` whose batch size divides `q`'s (`B_bias | B`)
+  and broadcasts across diffusion samples without copying; a batch row with no valid key returns
+  zeros.
 - `sliding_window_attention(q, k, v, valid, half_window)`: window measured in rank among *valid*
   atoms (`rank = cumsum(valid) - 1`), self always visible, invalid outputs zeroed — matching
   ESMFold2's reference-space semantics.
@@ -119,10 +121,13 @@ and confidence head (`confidence_head`).
   replaces ESM-C, `esmc.py` and the `esmc` extra can be removed.
 - **Prediction & mmCIF output.** `featurize()` builds `FoldFeatures` from `ChainSpec` sequences
   (one LM row per chain with BOS/EOS; atoms padded to 32; tokens padded to 128 on CUDA).
-  `fold()` runs eval-mode inference with deterministic `torch.Generator` seeding, ranks samples by
-  ipTM (complex) or pTM (monomer), and returns a `FoldResult`; `write_mmcif()` writes gemmi mmCIF.
-  Coordinates, the sampler, and confidence math disable outer autocast locally (fp32), while the
-  trunk and confidence pair stack run under bf16 autocast on CUDA.
+  `fold()` runs eval-mode inference with deterministic `torch.Generator` seeding and
+  `return_pair_logits=False` (skipping `distogram_logits`, dropping final `pair` after the
+  confidence input embedder, and releasing `pae_logits`/`pde_logits` as soon as `pae`, `pde`,
+  `ptm`, `iptm`, and `pair_chains_iptm` are computed), ranks samples by ipTM (complex) or pTM
+  (monomer), and returns a `FoldResult`; `write_mmcif()` writes gemmi mmCIF. Coordinates, the
+  sampler, and confidence math disable outer autocast locally (fp32), while the trunk and
+  confidence pair stack run under bf16 autocast on CUDA.
 - **Historical parity evidence.** The initial inference port was verified against upstream
   `biohub/ESMFold2-Fast` across 5 protein/complex fixtures; those archived logs live at pinned
   commit [`70b0daf`](https://github.com/brineylab/oplm/blob/70b0daf/docs/fold/m1/parity-rerun.log).
@@ -182,10 +187,10 @@ centered reference conformers.
 
 Rows yield `{"id": "<entry>_<chain>", "example": FoldExample(features, targets)}`.
 `collate_rows(rows, crop_size=...)` pads tokens to `crop_size` and atoms to
-`atoms_per_token_budget × crop_size` rounded up to 32, stacks LM rows with offset `lm_rows`, and
-rejects over-budget examples rather than truncating. `FoldTargets` carries `coords`, `resolved`,
-`plddt`, 1D `is_distillation` `(B,)`, and `frame_atom_idx` (N/CA/C indices for frame-based
-losses).
+`atoms_per_token_budget × crop_size` (default `14` for protein heavy atoms, rounded up to 32),
+stacks LM rows with offset `lm_rows`, and rejects over-budget examples rather than truncating.
+`FoldTargets` carries `coords`, `resolved`, `plddt`, 1D `is_distillation` `(B,)`, and
+`frame_atom_idx` (N/CA/C indices for frame-based losses).
 
 ## Losses and training
 
@@ -198,8 +203,9 @@ gradient through the last 2 loops and per-loop LM-pair dropout, and the distogra
 the symmetrized final pair. Next, `diffusion_samples` copies of the reference are centered,
 randomly rotated and translated (replacing unresolved/masked-out atoms with the sample's augmented
 centroid so no crystallographic origin leaks into the denoiser), noised at
-`σ = 16 · exp(N(−1.2, 1.5))`, and denoised in microbatches of `diffusion_microbatch` samples (each
-chunk checkpointed when `diffusion_microbatch < diffusion_samples`). A no-grad
+`σ = 16 · exp(N(−1.2, 1.5))`, and denoised in microbatches of `diffusion_microbatch` samples
+(default `4`; each chunk checkpointed when `diffusion_microbatch < diffusion_samples`, sharing the
+precomputed 12-layer DiT `pair_biases` across microbatches). A no-grad
 `confidence_rollout_steps`-step sampler rollout feeds the confidence head on detached trunk
 outputs. Planar $C_2$ side-chain atom ambiguities (`ARG`, `ASP`, `GLU`, `PHE`, `TYR`) are resolved
 on the detached target before diffusion MSE, smooth lDDT, and pLDDT supervision. For distillation
@@ -216,9 +222,9 @@ empty masks):
 | Term | Definition | Default weight |
 | --- | --- | --- |
 | Diffusion MSE | Reference aligned onto detached prediction, `Σ w ‖Δ‖² / (3 Σ w)` over resolved atoms × EDM weight `(σ² + σ_d²) / (σ σ_d)²` (`σ_d = 16`) | `fold.loss_diffusion_mse` (`4.0`) |
-| Smooth lDDT | Pairs < 15 Å in reference, both atoms resolved, `i ≠ j`; `1 − mean ¼ Σ_t sigmoid(t − \|Δd\|)` for `t ∈ {0.5, 1, 2, 4}` Å | `fold.loss_smooth_lddt` (`1.0`) |
+| Smooth lDDT | Pairs < 15 Å in reference (discovered in `no_grad` row tiles into a sparse 1-D neighbor list), both atoms resolved, `i ≠ j`; `1 − mean ¼ Σ_t sigmoid(t − \|Δd\|)` for `t ∈ {0.5, 1, 2, 4}` Å | `fold.loss_smooth_lddt` (`1.0`) |
 | Distogram | Representative-atom (CB, CA for glycine) distances in 64 bins over 2–22 Å (`distogram_{min,max}_dist`), masked mean cross-entropy | `fold.loss_distogram` (`0.03`) |
-| Confidence | pLDDT (50 bins) + PDE (64 bins, 0–32 Å) + resolved (class 0 = resolved) + `fold.loss_pae` × PAE (token CA in N–CA–C frame, 64 bins, 0–32 Å) | `fold.loss_confidence` (`1e-4`) |
+| Confidence | Compacted pLDDT (50 bins, token-contracted readout) + PDE (64 bins, 0–32 Å) + resolved (class 0 = resolved) + `fold.loss_pae` × PAE (token CA in N–CA–C frame, 64 bins, 0–32 Å) | `fold.loss_confidence` (`1e-4`) |
 
 Loss parity, rigid-transform recovery, mask, and degeneracy tests run against frozen Boltz-2
 (`boltz==2.2.1`) oracles under [`tests/fold/oracles/`](../tests/fold/oracles/README.md).
@@ -237,8 +243,11 @@ oplm slurm generate --config configs/fold/proof-w256.yaml --name fold-proof-w256
 
 `FoldTask.build_model` constructs `FoldConfig` from `fold.model` (`build_fold_config`), attaches
 the frozen LM on the process device (bf16 on CUDA; guarding `lm_max_chain_length + 2 <=
-max_position_embeddings` for `OplmModel`), enables block-level gradient checkpointing on the pair
-stacks, and loads a matching `hf/` or `hf_ema/` head when `train.init_from` is set (permitting
+max_position_embeddings` for `OplmModel`), enables non-reentrant activation checkpointing across
+every pair stack, outer recurrence iteration (`Recurrence.run`), pair embedders
+(`LanguageModelShim`, `InputsEmbedder`, `DiffusionConditioning`, `ConfidenceInputEmbedder`), and
+diffusion/atom stacks (`DiffusionTransformer`, `AtomEncoder`, `AtomDecoder`), and loads a matching
+`hf/` or `hf_ema/` head when `train.init_from` is set (permitting
 cross-stage overrides of dropout, chunk size, recurrence loop bounds, noise schedule, and sampling
 hyperparameters while still rejecting architecture shape mismatches). `load_config` automatically
 decouples un-overridden `configs/train/base.yaml` Muon defaults to plain AdamW (`optimizer: adamw`,
@@ -317,32 +326,69 @@ constant number of units, so the maximum length on a device of `M` GiB is about
 `sqrt(M · 2³⁰ / (units · pair_width · 2))`. Compare phases by `start_gib` (pair state held when the
 phase begins) and `peak_gib` (its transient high-water mark).
 
-**Current** (job 35784, measured at `788fece`, code identical to `6468578`; one B200 with 178 GiB,
-cuEquivariance 0.13.0,
-`expandable_segments`; [`fold/inference-memory/788fece.json`](fold/inference-memory/788fece.json)):
+**Current** (measured at `65bbf5a`, flyloft job `d2d16f24` on `coreweave-barcelona`; one NVIDIA B200
+with 178.4 GiB, PyTorch 2.11.0+cu130, cuEquivariance 0.14.0, `expandable_segments:True`;
+[`fold/inference-memory/65bbf5a.json`](fold/inference-memory/65bbf5a.json)):
 
 | Width | Samples | Largest that ran | First OOM | OOM phase | Peak (units) |
 | --- | --- | --- | --- | --- | --- |
-| 128 | 1 | 6144 (173 GiB) | 7168 | before the trunk | 19 |
-| 128 | 5 | 4096 (114 GiB) | 5120 | confidence head | 29 |
-| 256 | 1 | 4096 (149 GiB) | 5120 | before the trunk | 19 |
-| 256 | 5 | 3072 (103 GiB) | 4096 | confidence head | 23 |
+| 256 | 1 | 5632 (167.8 GiB) | 6144 | `lm_encoder` / `parcae.run` | 11 |
+| 256 | 5 | 5632 (167.8 GiB) | 6144 | `lm_encoder` / `parcae.run` | 11 |
 
-At width 256, 4096 tokens, 1 sample, the pair state held entering the trunk is 5 units. The trunk
-and the coda each add 9 at their peak (the fused trimul's own transient is 6 per call), the
-inputs embedder and the LM shim 5 each, and the confidence head 13 on top of the 6 held when it
-starts; with 5 samples its per-sample outputs add 4–9 more. Reserved memory is within 2 % of
-allocated except at width 128 with 5 samples (13–17 %).
+At width 256, 5632 tokens (`pair_unit_gib = 15.125 GiB`), peak allocated memory is identical for 1
+and 5 samples (`167.84 GiB`, reserved `169.27 GiB`, `< 0.9%` fragmentation overhead): `parcae.run`
+enters with 2 held units (`inj_pair` and `z0`) and peaks at 11 units (9 units transient for fused
+trimul + residual), `parcae.readout` and `confidence_head.forward` each enter with 1 held unit and
+peak at 10 units (`152.7–152.8 GiB`), and `structure_head.prepare` / `sample` peak at 3.8 / 1.8
+units (`58.8` / `28.3 GiB`). Compared to the pre-Phase-3 reference at `788fece`
+([`fold/inference-memory/788fece.json`](fold/inference-memory/788fece.json): width 256 capped at
+4096 tokens / 19 units for `S=1` and 3072 tokens / 23 units for `S=5`), peak memory at 4096 tokens
+drops from 149 GiB to 89.2 GiB (`S=1`) and maximum 5-sample complex length increases from 3072 to
+5632 tokens (+83%).
+
+**Single-GPU checkpointed training** (same B200 job `d2d16f24`, width 256, `batch_size=1`,
+`diffusion_samples=8`, `diffusion_microbatch=4`, `loops=3`, `grad_loops=2`,
+`atoms_per_token_budget=14`, full forward + backward + AdamW step;
+[`fold/inference-memory/65bbf5a-training.json`](fold/inference-memory/65bbf5a-training.json)):
+
+| Crop | Peak allocated (GiB) | Peak reserved (GiB) | Step time (s) |
+| --- | --- | --- | --- |
+| 384 | 8.1 | 9.0 | 1.24 |
+| 768 | 24.1 | 26.5 | 4.36 |
+| 1024 | 40.7 | 43.7 | 7.83 |
+| 1280 | 62.0 | 67.0 | 12.19 |
+| 1536 | 88.0 | 93.9 | 17.59 |
+| 1792 | 118.8 | 128.9 | 24.17 |
+| 2048 | 154.3 | 164.8 | 30.84 |
+
+These numbers reflect the Phase 3 single-GPU inference and long-crop training memory pass:
+per-layer LM gather + commuted `layer_weights` mix + row-chunked bf16 `LanguageModelShim`,
+on-demand row-sliced `relpos_fn` (no held `emb.relpos`), early `lm_z`/`z_init`/`z` release,
+precomputed 12-layer bf16 DiT `pair_biases` broadcast inside `pair_biased_attention`, bf16
+`ConfidenceHead` base with row-chunked distance/readout projections, token-level contracted
+`plddt_weight`/`resolved_weight` readouts, `return_pair_logits=False` in `fold()` and
+`inference_length_sweep.py`, plus tiled sparse `< 15 Å` `smooth_lddt`, compacted `plddt_loss`,
+nested loop + module activation checkpointing, and protein defaults (`atoms_per_token_budget = 14`,
+`diffusion_microbatch = 4`).
 
 **How to change it.** Everything here changes how prediction runs, not its results:
 `tests/fold/test_modeling.py::test_inference_chunk_size_matches_unchunked` checks chunked
 inference (`inference_chunk_size=3`) directly against unchunked inference (`None`). The knobs:
 
-- `inference_chunk_size` (`FoldConfig`, default 128 rows): per-position pair work (pair
-  transitions, the diffusion pair conditioning, the confidence input embedder) runs this many
-  rows at a time when gradients are off (`oplm.fold.trunk.map_rows`). `None` runs whole tensors.
+- `inference_chunk_size` (`FoldConfig`, default 128 rows): per-position pair work (`LanguageModelShim`,
+  `InputsEmbedder`, pair transitions, diffusion pair conditioning and `pair_biases` projection,
+  confidence input embedder, distance-bin addition, row pooling, and PAE/PDE readouts) runs this
+  many rows at a time when gradients are off (`oplm.fold.trunk.map_rows`). `None` runs whole
+  tensors.
+- `return_pair_logits` (`OplmForFolding.forward` / `ConfidenceHead.forward`, default `True`, set
+  to `False` by `fold()` and `inference_length_sweep.py`): omits `distogram_logits`, final `pair`,
+  `pae_logits`, and `pde_logits` after computing scalar/2D summary metrics so confidence memory
+  stays independent of `num_samples`.
 - `oplm fold predict` / `eval` default `PYTORCH_CUDA_ALLOC_CONF` to `expandable_segments:True`
   unless it is set (`oplm.fold.predict.prefer_expandable_segments`).
+- [`docs/fold/training_memory_sweep.py`](fold/training_memory_sweep.py) sweeps single-GPU
+  checkpointed training peak memory (forward + backward + AdamW step) across crop lengths
+  (`384`–`2048`).
 
 Open work is on the board: the fused trimul's transient (#101) and multi-GPU inference, Fold-CP
 (#105). Rerun the sweep after each change and replace the table above.
@@ -369,5 +415,4 @@ problem; transients were:
 - Fragmentation: reserved memory ran 15–25 % above allocated without expandable segments.
 
 Not done: a staged, row-chunked trimul (would remove most of its 6 units but give up the fused
-kernel's speed, #101), keeping `relpos` as features instead of full-width pairs (2 units held),
-and caching the diffusion pair biases (sampling is not the peak).
+kernel's speed, #101) and multi-GPU Fold-CP (#105).

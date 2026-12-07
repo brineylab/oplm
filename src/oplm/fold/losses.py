@@ -217,29 +217,61 @@ def diffusion_mse(pred: Tensor, target: Tensor, weights: Tensor) -> Tensor:
         return (err * w).sum(-1) / (3.0 * w.sum(-1)).clamp(min=1e-5)
 
 
-def smooth_lddt(pred: Tensor, target: Tensor, mask: Tensor, *, cutoff: float = 15.0) -> Tensor:
+def smooth_lddt(
+    pred: Tensor, target: Tensor, mask: Tensor, *, cutoff: float = 15.0, tile: int = 2048
+) -> Tensor:
     """``1 − smooth lDDT`` per sample ``(N,)``; 0 for a sample with fewer than two masked atoms.
 
     All inputs have ``N`` rows; the caller repeats the base batch (unlike the rollout losses). A
     sample with two or more masked atoms but no pair under ``cutoff`` returns 1.0 (no gradient
     either way).
 
-    Each sample is compacted to its masked atoms before the ``(n, n)`` distance matrices are
-    formed, so a padded 9216-atom crop costs its real atoms squared, not the budget squared.
+    Masked atoms are compacted per sample and ``< cutoff`` neighbor pairs are discovered in row
+    tiles under ``torch.no_grad()`` (``O(k · tile)`` peak), so the autograd graph only
+    materializes the sparse 1-D neighbor list rather than a dense ``(k, k)`` distance matrix.
     """
+    if tile < 1:
+        raise ValueError(f"tile must be >= 1; got {tile!r}")
     with fp32_autocast_off(pred.device):
         out = []
+        zero_hook = pred[:, :0].sum(dim=(1, 2)).float()
         for n in range(pred.shape[0]):
             idx = mask[n].nonzero(as_tuple=True)[0]
-            if idx.numel() < 2:
-                out.append(pred.new_zeros(()))
+            k = idx.numel()
+            if k < 2:
+                out.append(pred.new_zeros((), dtype=torch.float32) + zero_hook[n])
                 continue
-            d_true = pair_distances(target[n, idx].float())
-            d_pred = pair_distances(pred[n, idx].float())
-            pair = (d_true < cutoff) & ~torch.eye(idx.numel(), dtype=torch.bool, device=pred.device)
+            t_c = target[n, idx].float()
+            with torch.no_grad():
+                ii_chunks: list[Tensor] = []
+                jj_chunks: list[Tensor] = []
+                d_true_chunks: list[Tensor] = []
+                col_ids = torch.arange(k, device=pred.device)
+                for start in range(0, k, tile):
+                    end = min(start + tile, k)
+                    row_ids = torch.arange(start, end, device=pred.device)
+                    d_tile = torch.sqrt(
+                        ((t_c[start:end, None, :] - t_c[None, :, :]) ** 2).sum(-1) + 1e-8
+                    )
+                    hit = (d_tile < cutoff) & (row_ids[:, None] != col_ids[None, :])
+                    ri, cj = hit.nonzero(as_tuple=True)
+                    if ri.numel():
+                        ii_chunks.append(ri + start)
+                        jj_chunks.append(cj)
+                        d_true_chunks.append(d_tile[ri, cj])
+                ii = torch.cat(ii_chunks) if ii_chunks else None
+                jj = torch.cat(jj_chunks) if jj_chunks else None
+                d_true = torch.cat(d_true_chunks) if d_true_chunks else None
+            if ii is None or jj is None or d_true is None:
+                out.append(pred.new_ones((), dtype=torch.float32) + zero_hook[n])
+                continue
+            p_c = pred[n, idx].float()
+            d_pred = torch.sqrt(((p_c[ii] - p_c[jj]) ** 2).sum(-1) + 1e-8)
             diff = (d_true - d_pred).abs()
-            eps = sum(torch.sigmoid(t - diff) for t in _LDDT_THRESHOLDS) / len(_LDDT_THRESHOLDS)
-            out.append(1.0 - (eps * pair).sum() / (pair.sum() + 1e-5))
+            eps = sum(
+                (torch.sigmoid(t - diff) for t in _LDDT_THRESHOLDS), diff.new_zeros(())
+            ) / len(_LDDT_THRESHOLDS)
+            out.append(1.0 - eps.sum() / (float(ii.numel()) + 1e-5))
         return torch.stack(out)
 
 
@@ -325,30 +357,52 @@ def plddt_loss(
     """Per-rollout pLDDT cross-entropy ``(N,)`` (per-atom lDDT target, ``bins`` from the logits).
 
     ``rep_atom_idx`` picks the atom each token is scored against: the model passes the token
-    center atom (CA), ``frame_atom_idx[..., 1]``.
+    center atom (CA), ``frame_atom_idx[..., 1]``. Target distances run under ``torch.no_grad()``
+    after compacting each row onto its resolved real atoms and valid center atoms.
     """
     with fp32_autocast_off(logits.device):
         t_coords, t_res, a_mask, tok, rep_idx = _match_rows(
             pred.shape[0], target, resolved, atom_mask, token_mask, rep_atom_idx
         )
-        A = pred.shape[1]
-        t_reps, p_reps = (
-            _gather_atoms(t_coords.float(), rep_idx),
-            _gather_atoms(pred.float(), rep_idx),
-        )
-        rep_ok = _gather_atoms(t_res, rep_idx) & tok
-        d_true = torch.sqrt(((t_coords.float()[:, :, None] - t_reps[:, None]) ** 2).sum(-1) + 1e-8)
-        d_pred = torch.sqrt(((pred.float()[:, :, None] - p_reps[:, None]) ** 2).sum(-1) + 1e-8)
-        own = rep_idx[:, None, :] == torch.arange(A, device=pred.device)[None, :, None]
-        scored = t_res[:, :, None] & rep_ok[:, None, :] & ~own & (d_true < cutoff)
-        l1 = (d_true - d_pred).abs()
-        score = sum((l1 < t).float() for t in _LDDT_THRESHOLDS) / len(_LDDT_THRESHOLDS)
-        n_scored = scored.float().sum(-1)
-        # Multiply by the reciprocal: this reproduces Boltz-2's binning of exact-edge lDDT values
-        # (its reciprocal product lands one ulp low); systematic, do not revert to division.
-        lddt = (1e-10 + (score * scored).sum(-1)) * (1.0 / (1e-10 + n_scored))
-        ce = _binned_cross_entropy(logits, lddt, float(logits.shape[-1]))
-        return masked_mean(ce, t_res & a_mask & (n_scored > 0), (-1,))
+        bins = float(logits.shape[-1])
+        zero_hook = logits[:, :0].sum(dim=(1, 2)).float()
+        out = []
+        for n in range(pred.shape[0]):
+            with torch.no_grad():
+                active_atoms = (t_res[n] & a_mask[n]).nonzero(as_tuple=True)[0]
+                rep_ok = t_res[n, rep_idx[n]] & tok[n]
+                active_reps = rep_ok.nonzero(as_tuple=True)[0]
+                sup_atoms: Tensor | None = None
+                lddt: Tensor | None = None
+                if active_atoms.numel() > 0 and active_reps.numel() > 0:
+                    rep_atom_ids = rep_idx[n, active_reps]
+                    t_a = t_coords[n, active_atoms].float()
+                    p_a = pred[n, active_atoms].float()
+                    t_r = t_coords[n, rep_atom_ids].float()
+                    p_r = pred[n, rep_atom_ids].float()
+                    d_true = torch.sqrt(((t_a[:, None] - t_r[None, :]) ** 2).sum(-1) + 1e-8)
+                    d_pred = torch.sqrt(((p_a[:, None] - p_r[None, :]) ** 2).sum(-1) + 1e-8)
+                    own = rep_atom_ids[None, :] == active_atoms[:, None]
+                    scored = ~own & (d_true < cutoff)
+                    n_scored = scored.float().sum(-1)
+                    sup = n_scored > 0
+                    if sup.any():
+                        l1 = (d_true[sup] - d_pred[sup]).abs()
+                        score = sum((l1 < t).float() for t in _LDDT_THRESHOLDS) / len(
+                            _LDDT_THRESHOLDS
+                        )
+                        # Multiply by the reciprocal: reproduces Boltz-2's binning of exact-edge
+                        # lDDT values (reciprocal lands one ulp low); do not revert to division.
+                        lddt = (1e-10 + (score * scored[sup]).sum(-1)) * (
+                            1.0 / (1e-10 + n_scored[sup])
+                        )
+                        sup_atoms = active_atoms[sup]
+            if sup_atoms is None or lddt is None:
+                out.append(logits.new_zeros((), dtype=torch.float32) + zero_hook[n])
+                continue
+            ce = _binned_cross_entropy(logits[n, sup_atoms], lddt, bins)
+            out.append(ce.mean())
+        return torch.stack(out)
 
 
 def pae_loss(

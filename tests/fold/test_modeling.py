@@ -197,6 +197,39 @@ def test_inference_encodes_the_lm_pair_once_with_the_same_result() -> None:
     torch.testing.assert_close(once.coords, per_loop.coords.detach())
 
 
+def test_inference_allocates_z0_after_lm_encoder_and_releases_z_init(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch.manual_seed(0)
+    model = OplmForFolding(_tiny_cfg()).eval()
+    f = _features()
+    hs = torch.randn(1, f.num_tokens, 3, 32)
+    order: list[str] = []
+    captured_emb: list[Any] = []
+    orig_embed = model.input_embedder.forward
+
+    def rec_embed(*args: Any, **kwargs: Any) -> Any:
+        emb = orig_embed(*args, **kwargs)
+        captured_emb.append(emb)
+        return emb
+
+    orig_init_state = model.parcae.init_state
+
+    def rec_init_state(*args: Any, **kwargs: Any) -> Any:
+        order.append("init_state")
+        return orig_init_state(*args, **kwargs)
+
+    model.lm_encoder.register_forward_hook(lambda *_: order.append("lm_encoder"))
+    monkeypatch.setattr(model.input_embedder, "forward", rec_embed)
+    monkeypatch.setattr(model.parcae, "init_state", rec_init_state)
+
+    with torch.no_grad():
+        model(f, lm_hidden_states=hs, num_loops=2, generator=torch.Generator().manual_seed(0))
+
+    assert order == ["lm_encoder", "init_state"]
+    assert captured_emb and captured_emb[0].z_init is None
+
+
 def test_forward_accepts_precomputed_lm_states_and_z0() -> None:
     torch.manual_seed(0)
     model = OplmForFolding(_tiny_cfg()).eval()
@@ -247,11 +280,27 @@ def test_from_pretrained_resolves_the_lm_from_config(tmp_path: Path) -> None:
 
 def test_gradient_checkpointing_reaches_every_pair_stack() -> None:
     model = OplmForFolding(_tiny_cfg())
+    checkpointed = [
+        model.folding_trunk,
+        model.lm_encoder,
+        model.parcae,
+        model.parcae.output_stack,
+        model.language_model,
+        model.input_embedder,
+        model.input_embedder.atom_encoder,
+        model.structure_head.conditioning,
+        model.structure_head.atom_encoder,
+        model.structure_head.token_transformer,
+        model.structure_head.atom_decoder,
+        model.confidence_head.input_embedder,
+        model.confidence_head.folding_trunk,
+    ]
     model.gradient_checkpointing_enable()
-    assert model.folding_trunk.gradient_checkpointing
-    assert model.confidence_head.folding_trunk.gradient_checkpointing
+    for mod in checkpointed:
+        assert getattr(mod, "gradient_checkpointing", False), type(mod).__name__
     model.gradient_checkpointing_disable()
-    assert not model.lm_encoder.gradient_checkpointing
+    for mod in checkpointed:
+        assert not getattr(mod, "gradient_checkpointing", True), type(mod).__name__
 
 
 def test_from_pretrained_resolves_an_esmc_identifier_through_the_adapter(
@@ -423,3 +472,27 @@ def test_distillation_coord_mask_and_resolved_loss_supervision(
     assert mixed_out.metrics["resolved"] == pytest.approx(
         both_exp_out.metrics["resolved"], rel=1e-4, abs=1e-4
     )
+
+
+def test_forward_return_pair_logits_false_drops_pair_outputs_and_matches_scores() -> None:
+    torch.manual_seed(0)
+    model = OplmForFolding(_tiny_cfg()).eval()
+    model.attach_lm(tiny_lm())
+    f = _features()
+    with torch.no_grad():
+        full = model(f, num_samples=2, generator=torch.Generator().manual_seed(3))
+        slim = model(
+            f,
+            num_samples=2,
+            generator=torch.Generator().manual_seed(3),
+            return_pair_logits=False,
+        )
+    assert full.distogram_logits is not None and full.pair is not None
+    assert full.confidence.pae_logits is not None and full.confidence.pde_logits is not None
+    assert slim.distogram_logits is None and slim.pair is None
+    assert slim.confidence.pae_logits is None and slim.confidence.pde_logits is None
+    torch.testing.assert_close(slim.coords, full.coords)
+    torch.testing.assert_close(slim.confidence.plddt, full.confidence.plddt)
+    torch.testing.assert_close(slim.confidence.pae, full.confidence.pae)
+    torch.testing.assert_close(slim.confidence.ptm, full.confidence.ptm)
+    torch.testing.assert_close(slim.confidence.iptm, full.confidence.iptm)

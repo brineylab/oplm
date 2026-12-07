@@ -18,8 +18,10 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from oplm.fold.pair import outer_product_difference
+from oplm.fold.trunk import map_rows
 from oplm.model import OplmModel
 
 if TYPE_CHECKING:
@@ -61,15 +63,37 @@ class LanguageModelShim(nn.Module):
         self.pair_proj = nn.Linear(config.lm_hidden_size, config.pair_width, bias=False)
         self.single_to_pair = SingleToPair(config.pair_width, config.pair_width, config.pair_width)
         self.pair_output_norm = nn.LayerNorm(config.pair_width, eps=config.layer_norm_eps)
+        self.row_chunk_size = config.inference_chunk_size
+        self.gradient_checkpointing = False
 
     def mix(self, hidden_states: Tensor) -> Tensor:
-        """Per-state LayerNorm + projection, then the softmax-weighted sum over states."""
-        h = self.pair_proj(self.pair_input_norm(hidden_states))
-        weights = torch.softmax(self.layer_weights.float(), dim=0).to(h.dtype)
-        return torch.einsum("k,blkc->blc", weights, h)
+        """Per-state LayerNorm, softmax-weighted sum over states, then bias-free projection."""
+        normed = self.pair_input_norm(hidden_states)
+        weights = torch.softmax(self.layer_weights.float(), dim=0).to(normed.dtype)
+        mixed = torch.einsum("k,blkd->bld", weights, normed)
+        return self.pair_proj(mixed)
+
+    def _forward_impl(self, hidden_states: Tensor) -> Tensor:
+        x = self.single_to_pair.downproject(self.mix(hidden_states))
+        out_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if hidden_states.is_cuda and torch.is_autocast_enabled("cuda")
+            else x.dtype
+        )
+
+        def rows(sl: slice) -> Tensor:
+            xi = x[:, sl, None, :]
+            xj = x[:, None, :, :]
+            pair = torch.cat([xi * xj, xi - xj], dim=-1)
+            y = self.single_to_pair.output_fc2(F.gelu(self.single_to_pair.output_fc1(pair)))
+            return self.pair_output_norm(y).to(out_dtype)
+
+        return map_rows(rows, x.shape[1], self.row_chunk_size)
 
     def forward(self, hidden_states: Tensor) -> Tensor:
-        return self.pair_output_norm(self.single_to_pair(self.mix(hidden_states)))
+        if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+            return checkpoint(self._forward_impl, hidden_states, use_reentrant=False)
+        return self._forward_impl(hidden_states)
 
 
 def lm_state_count(lm: nn.Module) -> int:
@@ -111,10 +135,16 @@ def frozen_lm_hidden_states(
             output_hidden_states=True,
             return_dict=True,
         )
-    states = torch.stack(tuple(out.hidden_states), dim=2)  # (C, T, K, D)
-    if dtype is not None:
-        states = states.to(dtype)
-    gathered = states[features.lm_rows, features.lm_positions]  # (B, L, K, D)
+    # Gather per layer before stacking so full padded chain states across all layers are
+    # never simultaneously materialized as one (C, T, K, D) tensor.
+    per_layer = []
+    for layer_state in out.hidden_states:
+        s = layer_state[features.lm_rows, features.lm_positions]
+        if dtype is not None:
+            s = s.to(dtype)
+        per_layer.append(s)
+    del out
+    gathered = torch.stack(per_layer, dim=2)  # (B, L, K, D)
     return gathered * features.token_mask[..., None, None].to(gathered.dtype)
 
 
