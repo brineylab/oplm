@@ -1,0 +1,6 @@
+# ~625M parameters
+# 32 width:depth ratio
+model:
+  hidden_size: 1152
+  num_hidden_layers: 36
+  num_attention_heads: 18
