@@ -333,6 +333,15 @@ def test_all_presets_pass_strict_validation(preset: str) -> None:
     assert isinstance(cfg.model, OplmModelConfig)
 
 
+def test_600m_preset_uses_64_dimensional_heads() -> None:
+    cfg = load_config(["--preset", "600M"])
+    assert cfg.model.hidden_size == 1152
+    assert cfg.model.num_hidden_layers == 36
+    assert cfg.model.num_attention_heads == 18
+    assert cfg.model.head_dim == 64
+    assert cfg.model.intermediate_size == 3072
+
+
 def test_800m_preset_uses_64_dimensional_heads() -> None:
     cfg = load_config(["--preset", "800M"])
     assert cfg.model.hidden_size == 1280

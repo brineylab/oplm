@@ -36,7 +36,7 @@ describe a *run* and are not part of the `hf/` export.
 Config sources are merged in this order; later sources win:
 
 1. In-package defaults — `src/oplm/configs/{model,train,data}/base.yaml`
-2. Optional size preset — `--preset {50M,170M,400M,800M,1B,3B,6B,12B}`
+2. Optional size preset — `--preset {50M,170M,400M,600M,800M,1B,3B,6B,12B}`
 3. Optional YAML file — `--config path.yaml`
 4. Dotlist overrides — e.g. `model.num_hidden_layers=24 train.lr=3e-4`
 
@@ -92,6 +92,7 @@ only the core dimensions; everything else inherits the defaults below.
 | `50M`   |      ~50M   |     16 |    512 |     8 |       64 |
 | `170M`  |     ~170M   |     24 |    768 |    12 |       64 |
 | `400M`  |     ~400M   |     32 |   1024 |    16 |       64 |
+| `600M`  |     ~625M   |     36 |   1152 |    18 |       64 |
 | `800M`  |     ~800M   |     40 |   1280 |    20 |       64 |
 | `1B`    |     ~1.6B   |     50 |   1600 |    25 |       64 |
 | `3B`    |     ~3.3B   |     64 |   2048 |    32 |       64 |
