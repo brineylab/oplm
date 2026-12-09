@@ -137,14 +137,25 @@ self-documenting for filtering, re-weighting, and paper methods tables:
 columns via `pq.ParquetFile.read_row_group(rg_idx, columns=...)`, making extra provenance columns
 completely free at training time.)*
 
-### 1.4 Directory Layout, Row-Group Sizing & Mandatory Global Shuffle
+### 1.4 Directory Layout (`shards/` + `catalog.parquet` + `views/`), Row-Group Sizing & Global Shuffle
 
-- **One shard directory per corpus:** Keep every source in its own directory (`pdb_bioassemblies/`,
-  `sabdab/`, `mgnify_long/`, `mgnify_short/`, `afdb_swissprot_clean/`, `pdb_disordered/`,
-  `afdb_heterodimers/`, `afdb_homodimers/`, `teddymer/`, `abag_distill_asd_pilot/`,
-  `abag_distill_lit/`), each containing `shard-00000.parquet` … `shard-NNNNN.parquet` plus a
-  `summary.json` build record. Mix sources exclusively via `data.train` YAML fractions in
-  `InterleavedDataset` so stage curricula and mix ablations **never rewrite Parquet files**.
+- **Three-part corpus layout (zero-copy ablations):** Every training corpus lives in its own
+  directory (`corpora/<name>/`) containing:
+  1. `shards/shard-00000.parquet` … `shard-NNNNN.parquet`: Pure 9-column `STRUCTURE_SCHEMA`
+     (`compression="zstd"`, `row_group_size <= 512`). Outer `Seq40`/`Seq50` (or
+     `(Antigen_40, Epitope)`) clusters are globally shuffled (`seed = 0`) and each cluster's
+     retained members (`1..M_cap`) are written **contiguously within a single row group** (flushed
+     before 512 rows so no cluster straddles a row-group boundary).
+  2. `catalog.parquet`: Mutable metadata table (`(shard_idx, rg_idx, rg_offset, local_row, id)` +
+     quality metrics, multi-tier cluster IDs, structural-delta FPS ranks, and anti-leakage flags).
+     Adding new clusterings or filter criteria never rewrites heavy coordinate shards.
+  3. `views/<ablation>.parquet`: Lightweight `structure_view_v1` manifests (`~1–25 MB`, built via
+     `oplm.fold.data.views.write_view`) consumed natively by `StructureDataset` with `< 0.1 s`
+     startup, `1x` sequential column-pruned row-group reads, and deterministic splitmix64 nested
+     per-epoch redraws (`reps`, `flat`/`top-K`, `uniform_member`, or 2/3-tier `nested`).
+     Ultra-sparse `< 5%` anneal views can optionally be compacted via `materialize_view_flat()`.
+  4. `summary.json`: Build provenance and filter survival record.
+  Mix sources exclusively via `data.train` YAML fractions in `InterleavedDataset`.
 - **Row-group size = `256–512` structures (NOT `10,000`):** Sequence shards in
   [`../data.md`](../data.md) use 10,000-row groups because raw ASCII sequences are ~0.3 KB/row. A
   1,000-residue structure holds ~8,000 atoms (~135 KB/row of `float32`/`bool` lists). At 10,000
@@ -153,10 +164,10 @@ completely free at training time.)*
   shard file, ~200–800 MB compressed with `compression="zstd"`) bounds worker RAM to ~35–70 MB
   while preserving sequential `1×` read amplification.
 - **Mandatory post-build seeded global shuffle:** Never leave final training shards sorted by
-  sequence length, PDB ID, UniProt accession, or cluster ID (`ShardedProteinDataset` streams
+  sequence length, PDB ID, UniProt accession, or fold supercluster (`ShardedProteinDataset` streams
   contiguous shard slices per `(rank, worker)`; see
-  [`../data.md`, *Why the data is shuffled*](../data.md#why-the-data-is-shuffled)). Run a seeded
-  out-of-core bucket shuffle across shards before writing the final `train/` directory.
+  [`../data.md`, *Why the data is shuffled*](../data.md#why-the-data-is-shuffled)). Shuffle outer
+  `Seq40`/`Seq50` (or interface/epitope) clusters globally before writing `shards/`.
 
 ### 1.5 Standalone Writer & `oplm` Round-Trip Validation Snippet
 
@@ -234,13 +245,13 @@ the **AFDB Proteome-Scale Quaternary Release** (`bioRxiv 2026.03.27.714458`).
 | `pdb_bioassemblies/` | Experimental monomers + multimers | wwPDB mmCIF (`_pdbx_struct_assembly`) | ~180k–220k assemblies (~35k clusters) | X-ray/cryo-EM `≤ 4.5 Å`, no NMR, bioassembly expanded, clash filtered, 40% cluster weights |
 | `sabdab/` | Experimental Ab–Ag (`VH+VL`, `VHH`) | SAbDab + wwPDB bioassemblies | ~6k–9k complexes (~2k clusters) | `≤ 3.5 Å`, verified Ab–Ag interface `< 5 Å`, IMGT boundaries for stochastic `Fab -> Fv` truncation |
 | `pdb_peptides/` *(opt.)* | Experimental peptide–receptor | PDB / BioLiP peptide interfaces | ~15k–25k complexes | Peptide chain `5–35` aa with `≥ 5` heavy-atom contacts `< 5 Å` to receptor |
-| `mgnify_long/` | Monomer distillation (`L ≥ 200`) | OpenFold3 AWS Open Data (`CC-BY 4.0`) | ~8M–13M monomers | `200 ≤ L ≤ 1024`, mean `pLDDT ≥ 0.70`, globularity `> 0.5`, 40% cluster cap `K ≤ 5–10` |
-| `mgnify_short/` | Monomer distillation (`L < 200`) | OpenFold3 AWS Open Data (`CC-BY 4.0`) | ~400k monomers | `50 ≤ L < 200`, mean `pLDDT ≥ 0.70`, globularity `> 0.5` |
-| `afdb_swissprot_clean/` | High-fidelity monomer anneal | AFDB v4 SwissProt (`CC-BY 4.0`) | ~270k–500k monomers | Mean `pLDDT ≥ 0.85`, `std(pLDDT) < 0.15`, globularity `> 0.5` (SimpleFold Stage-B fidelity) |
-| `pdb_disordered/` | Disordered cross-distillation | OpenFold3 AWS Open Data (`CC-BY 4.0`) | ~27k–44k structures | AF2-Multimer v2.3 extended IDR targets; **per-source `min_distillation_plddt = 0.0`** |
-| `afdb_heterodimers/` | Heterodimer distillation | AFDB Quaternary (`10.64898/2026.03.27.714458`) | ~100k–500k heterodimers | Joint `ipSAE` + `pDockQ2 ≥ 0.23` (`≥ 0.50` clean tier), clash-free, interface-clustered |
-| `afdb_homodimers/` | Homodimer distillation | AFDB Quaternary (`10.64898/2026.03.27.714458`) | ~500k–1M (capped/clustered) | Joint `ipSAE` + `pDockQ2 ≥ 0.23`, separate directory so homodimers never drown heterodimers |
-| `teddymer/` | Synthetic domain-domain heterodimers | AFDB v4 + TED domain boundaries | ~500k–2M cleaved dimers | Inter-domain `PAE < 5 Å`, `≥ 12` contacts `< 5 Å`, `≥ 5–8` aa linker excised (OpenDDE) |
+| `mgnify_long/` | Monomer distillation (`L ≥ 200`) | OpenFold3 AWS Open Data (`CC-BY 4.0`) | ~8M–13M monomers | `200 ≤ L ≤ 1022`, mean `pLDDT ≥ 0.70`, `pTM ≥ 0.75`, globularity `> 0.5`, 3-tier `Foldseek → Seq50 → Seq90/Delta` |
+| `mgnify_short/` | Monomer distillation (`L < 200`) | OpenFold3 AWS Open Data (`CC-BY 4.0`) | ~400k monomers | `50 ≤ L < 200`, mean `pLDDT ≥ 0.70`, `pTM ≥ 0.75`, globularity `> 0.5` |
+| `afdb_swissprot/` | Lossless high-fidelity monomer anneal | AFDB v4 SwissProt mmCIF (`CC-BY 4.0`) | ~270k–500k monomers | Lossless mmCIF tar, mean `pLDDT ≥ 0.85`, `std(pLDDT) < 0.15`, `pTM ≥ 0.75`, globularity `> 0.5` |
+| `pdb_disordered/` | Disordered cross-distillation | OpenFold3 AWS Open Data (`CC-BY 4.0`) | ~27k–44k structures | AF2-Multimer v2.3 extended IDR targets (`L ≤ 1022`); **per-source `min_distillation_plddt = 0.0`** |
+| `afdb_heterodimers/` | Heterodimer distillation | AFDB Quaternary (`10.64898/2026.03.27.714458`) | ~100k–500k heterodimers | Joint `ipSAE_max ≥ 0.60` + `pDockQ2 ≥ 0.23` (`ipSAE ≥ 0.75, pDockQ2 ≥ 0.50` clean tier), clash-free, 3-tier interface-patch clustered |
+| `afdb_homodimers/` | Homodimer distillation | AFDB Quaternary (`10.64898/2026.03.27.714458`) | ~500k–1M (capped/clustered) | Joint `ipSAE_max ≥ 0.60` + `pDockQ2 ≥ 0.23`, separate directory, 3-tier dimer-face patch clustered |
+| `teddymer/` | Synthetic domain-domain heterodimers | AFDB v4 + TED domain boundaries | ~500k–2M cleaved dimers | Strictly contiguous single-segment TED domains only, inter-domain `PAE < 5 Å`, `≥ 12` contacts `< 5 Å`, `≥ 6–8` aa linker excised |
 | `abag_distill_asd_pilot/` | Pilot Ab–Ag distillation *(temporary)* | ~30k ASD complexes (OpenDDE v1/v2 + ESMFold2) | ~10k–20k consensus complexes | Cross-family `DockQ ≥ 0.50` (OpenDDE vs ESMFold2) + CDR contact & clash gates |
 | `abag_distill_lit/` | Production Ab–Ag distillation *(replaces ASD)* | Literature-mined Ab–Ag pairs + ensemble folding | Target `> 30k–100k+` pairs | Signal-peptide/TM strip + IMGT trim $\to$ OpenDDE v2 + ESMFold2 consensus + Round-2 expansion |
 | *(dynamic)* | Negative non-interacting pairs | On-the-fly pairing in `StructureDataset` | `3–5%` of multimer steps | Unrelated cluster pairs; inter-chain distogram/PAE supervised to max non-contact bin |
@@ -305,23 +316,26 @@ the **AFDB Proteome-Scale Quaternary Release** (`bioRxiv 2026.03.27.714458`).
   CC-BY 4.0) provides pre-folded MGnify monomer distillation sets (~13–16M long monomers
   `L ≥ 200` and ~400k short monomers `L < 200`). Download structure files only (skip raw MSA
   archives, since `oplm.fold` is single-sequence).
-- **Length stratification (OpenFold3/AF3 lesson):** Keep `mgnify_long/` (`200 ≤ L ≤ 1024`) and
-  `mgnify_short/` (`50 ≤ L < 200`) as separate shard directories (roughly `95:5` to `99:1`
-  long:short sampling ratio) so short single-domain folds do not flood fixed-size crops and starve
-  multi-domain packing.
-- **Quality, globularity & cluster-diversity filters (ESMFold2 + SimpleFold):**
-  1. Mean `pLDDT ≥ 0.70` (or `≥ 0.80` for multi-member cluster expansion).
-  2. **Globularity filter (ESMFold2):** require `(count of CA–CA pairs < 8 Å with |i - j| > 4) / L > 0.5`.
-     Rejects unphysical extended rods and fibrous/solenoid hallucinations.
-  3. **40% MMseqs2 clustering & multi-member retention:** Within each 40% cluster, rank members
-     preferring **longer sequences with lower `std(pLDDT)`** (ESMFold2 bias mitigation against
-     trivial short domains and half-disordered chimeras). Keep up to **`K = 5–10` diverse members**
-     per multi-member cluster (SimpleFold `AFESM-E` finding: multi-member retention teaches subtle
-     sequence-variation $\to$ structural-shift sensitivity across homologous sequences).
-- **`afdb_swissprot_clean/` (~270k–500k monomers):** High-confidence AFDB v4 SwissProt subset
-  filtered to **mean `pLDDT ≥ 0.85` and `std(pLDDT) < 0.15`** + globularity `> 0.5`. Used in
-  Stage 3 fidelity annealing (SimpleFold Stage-B insight: dropping noisier metagenomic monomers late
-  snaps bond lengths, rotamers, and local stereochemistry to experimental quality).
+- **Length stratification (OpenFold3/AF3 lesson):** Keep `mgnify_long/` (`200 ≤ L ≤ 1022`,
+  preserving `L + 2 ≤ 1024` for `OplmModel` `max_position_embeddings`) and `mgnify_short/`
+  (`50 ≤ L < 200`) as separate shard directories (roughly `95:5` to `99:1` long:short sampling
+  ratio) so short single-domain folds do not flood fixed-size crops and starve multi-domain packing.
+- **Quality, multi-domain PAE coherence, globularity & 3-tier structural clustering:**
+  1. Mean `pLDDT ≥ 0.70` (or `≥ 0.80` for multi-member cluster expansion) **plus** multi-domain
+     coherence (`teacher_ptm ≥ 0.75` or inter-domain `PAE < 10 Å` where PAE is available, preventing
+     arbitrary floating-domain orientations from injecting global Kabsch MSE noise).
+  2. **Globularity & rod-hallucination filter:** require ESMFold2 contact ratio
+     `(CA–CA pairs < 8 Å with |i - j| > 4) / L > 0.5`, paired with Flory $R_g$ scaling
+     ($R_g \le 2.2 L^{0.38}$ Å) and long-range contacts (`|i - j| ≥ 24`, `≥ L / 5`) tracked in
+     `catalog.parquet` to catch coiled-coil / α-solenoid hallucinations.
+  3. **3-tier `Foldseek → Seq50 → Seq90/Delta` clustering & zero-copy views:** Store multi-member
+     `Seq40`/`Seq50` clusters co-located inside row groups and expose `seq40_reps`, `afesme_topK`,
+     `seq40_nested`, and `foldseek_3tier_delta` (farthest-3D-point `1.2–10 Å` structural-delta
+     cousins) as `views/*.parquet` manifests.
+- **`afdb_swissprot/` (~270k–500k monomers, lossless mmCIF):** High-confidence AFDB v4 SwissProt
+  parsed directly from lossless `swissprot_cif_v4.tar` (avoiding Foldcomp torsion compression noise
+  during Stage-3 stereochemical annealing) with Stage-B view `mean pLDDT ≥ 0.85`,
+  `std(pLDDT) < 0.15`, `pTM ≥ 0.75`, and `globularity > 0.5`.
 
 ### 2.4 `pdb_disordered/` — Disordered Protein Cross-Distillation
 
@@ -342,24 +356,28 @@ the **AFDB Proteome-Scale Quaternary Release** (`bioRxiv 2026.03.27.714458`).
 - **AFDB Proteome-Scale Quaternary Release (`bioRxiv 2026.03.27.714458`, CC-BY 4.0):**
   - ~19.1M candidate homodimers and ~7.6M candidate heterodimers from EMBL-EBI / DeepMind / NVIDIA /
     Seoul National University.
-  - **Filter by `ipSAE` (`ipSAE_min` / `ipSAE_max`) + `pDockQ2 ≥ 0.23` (NOT raw `ipTM`):** Raw
-    `ipTM` penalizes valid complexes carrying disordered N/C termini and passes spurious tail-to-core
-    contacts. Also record a stricter high-precision tier (`pDockQ2 ≥ 0.50` / `ipSAE ≥ 0.50`) for
-    Stage 3 annealing and verify zero inter-chain heavy-atom clashes.
-  - **Separate directories & interface clustering:** Store `afdb_heterodimers/` and
+  - **Filter by `ipSAE_max ≥ 0.60` + `pDockQ2 ≥ 0.23` (NOT raw `ipTM`):** Raw `ipTM` penalizes
+    valid complexes carrying disordered N/C termini and passes spurious tail-to-core contacts. Store
+    a `0.45 / 0.20` permissive master pool in `catalog.parquet` for threshold ablations, apply
+    `ipSAE_max ≥ 0.60, pDockQ2 ≥ 0.23` as the Stage-1/2 default view (`ipSAE_max ≥ 0.75,
+    pDockQ2 ≥ 0.50` clean tier for Stage 3), and verify zero inter-chain heavy-atom clashes.
+  - **Separate directories & 3-tier interface-patch clustering:** Store `afdb_heterodimers/` and
     `afdb_homodimers/` in **separate directories** so 10–20× more abundant obligate symmetric
     homodimers never drown asymmetric heterodimers (sample roughly `2:1` or `1:1` hetero:homo within
-    the multimer-distillation budget). Cluster at the **paired-interface** level (pair of 40% chain
-    clusters) to prevent paralog families from dominating.
+    the multimer-distillation budget). Cluster in 3 tiers (`Fold/Fold-Pair → 3D Interface Patch
+    Jaccard IoU ≥ 0.40 → Paired Seq50/90`) so promiscuous hub patches cannot monopolize capacity
+    and alternative homodimer quaternary modes are preserved.
   - **Hard prerequisite:** Never mix `afdb_homodimers/` (or PDB homomers) into training until
     symmetric-chain permutation alignment is implemented in `losses.py` (Section 3.2).
 - **`teddymer/` — Cleaved Multi-Domain AFDB Interfaces (OpenDDE / Proteina-Complexa):**
   - Take high-confidence multi-domain AFDB v4 monomers (`mean pLDDT ≥ 0.80`) segmented with **TED**
-    (The Encyclopedia of Domains).
+    (The Encyclopedia of Domains), **strictly restricting to contiguous single-segment TED domains**
+    (rejecting discontinuous multi-segment domains so fake covalent bonds are never introduced across
+    spatial gaps).
   - Identify domain pairs `(D_a, D_b)` within the same protein that form a genuine packed interface:
     `≥ 12` heavy-atom contacts `< 5 Å`, mean inter-domain `PAE < 5 Å`, each domain `≥ 50` residues
     with local domain `pLDDT ≥ 0.80`.
-  - **Excise the connecting linker** (trim `≥ 5–8` residues on each side of the cleavage boundary so
+  - **Excise the connecting linker** (trim `≥ 6–8` residues on each side of the cleavage boundary so
     the two severed chain termini do not sit at a fake 1.3 Å covalent peptide bond distance!) and
     write `(D_a, D_b)` as a two-chain heterodimer (`entity_ids = [0, 1]`, `sym_ids = [0, 0]`,
     `is_distillation = True`).
@@ -400,10 +418,10 @@ the **AFDB Proteome-Scale Quaternary Release** (`bioRxiv 2026.03.27.714458`).
      contributing `≥ 3` contacting residues** (drops framework-to-antigen docking artifacts).
   4. **Clash gate:** Zero severe inter-chain backbone clashes (`CA–CA < 3.0 Å`) and `< 2%` heavy-atom
      clash rate (`< 2.0 Å` across chains).
-  5. **Deduplication & capping:** Cluster accepted complexes by `(antigen_cluster_40, CDR-H3_85%)`
-     so a single heavily published antigen (e.g., SARS-CoV-2 RBD, influenza HA) cannot account for
-     more than a capped share of Ab–Ag draws (e.g., cap `≤ 50–100` distinct clonotypes per 40%
-     antigen cluster, or weight by `1 / sqrt(N_antigen_cluster)`).
+  5. **3-tier epitope-aware clustering & deduplication:** Cluster accepted complexes as
+     `Antigen_Seq40 → 3D Epitope Patch (contact-residue Jaccard IoU ≥ 0.40) → Clonotype (CDR-H3_85%)`
+     so a single immunodominant patch on a heavily studied antigen (e.g., SARS-CoV-2 RBD, influenza
+     HA) cannot crowd out cryptic/subdominant epitopes.
 - **Round-2 expansion (TorchFold-style):** After Stage 5 produces a strong `oplm-fold` checkpoint,
   re-fold/re-score rejected or single-teacher-ambiguous literature pairs with `oplm-fold` added to
   the consensus vote to produce a versioned Round-2 distillation release.
