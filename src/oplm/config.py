@@ -14,7 +14,7 @@ from typing import Any, cast
 
 from omegaconf import DictConfig, OmegaConf
 
-AVAILABLE_PRESETS = ("50M", "170M", "400M", "800M", "1B", "3B", "6B", "12B")
+AVAILABLE_PRESETS = ("50M", "170M", "400M", "600M", "800M", "1B", "3B", "6B", "12B")
 
 
 _VALID_SCHEDULERS = (
@@ -956,8 +956,8 @@ def get_preset_config(preset: str) -> DictConfig:
     """Load a model size preset by name.
 
     Args:
-        preset: One of ``"50M"``, ``"170M"``, ``"400M"``, ``"800M"``, ``"1B"``, ``"3B"``,
-            ``"6B"``, ``"12B"``.
+        preset: One of ``"50M"``, ``"170M"``, ``"400M"``, ``"600M"``, ``"800M"``, ``"1B"``,
+            ``"3B"``, ``"6B"``, ``"12B"``.
 
     Returns:
         DictConfig loaded from the preset YAML.
