@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     from torch.optim.swa_utils import AveragedModel
     from torch.utils.data import DataLoader
 
-    from oplm.config import OplmConfig
+    from oplm.config import BatchStage, OplmConfig
     from oplm.data import Reshard
     from oplm.eval.context import EvalContext
     from oplm.eval.evaluator import Evaluator
@@ -348,14 +348,23 @@ class Trainer:
         )
         # Token mode: the global token budget fixes accumulation for this world size. Written
         # into the config and the accelerator before anything reads it, so the loop, the
-        # total-step math and the saved config.yaml all see the value in use.
+        # total-step math and the saved config.yaml all see the base value in use. Dynamic
+        # batch_schedule milestones update the live tracker (_active_tokens_per_step /
+        # _active_grad_accum / accelerator.gradient_accumulation_steps) without mutating
+        # cfg.train so saved config.yaml always stays valid and reloadable.
         self._token_mode = cfg.train.batch_tokens is not None
+        self._batch_stages: tuple[BatchStage, ...] = ()
+        self._active_tokens_per_step: int | None = cfg.train.tokens_per_step
+        self._active_grad_accum: int = cfg.train.gradient_accumulation_steps
         if self._token_mode:
-            from oplm.config import resolve_token_accumulation
+            from oplm.config import resolve_batch_schedule
 
-            accumulation = resolve_token_accumulation(cfg.train, self.accelerator.num_processes)
-            cfg.train.gradient_accumulation_steps = accumulation
-            self.accelerator.gradient_accumulation_steps = accumulation
+            self._batch_stages = resolve_batch_schedule(cfg.train, self.accelerator.num_processes)
+            base_stage = self._batch_stages[0]
+            cfg.train.gradient_accumulation_steps = base_stage.gradient_accumulation_steps
+            self.accelerator.gradient_accumulation_steps = base_stage.gradient_accumulation_steps
+            self._active_tokens_per_step = base_stage.tokens_per_step
+            self._active_grad_accum = base_stage.gradient_accumulation_steps
 
         # Preflight (Task 1.8): allocate + matmul on every rank, right after the
         # Accelerator exists and BEFORE anything below touches checkpoints or data. A
@@ -825,12 +834,18 @@ class Trainer:
         self._reshards: list[Reshard] = []
         self._step_local_samples = 0  # local sequences accumulated across the current opt step
         if self._token_mode:
+            schedule_note = (
+                f", batch_schedule={len(self._batch_stages) - 1} milestone(s)"
+                if len(self._batch_stages) > 1
+                else ""
+            )
             logger.info(
-                "Token mode: %d tokens per step, %d per micro-batch, accumulation %d; "
+                "Token mode: %d tokens per step, %d per micro-batch, accumulation %d%s; "
                 "worker-cycle save alignment is off (each GPU rolls over epochs on its own)",
                 cfg.train.tokens_per_step,
                 cfg.train.batch_tokens,
                 cfg.train.gradient_accumulation_steps,
+                schedule_note,
             )
 
         # Worker-cycle save-alignment deferral (Task 3.3 controller addition): one
@@ -881,6 +896,7 @@ class Trainer:
         # mean loss, pre-clip grad norm (mean/max) and clip fraction, mean sequence length.
         self._window_loss_sum = 0.0
         self._window_steps = 0
+        self._window_token_capacity = 0
         self._window_grad_norm_sum = 0.0
         self._window_grad_norm_max = 0.0
         self._window_clipped = 0
@@ -1102,10 +1118,12 @@ class Trainer:
                 # scaler skipped).
                 if self._ema is not None and not self.accelerator.optimizer_step_was_skipped:
                     self._ema.update_parameters(self._unwrapped_model)
-                current_loss = step_loss_sum / cfg.gradient_accumulation_steps
+                current_loss = step_loss_sum / self._active_grad_accum
                 step_loss_sum = 0.0
                 self._window_loss_sum += current_loss
                 self._window_steps += 1
+                if self._active_tokens_per_step is not None:
+                    self._window_token_capacity += self._active_tokens_per_step
 
                 # Rank-sync the control bundle for this optimizer step in a single
                 # reduce: tokens and samples (so tokens_seen / tokens_delta are rank-identical —
@@ -1239,6 +1257,11 @@ class Trainer:
                 # Logging
                 if self.global_step % cfg.log_every == 0:
                     self._log_step(current_loss)
+
+                # Token-indexed batch-size ramp: apply any newly crossed milestone for the
+                # next optimizer step using the rank-synced self.tokens_seen.
+                if self.global_step < self.total_steps:
+                    self._sync_batch_schedule()
 
                 # Evaluation -- skipped entirely while a drain checkpoint is deferred
                 # (drain_pending): eval can run for minutes, which would burn the SLURM
@@ -1575,6 +1598,9 @@ class Trainer:
             "train/tokens": self.tokens_seen,
             "train/lr": self.scheduler.get_last_lr()[0],
         }
+        if self._token_mode:
+            assert self._active_tokens_per_step is not None
+            metrics["train/tokens_per_step"] = self._active_tokens_per_step
         if self.flops_per_token is not None:
             metrics["train/flops"] = self.flops_per_token * self.tokens_seen
         for key, total in self._window_metric_sums.items():
@@ -1599,13 +1625,12 @@ class Trainer:
         if samples_delta > 0:
             tokens_delta = self.tokens_seen - self._window_tokens_start
             metrics["train/mean_seq_len"] = tokens_delta / samples_delta
-            if self._token_mode and self._window_steps > 0:
+            if self._token_mode and self._window_token_capacity > 0:
                 # Real tokens over capacity: what the packing leaves empty (spec §5.5).
-                tokens_per_step = self.cfg.train.tokens_per_step
-                assert tokens_per_step is not None
-                metrics["train/batch_fill"] = tokens_delta / (self._window_steps * tokens_per_step)
+                metrics["train/batch_fill"] = tokens_delta / self._window_token_capacity
         self._window_loss_sum = 0.0
         self._window_steps = 0
+        self._window_token_capacity = 0
         self._window_grad_norm_sum = 0.0
         self._window_grad_norm_max = 0.0
         self._window_clipped = 0
@@ -1947,6 +1972,7 @@ class Trainer:
             sync_aux(self.global_step, fresh_start=not state.get("distill_aux_restored", False))
         self.epoch = state["epoch"]
         self.tokens_seen = state["tokens_seen"]
+        self._sync_batch_schedule()
         self._samples_seen = int(
             state.get("samples_seen", self.global_step * self._global_effective_batch_size())
         )
@@ -2026,6 +2052,7 @@ class Trainer:
             sync_aux(self.global_step, fresh_start=not state.get("distill_aux_restored", False))
         self.epoch = state["epoch"]
         self.tokens_seen = state["tokens_seen"]
+        self._sync_batch_schedule()
         self._samples_seen = int(
             state.get("samples_seen", self.global_step * self._global_effective_batch_size())
         )
@@ -2274,11 +2301,52 @@ class Trainer:
                 cursor.num_workers,
             )
 
+    def _sync_batch_schedule(self) -> None:
+        """Apply the ``batch_schedule`` stage active for ``self.tokens_seen``.
+
+        No-op unless token mode has at least one configured milestone. When the active
+        stage changes, updates ``accelerator.gradient_accumulation_steps`` and resets
+        ``accelerator.step = 0`` so the upcoming accumulation window has exact length
+        ``stage.gradient_accumulation_steps``.
+        """
+        if len(self._batch_stages) <= 1:
+            return
+        from oplm.config import active_batch_stage
+
+        stage = active_batch_stage(self._batch_stages, self.tokens_seen)
+        if (
+            stage.tokens_per_step == self._active_tokens_per_step
+            and stage.gradient_accumulation_steps == self._active_grad_accum
+        ):
+            return
+        prev_tokens = self._active_tokens_per_step
+        prev_accum = self._active_grad_accum
+        self._active_tokens_per_step = stage.tokens_per_step
+        self._active_grad_accum = stage.gradient_accumulation_steps
+        self.accelerator.gradient_accumulation_steps = stage.gradient_accumulation_steps
+        # Reset Accelerate's micro-step counter so the next accumulation window completes
+        # in exact `stage.gradient_accumulation_steps` micro-batches.
+        self.accelerator.step = 0
+        logger.info(
+            "Batch schedule transition at step %d (tokens=%d, milestone=%d): "
+            "tokens_per_step %s -> %d, gradient_accumulation_steps %d -> %d",
+            self.global_step,
+            self.tokens_seen,
+            stage.tokens,
+            prev_tokens,
+            stage.tokens_per_step,
+            prev_accum,
+            stage.gradient_accumulation_steps,
+        )
+
     def _global_effective_batch_size(self) -> int:
         """Return the batch size of one optimizer step; tokens per step in token mode."""
         if self._token_mode:
-            assert self.cfg.train.tokens_per_step is not None
-            return self.cfg.train.tokens_per_step
+            tokens_per_step = getattr(self, "_active_tokens_per_step", None)
+            if tokens_per_step is None:
+                tokens_per_step = self.cfg.train.tokens_per_step
+            assert tokens_per_step is not None
+            return tokens_per_step
         return int(
             self.cfg.train.batch_size
             * self.cfg.train.gradient_accumulation_steps
