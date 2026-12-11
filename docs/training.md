@@ -262,7 +262,11 @@ step over NVLink, negligible next to the recompute SAC saves back.
   (`oplm.training.optim.Muon`, same update and checkpoint state as `torch.optim.Muon`):
   same-shape matrices are orthogonalized in one stacked call, each rank orthogonalizes only
   the matrices it owns (round-robin), and one sum all-reduce per shape hands every rank the
-  full set of updates. `hsdp` uses `torch.optim.Muon` unchanged.
+  full set of updates. Setting `train.muon_per_head=true` (DDP only) partitions attention
+  `q_proj`/`k_proj`/`v_proj` weights along the head axis (`(num_heads, head_dim, hidden_size)`)
+  and runs Newton–Schulz independently per head with spectral `√(head_dim / hidden_size)`
+  scaling under `muon_adjust_lr_fn=original` so μP width transfer holds. `hsdp` uses
+  `torch.optim.Muon` unchanged (and rejects `train.muon_per_head=true`).
 - `adamw`: a single AdamW. Parameter partitioning (`oplm.training.optim.partition_optimizer_params`)
   classifies parameters by owning module type and init tags: 2-D weights get `weight_decay`, while
   `nn.Embedding` weights, 1-D norm/bias/gate parameters, and identity-initialized recurrence
