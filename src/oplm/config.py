@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import inspect
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
@@ -55,6 +56,12 @@ class TrainConfig:
     # startup from the world size. train.batch_size still sizes eval batches.
     tokens_per_step: int | None = None
     batch_tokens: int | None = None
+    # Optional token-indexed batch-size ramp (token mode only): list of
+    # {tokens: <cumulative_tokens>, tokens_per_step: <new_global_tokens>} entries
+    # with strictly increasing `tokens > 0`. Each milestone takes effect on the
+    # optimizer step immediately after `tokens_seen >= tokens` by updating
+    # gradient_accumulation_steps. None (or empty) keeps `tokens_per_step` fixed.
+    batch_schedule: Any = None
 
     # Optimizer.
     # NOTE: these are conservative *library* fallbacks for bare TrainConfig() /
@@ -291,6 +298,12 @@ class TrainConfig:
                     "token mode (train.batch_tokens) needs train.max_steps: sequences per step "
                     "vary, so train.max_epochs cannot be converted to steps"
                 )
+        milestones = parse_batch_schedule(self.batch_schedule, batch_tokens=self.batch_tokens)
+        self.batch_schedule = (
+            [{"tokens": m.tokens, "tokens_per_step": m.tokens_per_step} for m in milestones]
+            if milestones
+            else None
+        )
         if self.throughput_warmup_steps < 0:
             raise ValueError(
                 f"throughput_warmup_steps must be >= 0, got {self.throughput_warmup_steps}"
@@ -950,6 +963,170 @@ def resolve_token_accumulation(train: TrainConfig, world_size: int) -> int:
             f"(got {train.gradient_accumulation_steps})"
         )
     return accumulation
+
+
+@dataclass(frozen=True)
+class BatchMilestone:
+    """One token-indexed batch-size step-up milestone."""
+
+    tokens: int
+    tokens_per_step: int
+
+
+@dataclass(frozen=True)
+class BatchStage:
+    """One resolved token-mode batch stage for a concrete world size.
+
+    ``tokens`` is the cumulative-token threshold at which the stage activates
+    (``0`` for the base stage from ``train.tokens_per_step``).
+    """
+
+    tokens: int
+    tokens_per_step: int
+    gradient_accumulation_steps: int
+
+
+def parse_batch_schedule(raw: Any, *, batch_tokens: int | None) -> tuple[BatchMilestone, ...]:
+    """Validate and parse ``train.batch_schedule`` into :class:`BatchMilestone` entries.
+
+    Args:
+        raw: ``None`` or a sequence of ``{"tokens": int, "tokens_per_step": int}``
+            mappings (plain dicts or OmegaConf containers). An empty sequence parses to
+            ``()``.
+        batch_tokens: Configured ``train.batch_tokens`` (``None`` outside token mode).
+
+    Returns:
+        Tuple of validated milestones ordered by strictly increasing ``tokens``.
+
+    Raises:
+        ValueError: Non-empty schedule outside token mode, malformed entries, non-positive
+            or non-increasing ``tokens``, or a ``tokens_per_step`` not divisible by
+            ``batch_tokens``.
+    """
+    if raw is None:
+        return ()
+    if OmegaConf.is_config(raw):
+        raw = OmegaConf.to_container(raw, resolve=True)
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(
+            "train.batch_schedule must be a list of {tokens, tokens_per_step} mappings, "
+            f"got {type(raw).__name__}"
+        )
+    if not raw:
+        return ()
+    if batch_tokens is None:
+        raise ValueError(
+            "train.batch_schedule requires token mode "
+            "(set train.tokens_per_step and train.batch_tokens)"
+        )
+
+    milestones: list[BatchMilestone] = []
+    prev_tokens = 0
+    expected_keys = {"tokens", "tokens_per_step"}
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, Mapping):
+            raise ValueError(
+                f"train.batch_schedule[{idx}] must be a {{tokens, tokens_per_step}} mapping, "
+                f"got {type(entry).__name__}"
+            )
+        keys = set(entry.keys())
+        if keys != expected_keys:
+            raise ValueError(
+                f"train.batch_schedule[{idx}] must have exactly keys "
+                f"{sorted(expected_keys)}, got {sorted(keys)}"
+            )
+        tokens = entry["tokens"]
+        tps = entry["tokens_per_step"]
+        if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens <= 0:
+            raise ValueError(
+                f"train.batch_schedule[{idx}].tokens must be an int > 0, got {tokens!r}"
+            )
+        if isinstance(tps, bool) or not isinstance(tps, int) or tps < 1:
+            raise ValueError(
+                f"train.batch_schedule[{idx}].tokens_per_step must be an int >= 1, got {tps!r}"
+            )
+        if tokens <= prev_tokens:
+            raise ValueError(
+                f"train.batch_schedule[{idx}].tokens ({tokens}) must be strictly greater than "
+                f"previous milestone ({prev_tokens})"
+            )
+        if tps % batch_tokens:
+            raise ValueError(
+                f"train.batch_schedule[{idx}].tokens_per_step ({tps}) must be a multiple of "
+                f"train.batch_tokens ({batch_tokens})"
+            )
+        milestones.append(BatchMilestone(tokens=tokens, tokens_per_step=tps))
+        prev_tokens = tokens
+    return tuple(milestones)
+
+
+def resolve_batch_schedule(train: TrainConfig, world_size: int) -> tuple[BatchStage, ...]:
+    """Resolve the base token budget and any ``batch_schedule`` milestones for ``world_size``.
+
+    Validates every milestone up front so a divisibility error fails at startup rather than
+    hours into a training run.
+
+    Args:
+        train: Validated token-mode :class:`TrainConfig`.
+        world_size: Number of training processes (``accelerator.num_processes``).
+
+    Returns:
+        Non-empty tuple of :class:`BatchStage` starting with ``tokens=0`` (the base
+        ``train.tokens_per_step``) followed by each milestone in strictly increasing token
+        order.
+
+    Raises:
+        ValueError: Base or milestone ``tokens_per_step`` is not divisible by
+            ``batch_tokens x world_size``, or ``gradient_accumulation_steps`` conflicts
+            with the derived base accumulation.
+    """
+    base_accum = resolve_token_accumulation(train, world_size)
+    assert train.tokens_per_step is not None and train.batch_tokens is not None
+    per_step = train.batch_tokens * world_size
+    stages = [
+        BatchStage(
+            tokens=0,
+            tokens_per_step=train.tokens_per_step,
+            gradient_accumulation_steps=base_accum,
+        )
+    ]
+    for idx, milestone in enumerate(
+        parse_batch_schedule(train.batch_schedule, batch_tokens=train.batch_tokens)
+    ):
+        if milestone.tokens_per_step % per_step:
+            raise ValueError(
+                f"train.batch_schedule[{idx}].tokens_per_step ({milestone.tokens_per_step}) "
+                f"at tokens={milestone.tokens} must be a multiple of "
+                f"train.batch_tokens x world size ({train.batch_tokens} x {world_size} = "
+                f"{per_step}); change the milestone, batch_tokens or the number of processes"
+            )
+        stages.append(
+            BatchStage(
+                tokens=milestone.tokens,
+                tokens_per_step=milestone.tokens_per_step,
+                gradient_accumulation_steps=milestone.tokens_per_step // per_step,
+            )
+        )
+    return tuple(stages)
+
+
+def active_batch_stage(stages: tuple[BatchStage, ...], tokens_seen: int) -> BatchStage:
+    """Return the :class:`BatchStage` active for ``tokens_seen``.
+
+    Args:
+        stages: Non-empty tuple returned by :func:`resolve_batch_schedule`.
+        tokens_seen: Cumulative global tokens processed so far.
+
+    Returns:
+        The last stage whose ``tokens`` threshold is ``<= tokens_seen``.
+    """
+    active = stages[0]
+    for stage in stages[1:]:
+        if tokens_seen >= stage.tokens:
+            active = stage
+        else:
+            break
+    return active
 
 
 def get_preset_config(preset: str) -> DictConfig:
