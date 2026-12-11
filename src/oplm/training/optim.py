@@ -37,10 +37,16 @@ class AdamwParamGroup:
 
 @dataclass(frozen=True)
 class MuonParamGroup:
-    """Muon parameters sharing one depth LR multiplier."""
+    """Muon parameters sharing one depth LR multiplier and per-head split count.
+
+    ``num_heads == 1`` orthogonalizes each 2-D matrix as a whole; ``num_heads > 1``
+    partitions row dimension 0 into ``(num_heads, rows // num_heads, cols)`` and
+    orthogonalizes each head independently (Per-Head Muon, Kimi K3 §2.5).
+    """
 
     params: list[torch.nn.Parameter]
     lr_mult: float
+    num_heads: int = 1
 
 
 @dataclass(frozen=True)
@@ -81,6 +87,27 @@ _UNTIED_LOOP_NORM_MARKERS = (
 )
 
 _NORM_TYPES = (nn.LayerNorm, nn.RMSNorm, OplmLayerNorm, OplmRMSNorm)
+_PER_HEAD_MUON_NAMES = ("q_proj.weight", "k_proj.weight", "v_proj.weight")
+_PER_HEAD_MUON_SUFFIXES = tuple(f".{name}" for name in _PER_HEAD_MUON_NAMES)
+
+
+def _muon_num_heads(
+    name: str, param: torch.Tensor, model_config: OplmConfig, cfg: TrainConfig
+) -> int:
+    """Return the per-head orthogonalization split count for one Muon parameter."""
+    if not cfg.muon_per_head:
+        return 1
+    if name not in _PER_HEAD_MUON_NAMES and not name.endswith(_PER_HEAD_MUON_SUFFIXES):
+        return 1
+    num_heads = int(getattr(model_config, "num_attention_heads", 1))
+    if num_heads <= 1:
+        return 1
+    if param.shape[0] % num_heads != 0:
+        raise ValueError(
+            f"Per-head Muon parameter {name!r} has {param.shape[0]} output rows, "
+            f"not divisible by num_attention_heads={num_heads}"
+        )
+    return num_heads
 
 
 def _init_value(parent: nn.Module, attr: str, model_config: OplmConfig) -> float | None:
@@ -143,7 +170,7 @@ def partition_optimizer_params(model: nn.Module, cfg: TrainConfig) -> OptimizerP
             owner.setdefault(id(p), (mod, attr))
 
     # Preserve first-seen order of multiplier keys for determinism.
-    muon_buckets: dict[float, list[torch.nn.Parameter]] = {}
+    muon_buckets: dict[tuple[float, int], list[torch.nn.Parameter]] = {}
     # Keyed by the TrainConfig field supplying the decay ("": none), not its value, so the
     # group structure (which checkpoints must match) depends only on which knobs are on.
     adamw_buckets: dict[tuple[str, float, float], list[torch.nn.Parameter]] = {}
@@ -167,7 +194,8 @@ def partition_optimizer_params(model: nn.Module, cfg: TrainConfig) -> OptimizerP
             # with weight_decay=0.0 (never Muon, never decayed toward 0).
             pass
         elif cfg.optimizer == "muon" and param.ndim == 2 and not name.startswith("lm_head."):
-            muon_buckets.setdefault(depth_mult, []).append(param)
+            num_heads = _muon_num_heads(name, param, model_config, cfg)
+            muon_buckets.setdefault((depth_mult, num_heads), []).append(param)
             continue
         elif cfg.weight_decay:
             source = "weight_decay"
@@ -176,7 +204,8 @@ def partition_optimizer_params(model: nn.Module, cfg: TrainConfig) -> OptimizerP
         adamw_buckets.setdefault((source, target, lr_mult), []).append(param)
 
     muon_groups = [
-        MuonParamGroup(params=params, lr_mult=mult) for mult, params in muon_buckets.items()
+        MuonParamGroup(params=params, lr_mult=mult, num_heads=num_heads)
+        for (mult, num_heads), params in muon_buckets.items()
     ]
     adamw_groups = [
         AdamwParamGroup(
@@ -229,6 +258,28 @@ class AdamW(torch.optim.AdamW):
         return None
 
 
+def _adjust_muon_lr(
+    lr: float, adjust_lr_fn: str | None, shape: torch.Size, num_heads: int
+) -> float:
+    """Compute the effective Muon step size for a whole or per-head matrix.
+
+    For whole matrices (``num_heads == 1``), delegates directly to PyTorch's
+    ``_adjust_lr``. For per-head blocks (``num_heads > 1``, block shape
+    ``(head_dim, d_in)``), ``"original"`` uses unclamped spectral scaling
+    ``sqrt(head_dim / d_in)`` instead of ``sqrt(max(1, head_dim / d_in))``: with
+    fixed ``head_dim`` and growing ``d_in``, clamping at 1 lets ``||ΔW x||_RMS``
+    grow as ``sqrt(num_heads)`` and breaks μP width transfer, while unclamped
+    ``sqrt(head_dim / d_in)`` keeps Q/K/V update RMS O(1) across width and matches
+    whole-matrix Muon's update scale at the base width.
+    """
+    if num_heads == 1:
+        return _adjust_lr(lr, adjust_lr_fn, shape)
+    block_shape = torch.Size((shape[0] // num_heads, shape[1]))
+    if adjust_lr_fn is None or adjust_lr_fn == "original":
+        return lr * math.sqrt(block_shape[0] / block_shape[1])
+    return _adjust_lr(lr, adjust_lr_fn, block_shape)
+
+
 def _newton_schulz(
     x: torch.Tensor, coefficients: tuple[float, float, float], steps: int, eps: float
 ) -> torch.Tensor:
@@ -272,6 +323,9 @@ class Muon(torch.optim.Muon):
             bufs: list[torch.Tensor] = []
             self._init_group(group, params, grads, bufs)
             lr, momentum = group["lr"], group["momentum"]
+            num_heads = int(group.get("num_heads", 1))
+            if num_heads < 1:
+                raise ValueError(f"Muon group num_heads must be >= 1, got {num_heads}")
 
             by_shape: dict[torch.Size, list[int]] = {}
             for i, (param, grad, buf) in enumerate(zip(params, grads, bufs, strict=True)):
@@ -279,6 +333,10 @@ class Muon(torch.optim.Muon):
                 by_shape.setdefault(param.shape, []).append(i)
 
             for shape, indices in by_shape.items():
+                if num_heads > 1 and shape[0] % num_heads != 0:
+                    raise ValueError(
+                        f"Muon group num_heads={num_heads} does not divide rows={shape[0]}"
+                    )
                 updates = torch.zeros(
                     (len(indices), *shape), dtype=torch.bfloat16, device=params[indices[0]].device
                 )
@@ -296,12 +354,20 @@ class Muon(torch.optim.Muon):
                             for slot in owned
                         ]
                     )
-                    updates[owned] = _newton_schulz(
-                        stack, group["ns_coefficients"], group["ns_steps"], group["eps"]
-                    )
+                    if num_heads > 1:
+                        head_dim = shape[0] // num_heads
+                        ns_in = stack.reshape(len(owned) * num_heads, head_dim, shape[1])
+                        ns_out = _newton_schulz(
+                            ns_in, group["ns_coefficients"], group["ns_steps"], group["eps"]
+                        )
+                        updates[owned] = ns_out.reshape(len(owned), shape[0], shape[1])
+                    else:
+                        updates[owned] = _newton_schulz(
+                            stack, group["ns_coefficients"], group["ns_steps"], group["eps"]
+                        )
                 if distributed:
                     dist.all_reduce(updates)
-                adjusted_lr = _adjust_lr(lr, group["adjust_lr_fn"], shape)
+                adjusted_lr = _adjust_muon_lr(lr, group["adjust_lr_fn"], shape, num_heads)
                 for slot, i in enumerate(indices):
                     params[i].mul_(1 - lr * group["weight_decay"])
                     params[i].add_(updates[slot], alpha=-adjusted_lr)
@@ -383,11 +449,25 @@ def build_optimizers(model: nn.Module, cfg: TrainConfig) -> list[torch.optim.Opt
     if cfg.optimizer == "adamw":
         return [_build_adamw_optimizer(param_groups.adamw_groups, cfg)]
 
+    if cfg.muon_per_head and cfg.parallelism == "hsdp":
+        raise ValueError(
+            "train.muon_per_head=true is not supported with train.parallelism='hsdp' "
+            "(HSDP uses torch.optim.Muon directly)"
+        )
+
     # The distributed step needs full, replicated matrices; HSDP shards them (#128).
     muon_cls = torch.optim.Muon if cfg.parallelism == "hsdp" else Muon
     muon_optimizer = muon_cls(
         [
-            {"params": list(group.params), "lr": cfg.lr * group.lr_mult}
+            (
+                {"params": list(group.params), "lr": cfg.lr * group.lr_mult}
+                if group.num_heads == 1
+                else {
+                    "params": list(group.params),
+                    "lr": cfg.lr * group.lr_mult,
+                    "num_heads": group.num_heads,
+                }
+            )
             for group in param_groups.muon_groups
         ],
         lr=cfg.lr,
