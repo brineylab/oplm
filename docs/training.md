@@ -860,6 +860,12 @@ than `batch_size × max_position_embeddings` once packed. Token mode fixes the t
   each process's micro-batch capacity (`rows × model.max_position_embeddings`). Accumulation is
   derived: `tokens_per_step / (batch_tokens × processes)`, which must be a whole number. The same
   `tokens_per_step` therefore works at any node count and model size.
+- `train.batch_schedule` optionally ramps `tokens_per_step` at cumulative-token milestones
+  (`[{tokens: N, tokens_per_step: M}, ...]`, strictly increasing `tokens > 0`). Every milestone is
+  validated for divisibility by `batch_tokens × processes` at startup. Once rank-synced
+  `tokens_seen` crosses a milestone, the trainer updates `gradient_accumulation_steps` for the next
+  optimizer step (keeping micro-batch shapes unchanged, logging `train/tokens_per_step`, and
+  preserving exact `train/batch_fill` across transitions and checkpoint resumes).
 - Each data worker fills `rows` rows first-fit in stream order and closes a batch at the first
   sequence that fits nowhere; that sequence starts the next batch. Batches are exactly
   `(rows, width)`, so shapes never change. In simulation, real tokens fill about 97–99% of capacity
