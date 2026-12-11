@@ -24,6 +24,7 @@ _VALID_SCHEDULERS = (
     "wsd_linear",
     "wsd_cosine",
     "wsd_sqrt",
+    "wsd_power",
 )
 _VALID_OPTIMIZERS = ("adamw", "muon")
 _VALID_MIXED_PRECISION = ("bf16", "fp16", "no")
@@ -97,6 +98,13 @@ class TrainConfig:
     scheduler: str = "warmup_linear"
     warmup_steps: int = 5_000
     stable_steps: int = 0
+    # Power-law WSD pre-decay parameters (scheduler="wsd_power", Shen et al. 2024):
+    # after linear warmup, LR decays as (1 + elapsed / scale)**(-wsd_power_alpha)
+    # during `stable_steps`, then decays linearly to min_lr over the remaining steps.
+    # When wsd_power_tokens is set, elapsed and scale are measured in cumulative tokens
+    # (batch-size invariant); when None, they fall back to steps / max(1, warmup_steps).
+    wsd_power_alpha: float = 0.5
+    wsd_power_tokens: int | None = None
 
     # Logging
     log_every: int = 10
@@ -272,6 +280,16 @@ class TrainConfig:
             raise ValueError(f"muon_ns_steps must be >= 1, got {self.muon_ns_steps}")
         if self.stable_steps < 0:
             raise ValueError(f"stable_steps must be >= 0, got {self.stable_steps}")
+        if not math.isfinite(self.wsd_power_alpha) or self.wsd_power_alpha <= 0:
+            raise ValueError(f"wsd_power_alpha must be finite and > 0, got {self.wsd_power_alpha}")
+        if self.wsd_power_tokens is not None and (
+            isinstance(self.wsd_power_tokens, bool)
+            or not isinstance(self.wsd_power_tokens, int)
+            or self.wsd_power_tokens <= 0
+        ):
+            raise ValueError(
+                f"wsd_power_tokens must be an int > 0 when set, got {self.wsd_power_tokens!r}"
+            )
         if self.gradient_accumulation_steps < 1:
             raise ValueError(
                 f"gradient_accumulation_steps must be >= 1, got {self.gradient_accumulation_steps}"
