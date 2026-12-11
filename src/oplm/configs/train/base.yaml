@@ -18,6 +18,9 @@ train:
   # a multiple of model.max_position_embeddings). Needs data.pack_sequences: true.
   tokens_per_step: null
   batch_tokens: null
+  # Optional token-indexed batch-size ramp (token mode only): list of
+  # {tokens: N, tokens_per_step: M} milestones sorted by strictly increasing tokens > 0.
+  batch_schedule: null
 
   # Optimizer — μP + Muon is the default recipe (configs/train/esm-c.yaml is the AdamW comparison).
   optimizer: muon             # adamw | muon
