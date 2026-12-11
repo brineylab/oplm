@@ -267,7 +267,7 @@ class Trainer:
             validate_token_batching,
         )
         from oplm.data import DeviceDataLoader, train_data_fingerprint
-        from oplm.training.optim import build_optimizers, build_schedulers
+        from oplm.training.optim import PowerScheduleState, build_optimizers, build_schedulers
         from oplm.training.preflight import run_preflight
         from oplm.training.task import DistillMLMTask, MLMTask
 
@@ -637,7 +637,10 @@ class Trainer:
 
         # Compute total_steps
         self.total_steps = self._compute_total_steps(cfg, dataloader)
-        schedulers = build_schedulers(optimizers, cfg.train, self.total_steps)
+        self._power_schedule_state = PowerScheduleState()
+        schedulers = build_schedulers(
+            optimizers, cfg.train, self.total_steps, power_state=self._power_schedule_state
+        )
 
         # Prepare with accelerate. The dataloader is deliberately excluded: it is
         # built from ShardedProteinDataset, which already stripes rows over the
@@ -1110,8 +1113,6 @@ class Trainer:
                 if not self.accelerator.sync_gradients:
                     continue
 
-                for scheduler in self.schedulers:
-                    scheduler.step()
                 self.global_step += 1
                 # EMA: once per real optimizer step (never on accumulation micro-steps --
                 # we are past the sync_gradients gate -- and never on a step the fp16
@@ -1157,6 +1158,12 @@ class Trainer:
                 tokens_delta = flags.tokens_delta
                 self.tokens_seen += tokens_delta
                 self._samples_seen += flags.samples_delta
+                # Step schedulers AFTER rank-synced tokens_seen updates so token-indexed
+                # schedules (wsd_power) see the exact same token count on every rank and
+                # stay consistent with trainer_state.json at checkpoint boundaries.
+                self._power_schedule_state.tokens_seen = self.tokens_seen
+                for scheduler in self.schedulers:
+                    scheduler.step()
 
                 # Opportunistically commit a pending async save (Task 2.3) once every
                 # rank's local write has actually finished, not merely started --
@@ -1946,7 +1953,41 @@ class Trainer:
                 "hf_dir": EMA_HF_DIRNAME,
                 "n_averaged": int(self._ema.n_averaged),
             }
+        if self.cfg.train.scheduler == "wsd_power":
+            extra_state["wsd_power_state"] = {
+                "warmup_end_tokens": self._power_schedule_state.warmup_end_tokens,
+                "decay_start_mult": self._power_schedule_state.decay_start_mult,
+            }
         return extra_state
+
+    def _restore_power_schedule_state(
+        self, state: dict[str, Any], *, keep_decay_start: bool
+    ) -> None:
+        """Restore ``self._power_schedule_state`` from checkpoint metadata.
+
+        On resume (``keep_decay_start=True``), both ``warmup_end_tokens`` and
+        ``decay_start_mult`` are restored so an interrupted run stays on the exact
+        same curve. On branch (``keep_decay_start=False``), ``decay_start_mult`` is
+        cleared so a decay branch starting at the checkpoint recomputes its starting
+        multiplier smoothly from the restored ``tokens_seen``.
+        """
+        self._power_schedule_state.tokens_seen = int(state["tokens_seen"])
+        saved = state.get("wsd_power_state")
+        if isinstance(saved, dict):
+            warmup_end = saved.get("warmup_end_tokens")
+            self._power_schedule_state.warmup_end_tokens = (
+                int(warmup_end) if warmup_end is not None else None
+            )
+            if keep_decay_start:
+                decay_start = saved.get("decay_start_mult")
+                self._power_schedule_state.decay_start_mult = (
+                    float(decay_start) if decay_start is not None else None
+                )
+            else:
+                self._power_schedule_state.decay_start_mult = None
+        else:
+            self._power_schedule_state.warmup_end_tokens = None
+            self._power_schedule_state.decay_start_mult = None
 
     def _resume_from_checkpoint(self, checkpoint_dir: str) -> None:
         """Resume training state from a checkpoint.
@@ -1973,6 +2014,7 @@ class Trainer:
         self.epoch = state["epoch"]
         self.tokens_seen = state["tokens_seen"]
         self._sync_batch_schedule()
+        self._restore_power_schedule_state(state, keep_decay_start=True)
         self._samples_seen = int(
             state.get("samples_seen", self.global_step * self._global_effective_batch_size())
         )
@@ -2037,6 +2079,7 @@ class Trainer:
             distill_aux_task=self.task,
             reset_aux_hparams=True,
         )
+        self._restore_power_schedule_state(state, keep_decay_start=False)
         for opt, sched, hparams in zip(self.optimizers, self.schedulers, live_hparams, strict=True):
             inner, scheduler = _unwrap_optimizer(opt), _unwrap_scheduler(sched)
             scheduler.base_lrs = [h["initial_lr"] for h in hparams]
@@ -2045,6 +2088,7 @@ class Trainer:
             ):
                 group.update(live)
                 group["lr"] = live["initial_lr"] * lr_lambda(scheduler.last_epoch)
+            scheduler._last_lr = [group["lr"] for group in inner.param_groups]
 
         self.global_step = state["global_step"]
         sync_aux = getattr(self.task, "sync_aux_schedule", None)

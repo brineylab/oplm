@@ -401,28 +401,61 @@ def build_optimizers(model: nn.Module, cfg: TrainConfig) -> list[torch.optim.Opt
     return [muon_optimizer, auxiliary_adamw]
 
 
+@dataclass
+class PowerScheduleState:
+    """Live token-progress state read by token-indexed ``wsd_power`` schedulers.
+
+    ``tokens_seen`` is updated from the rank-synced token counter before every
+    ``scheduler.step()``. ``warmup_end_tokens`` latches once ``step >= warmup_steps``
+    so the power-law phase starts smoothly at multiplier ``1.0`` at the end of warmup;
+    ``decay_start_mult`` latches once ``step >= warmup_steps + stable_steps`` so the
+    linear decay starts smoothly from the power-law multiplier at the decay boundary
+    (both on uninterrupted runs and when branching off a checkpoint).
+    """
+
+    tokens_seen: int = 0
+    warmup_end_tokens: int | None = None
+    decay_start_mult: float | None = None
+
+
 def get_schedule_fn(
     scheduler_name: str,
     warmup_steps: int,
     total_steps: int,
     min_ratio: float = 0.0,
     stable_steps: int = 0,
+    *,
+    wsd_power_alpha: float = 0.5,
+    wsd_power_tokens: int | None = None,
+    power_state: PowerScheduleState | None = None,
 ) -> Callable[[int], float]:
     """Return a step -> lr_multiplier function for LambdaLR.
 
-    All schedule variants follow a three-phase structure:
+    Most schedule variants follow a three-phase structure:
     warmup (linear 0->1) -> stable (1.0) -> decay (1.0 -> min_ratio).
+
+    ``wsd_power`` replaces the flat stable plateau with a horizon-free power-law
+    pre-decay ``(1 + elapsed / scale)**(-wsd_power_alpha)`` (Shen et al. 2024),
+    indexed by cumulative tokens when ``wsd_power_tokens`` is set (via ``power_state``)
+    or by steps relative to ``max(1, warmup_steps)`` when unset, followed by a
+    branchable linear decay from the power-law multiplier at
+    ``warmup_steps + stable_steps`` down to ``min_ratio``.
 
     For non-WSD schedules, the stable phase has zero length.
 
     Args:
         scheduler_name: One of ``warmup_linear``, ``warmup_cosine``,
-            ``wsd_linear``, ``wsd_cosine``, ``wsd_sqrt``.
+            ``wsd_linear``, ``wsd_cosine``, ``wsd_sqrt``, ``wsd_power``.
         warmup_steps: Number of linear warmup steps.
         total_steps: Total training steps.
         min_ratio: Minimum LR as a fraction of peak LR (min_lr / lr).
-        stable_steps: Number of steps at peak LR after warmup
+        stable_steps: Number of plateau / power-law pre-decay steps after warmup
             (only meaningful for WSD schedules).
+        wsd_power_alpha: Power-law decay exponent for ``wsd_power`` (> 0).
+        wsd_power_tokens: Token half-scale ``D_0`` for token-indexed ``wsd_power``
+            (``None`` falls back to step-indexed scaling by ``max(1, warmup_steps)``).
+        power_state: Mutable :class:`PowerScheduleState` updated by the trainer for
+            token-indexed ``wsd_power`` (allocated fresh when omitted).
 
     Returns:
         A callable mapping step number to LR multiplier.
@@ -430,9 +463,51 @@ def get_schedule_fn(
     is_wsd = scheduler_name.startswith("wsd_")
     is_cosine = scheduler_name.endswith("_cosine")
     is_sqrt = scheduler_name.endswith("_sqrt")
+    is_power = scheduler_name == "wsd_power"
 
     stable_steps = stable_steps if is_wsd else 0
-    decay_steps = max(1, total_steps - warmup_steps - stable_steps)
+    decay_start_step = warmup_steps + stable_steps
+    decay_steps = max(1, total_steps - decay_start_step)
+
+    if is_power:
+        state = power_state if power_state is not None else PowerScheduleState()
+        step_scale = float(max(1, warmup_steps))
+
+        def _power_mult_from_tokens() -> float:
+            assert wsd_power_tokens is not None
+            warmup_tokens = 0 if state.warmup_end_tokens is None else state.warmup_end_tokens
+            elapsed = max(0, state.tokens_seen - warmup_tokens)
+            raw = (1.0 + elapsed / wsd_power_tokens) ** (-wsd_power_alpha)
+            return max(min_ratio, raw)
+
+        def _power_mult_from_step(step: int) -> float:
+            elapsed = max(0, step - warmup_steps)
+            raw = (1.0 + elapsed / step_scale) ** (-wsd_power_alpha)
+            return max(min_ratio, raw)
+
+        def power_schedule_fn(current_step: int) -> float:
+            if current_step < warmup_steps:
+                return current_step / max(1, warmup_steps)
+
+            if wsd_power_tokens is not None:
+                if current_step < decay_start_step:
+                    if state.warmup_end_tokens is None:
+                        state.warmup_end_tokens = state.tokens_seen
+                    return _power_mult_from_tokens()
+                if state.decay_start_mult is None:
+                    if state.warmup_end_tokens is None:
+                        state.warmup_end_tokens = 0
+                    state.decay_start_mult = _power_mult_from_tokens()
+                start_mult = state.decay_start_mult
+            else:
+                if current_step < decay_start_step:
+                    return _power_mult_from_step(current_step)
+                start_mult = _power_mult_from_step(decay_start_step)
+
+            progress = min((current_step - decay_start_step) / decay_steps, 1.0)
+            return min_ratio + (start_mult - min_ratio) * (1.0 - progress)
+
+        return power_schedule_fn
 
     def schedule_fn(current_step: int) -> float:
         # Warmup phase: linear ramp from 0 to 1
@@ -440,11 +515,11 @@ def get_schedule_fn(
             return current_step / max(1, warmup_steps)
 
         # Stable phase (WSD only): hold at peak
-        if current_step < warmup_steps + stable_steps:
+        if current_step < decay_start_step:
             return 1.0
 
         # Decay phase
-        progress = (current_step - warmup_steps - stable_steps) / decay_steps
+        progress = (current_step - decay_start_step) / decay_steps
         progress = min(progress, 1.0)
 
         if is_cosine:
@@ -463,6 +538,8 @@ def build_scheduler(
     optimizer: torch.optim.Optimizer,
     cfg: TrainConfig,
     total_steps: int,
+    *,
+    power_state: PowerScheduleState | None = None,
 ) -> LambdaLR:
     """Build a learning rate scheduler from config.
 
@@ -470,6 +547,7 @@ def build_scheduler(
         optimizer: The optimizer to schedule.
         cfg: Training configuration.
         total_steps: Total number of training steps.
+        power_state: Shared :class:`PowerScheduleState` for token-indexed ``wsd_power``.
 
     Returns:
         A LambdaLR scheduler.
@@ -482,6 +560,9 @@ def build_scheduler(
         total_steps=total_steps,
         min_ratio=min_ratio,
         stable_steps=cfg.stable_steps,
+        wsd_power_alpha=cfg.wsd_power_alpha,
+        wsd_power_tokens=cfg.wsd_power_tokens,
+        power_state=power_state,
     )
 
     return LambdaLR(optimizer, schedule_fn)
@@ -491,6 +572,8 @@ def build_schedulers(
     optimizers: Sequence[torch.optim.Optimizer],
     cfg: TrainConfig,
     total_steps: int,
+    *,
+    power_state: PowerScheduleState | None = None,
 ) -> list[LambdaLR]:
     """Build one scheduler per optimizer.
 
@@ -498,8 +581,13 @@ def build_schedulers(
         optimizers: Optimizers to schedule.
         cfg: Training configuration.
         total_steps: Total number of training steps.
+        power_state: Shared :class:`PowerScheduleState` for token-indexed ``wsd_power``.
 
     Returns:
         A list of LambdaLR schedulers in the same order as ``optimizers``.
     """
-    return [build_scheduler(optimizer, cfg, total_steps) for optimizer in optimizers]
+    shared_state = power_state if power_state is not None else PowerScheduleState()
+    return [
+        build_scheduler(optimizer, cfg, total_steps, power_state=shared_state)
+        for optimizer in optimizers
+    ]
