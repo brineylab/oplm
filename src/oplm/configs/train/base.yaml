@@ -61,9 +61,11 @@ train:
   max_grad_norm: 1.0
 
   # Scheduler
-  scheduler: warmup_linear    # warmup_linear | warmup_cosine | wsd_linear | wsd_cosine | wsd_sqrt
+  scheduler: warmup_linear    # warmup_linear | warmup_cosine | wsd_linear | wsd_cosine | wsd_sqrt | wsd_power
   warmup_steps: 5_000
-  stable_steps: 0             # WSD plateau length (WSD schedules only)
+  stable_steps: 0             # WSD plateau / pre-decay length (WSD schedules only)
+  wsd_power_alpha: 0.5        # wsd_power decay exponent (> 0)
+  wsd_power_tokens: null      # wsd_power token scale D_0 (null: step-indexed using warmup_steps)
 
   # Logging
   log_every: 10
