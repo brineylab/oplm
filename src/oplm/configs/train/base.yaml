@@ -43,6 +43,7 @@ train:
   muon_momentum: 0.95
   muon_nesterov: true
   muon_ns_steps: 5
+  muon_per_head: false        # orthogonalize attention Q/K/V projections per head (DDP only)
   # Empirical repeated-block LR correction for the production scaling ray:
   # hidden LR × (reference_layers / L) ** exponent. 0.5 is derived from the
   # α=1/√L residual scaling and verified on the sweep's fixed-width depth ray;
