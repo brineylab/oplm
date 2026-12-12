@@ -188,6 +188,7 @@ def test_default_run_uses_mup_muon_recipe() -> None:
     assert cfg.train.muon_adjust_lr_fn == "original"
     # μP refresh winner (Oct 2026, 4M tokens/step), anchored at the 768-wide 170M proxy.
     assert cfg.train.lr == pytest.approx(0.0063)
+    assert cfg.train.adam_eps == pytest.approx(1e-15)
     assert cfg.train.adamw_lr_mult == pytest.approx(0.333)
     assert cfg.train.embedding_weight_decay == pytest.approx(0.01)
     assert cfg.train.weight_decay_to_init == pytest.approx(0.1)
@@ -262,6 +263,7 @@ def test_esmc_recipe_resolves_esmc_architecture() -> None:
     assert m.mup_output_mult == pytest.approx(0.5)
     assert t.optimizer == "adamw"
     assert t.lr == pytest.approx(0.0008)
+    assert t.adam_eps == pytest.approx(1e-8)
     assert (t.adamw_lr_mult, t.weight_decay_to_init, t.embedding_weight_decay) == (1.0, 0.0, 0.0)
 
 
@@ -275,6 +277,7 @@ def test_dataclass_fallbacks_are_conservative() -> None:
     assert OplmModelConfig().mup_enable is False
     assert TrainConfig().optimizer == "adamw"
     assert TrainConfig().lr == pytest.approx(1e-4)
+    assert TrainConfig().adam_eps == pytest.approx(1e-8)
     # Architecture defaults stay vanilla at the library level (not the YAML recipe).
     model = OplmModelConfig()
     assert model.norm_strategy == "pre"
@@ -441,6 +444,7 @@ _MODEL_YAML = _packaged_section("oplm.configs.model", "base.yaml", "model")
 _TRAIN_PRODUCTION_OVERRIDES = {
     "optimizer",
     "lr",
+    "adam_eps",
     "muon_adjust_lr_fn",
     "mup_depth_lr_exponent",
     "adamw_lr_mult",
