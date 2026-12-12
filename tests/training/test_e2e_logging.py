@@ -94,3 +94,57 @@ def test_logging_cadence_and_metric_contract(
         # per-token estimate times the cumulative token count.
         assert metrics["train/tokens"] > 0
         assert metrics["train/flops"] == flops_per_token * metrics["train/tokens"]
+
+
+def test_off_cadence_eval_logs_carry_xaxis_clocks(
+    training_parquet: Path,
+    tmp_path: Path,
+) -> None:
+    """Eval logs landing off ``log_every`` still emit ``train/flops`` and ``train/tokens``."""
+    from oplm.training.trainer import Trainer
+
+    # log_every=10 never fires during a 5-step run, while an eval at step 3 fires off-cadence.
+    cfg = tiny_train_cfg(
+        tmp_path,
+        training_parquet,
+        max_steps=5,
+        batch_size=4,
+        log_every=10,
+        eval={
+            "hd": {
+                "path": str(training_parquet),
+                "type": "sequence",
+                "every": {"steps": 3},
+            }
+        },
+    )
+    callback = FullRecordingCallback()
+    logged_to_accelerator: list[tuple[int | None, dict[str, float]]] = []
+    trainer = Trainer(cfg, callbacks=[callback])
+    orig_log = trainer.accelerator.log
+
+    def _capture_log(values: dict[str, float], step: int | None = None, **kwargs: object) -> None:
+        logged_to_accelerator.append((step, dict(values)))
+        orig_log(values, step=step, **kwargs)
+
+    trainer.accelerator.log = _capture_log  # type: ignore[method-assign]
+    trainer.train()
+
+    assert callback.train_logs == []
+    assert callback.eval_steps == [3, 5]
+    # Pure eval payloads reach on_eval_end without train/* keys.
+    for _, ev in callback.evals:
+        assert "train/flops" not in ev
+        assert "eval/hd/loss" in ev
+
+    # Every row sent to accelerator.log (and W&B) carries both eval/* AND the x-axis clocks.
+    assert [step for step, _ in logged_to_accelerator] == [3, 5]
+    flops_per_token = estimate_flops_per_token(cfg.model)
+    for expected_step, (step, payload) in zip((3, 5), logged_to_accelerator, strict=True):
+        assert step == expected_step
+        assert "eval/hd/loss" in payload
+        assert payload["train/global_step"] == expected_step
+        assert payload["train/samples"] == 4 * expected_step
+        assert payload["train/tokens"] > 0
+        assert payload["train/epoch"] > 0
+        assert payload["train/flops"] == flops_per_token * payload["train/tokens"]

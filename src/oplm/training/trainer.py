@@ -2468,18 +2468,32 @@ class Trainer:
             init(wandb_kwargs)
 
     def _log_metrics(self, metrics: dict[str, float]) -> None:
-        """Log metrics and notify callbacks."""
+        """Log metrics and notify callbacks.
+
+        Every logged row carries the training x-axis clocks (``train/global_step``,
+        ``train/epoch``, ``train/samples``, ``train/tokens``, and ``train/flops`` when
+        ``self.flops_per_token`` is defined) so W&B charts plotting off-cadence eval
+        metrics (e.g. token-cadenced evals landing between ``log_every`` multiples)
+        against FLOPs or tokens never drop points.
+        """
+        axes: dict[str, float] = {
+            "train/global_step": self.global_step,
+            "train/epoch": self._fractional_epoch(),
+            "train/samples": self._samples_seen,
+            "train/tokens": self.tokens_seen,
+        }
+        if self.flops_per_token is not None:
+            axes["train/flops"] = self.flops_per_token * self.tokens_seen
         # W&B's history step is the training step, so its `Step` axis matches
         # `train/global_step`. W&B rejects a step below its latest: a resume behind the
         # server's history rewinds it first (`_init_wandb`), or warns when it cannot.
-        self.accelerator.log(
-            metrics | {"train/global_step": self.global_step}, step=self.global_step
-        )
+        payload = axes | metrics
+        self.accelerator.log(payload, step=self.global_step)
         if not self.accelerator.is_main_process:
             return
 
         for callback in self.callbacks:
-            callback.on_log(self, dict(metrics), self.global_step)
+            callback.on_log(self, dict(payload), self.global_step)
 
     def _canon_self_check(self, batch: dict[str, Any]) -> None:
         """Run `canon_self_check` on the first `min(4, B)` rows of `batch`; a mismatch, or no
