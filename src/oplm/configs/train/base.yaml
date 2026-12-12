@@ -35,7 +35,10 @@ train:
   weight_decay: 0.01
   adam_beta1: 0.9
   adam_beta2: 0.98
-  adam_eps: 1.0e-8
+  # Lower than PyTorch's 1e-8 default (Everett et al. 2024; CompleteP, Dey et al. 2025):
+  # prevents the ε-floor from damping small AdamW-routed gradients (Canon conv_b_{q,k},
+  # QK-norms, conv_d) as width, depth, and batch size scale up; safe in FP32 state.
+  adam_eps: 1.0e-15
   # μP + Muon REQUIRES "original" (aspect-ratio-only, ~constant across width so the
   # base LR transfers). "match_rms_adamw" scales like √width and does NOT transfer;
   # build_optimizers raises if it is left on with μP + Muon.

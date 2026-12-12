@@ -295,7 +295,7 @@ Backed by `oplm.config.TrainConfig`.
 | `train.weight_decay` | `float` | `0.01` | Decoupled weight decay. |
 | `train.adam_beta1` | `float` | `0.9` | AdamW β₁ (also Muon's auxiliary AdamW). |
 | `train.adam_beta2` | `float` | `0.98` | AdamW β₂. |
-| `train.adam_eps` | `float` | `1e-8` | AdamW ε. |
+| `train.adam_eps` | `float` | `1e-15` | AdamW ε (avoids the ε-floor on small residual-block gradients at large width, depth, and batch size). Run default `1e-15`; dataclass fallback `1e-8`. |
 | `train.muon_adjust_lr_fn` | `str` | `original` | `match_rms_adamw` or `original`. Run default `original` (required by μP+Muon); dataclass fallback `match_rms_adamw`. |
 | `train.muon_momentum` | `float` | `0.95` | Must be `≥ 0`. |
 | `train.muon_nesterov` | `bool` | `true` | Muon Nesterov momentum. |
