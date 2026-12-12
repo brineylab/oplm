@@ -300,6 +300,7 @@ Backed by `oplm.config.TrainConfig`.
 | `train.muon_momentum` | `float` | `0.95` | Must be `≥ 0`. |
 | `train.muon_nesterov` | `bool` | `true` | Muon Nesterov momentum. |
 | `train.muon_ns_steps` | `int` | `5` | Newton–Schulz steps; must be `≥ 1`. |
+| `train.muon_per_head` | `bool` | `false` | Per-Head Muon (Kimi K3 §2.5): orthogonalize attention `q_proj`/`k_proj`/`v_proj` weights independently per head (`(num_heads, head_dim, hidden_size)`) with spectral `√(head_dim / hidden_size)` scaling under `muon_adjust_lr_fn=original` to preserve μP width transfer. DDP only (incompatible with `train.parallelism=hsdp`). |
 | `train.mup_depth_lr_exponent` | `float` | `0.5` | Repeated-block LR exponent; finite and `>= 0`. Zero is a no-op; the run default `0.5` is the sweep-verified correction (no-op at the 24-layer reference depth). Dataclass fallback `0.0`. |
 | `train.mup_depth_reference_layers` | `int` | `24` | Reference layer count in `(reference/L)^exponent`; must be `>= 1`. |
 | `train.adamw_lr_mult` | `float` | `0.333` | Multiplier on the AdamW-side LR only (under Muon: embeddings, head, norms, biases, residual gates, Canon kernels; under `adamw`: every group). Muon matrices are untouched. Must be finite and `> 0`. Run default `0.333` (μP refresh); dataclass fallback `1.0`. |

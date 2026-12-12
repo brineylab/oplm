@@ -79,6 +79,10 @@ class TrainConfig:
     muon_momentum: float = 0.95
     muon_nesterov: bool = True
     muon_ns_steps: int = 5
+    # Per-Head Muon (Kimi K3, arXiv:2607.24653 §2.5): orthogonalize attention Q/K/V
+    # projections independently per head instead of as one (hidden, hidden) matrix.
+    # DDP only (incompatible with train.parallelism="hsdp").
+    muon_per_head: bool = False
     mup_depth_lr_exponent: float = 0.0
     mup_depth_reference_layers: int = 24
     # Multiplier on the AdamW-side LR only (embeddings, head, norms, biases, gates,
@@ -391,6 +395,11 @@ class TrainConfig:
         if self.parallelism not in _VALID_PARALLELISM:
             raise ValueError(
                 f"parallelism must be one of {_VALID_PARALLELISM}, got {self.parallelism!r}"
+            )
+        if self.muon_per_head and self.optimizer == "muon" and self.parallelism == "hsdp":
+            raise ValueError(
+                "train.muon_per_head=true is not supported with train.parallelism='hsdp' "
+                "(HSDP uses torch.optim.Muon directly)"
             )
         if self.parallelism == "hsdp" and self.mixed_precision == "fp16":
             # Under FSDP2 every gradient is a sharded DTensor, and torch.amp.GradScaler's
