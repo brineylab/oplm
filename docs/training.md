@@ -281,15 +281,20 @@ moves a parameter `lr * wd` of the way to its target, with `lr` its AdamW group'
 holds a parameter within about `sqrt(lr / (2 * wd))` of its target.
 
 **Schedule** (`train.scheduler`): `warmup_linear` (default), `warmup_cosine`,
-`wsd_linear`, `wsd_cosine`, or `wsd_sqrt`. The multiplier on the peak LR has three phases:
+`wsd_linear`, `wsd_cosine`, `wsd_sqrt`, or `wsd_power`. The multiplier on the peak LR has three phases:
 
 1. **Warmup**: linear from 0 to 1 over steps `0 .. warmup_steps`.
-2. **Stable** (WSD only): held at 1 for the next `stable_steps` steps. `stable_steps` counts
-   steps **after** warmup, so the plateau ends at step `warmup_steps + stable_steps`. It is ignored
-   by the non-WSD schedulers.
-3. **Decay**: linear, cosine or 1-sqrt (`1 - sqrt(progress)`) from 1 to `min_lr / lr` over the remaining
-   `decay_steps = max_steps - warmup_steps - stable_steps` steps (at least 1), reaching the floor at
-   the final step.
+2. **Stable / pre-decay** (WSD only): runs for the next `stable_steps` steps (ending at step
+   `warmup_steps + stable_steps`; ignored by non-WSD schedulers). `wsd_linear`, `wsd_cosine`,
+   and `wsd_sqrt` hold the multiplier at 1. `wsd_power` (Shen et al. 2024) applies a
+   horizon-free power-law decay `(1 + elapsed / scale)^(-wsd_power_alpha)` floored at
+   `min_lr / lr` — indexed by cumulative tokens after warmup with scale `train.wsd_power_tokens`
+   when set (batch-size invariant), or by steps with scale `max(1, warmup_steps)` when `null`.
+3. **Decay**: linear, cosine or 1-sqrt (`1 - sqrt(progress)`) over the remaining
+   `decay_steps = max_steps - warmup_steps - stable_steps` steps (at least 1), reaching
+   `min_lr / lr` at the final step. `wsd_power` decays linearly from the power-law multiplier at
+   `warmup_steps + stable_steps` down to `min_lr / lr`, so a decay branch starts smoothly from
+   the checkpoint's live LR with no discontinuity.
 
 LR is stepped once per optimizer step. Keep `warmup_steps + stable_steps` strictly below
 `max_steps` so a decay phase exists. A WSD run is therefore a long plateau that can be cut into

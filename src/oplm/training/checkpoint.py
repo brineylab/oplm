@@ -56,7 +56,15 @@ _ALLOW_MISSING_RNG_ENV = "OPLM_ALLOW_MISSING_RNG"
 # resume_from and auto_resume), not the accidental-drift hazard this check exists to
 # catch. Also not exhaustive of everything that affects the LR trajectory: e.g.
 # mixed_precision does not belong here at all.
-_SCHEDULE_COMPAT_FIELDS = ("warmup_steps", "stable_steps", "scheduler", "lr", "min_lr")
+_SCHEDULE_COMPAT_FIELDS = (
+    "warmup_steps",
+    "stable_steps",
+    "scheduler",
+    "lr",
+    "min_lr",
+    "wsd_power_alpha",
+    "wsd_power_tokens",
+)
 
 
 def _unwrap_optimizer(optimizer: Any) -> Any:
