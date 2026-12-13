@@ -31,6 +31,8 @@ from oplm.data.tokenizer import (
     non_maskable_ids,
     pad_token_id,
 )
+from oplm.model.tokenization_oplm import VOCAB as _OPLM_VOCAB
+from oplm.model.tokenization_oplm import OplmTokenizerFast as _OplmTokenizerFast
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -110,6 +112,69 @@ def _sequence_id_of(item: Mapping[str, object] | str) -> str:
     )
 
 
+# Vectorized ASCII lookup table matching OplmTokenizerFast's 33-token WordLevel vocab:
+# maps every single-char ASCII byte to its token id and everything else to <unk>.
+_OPLM_CLS_ID = _OPLM_VOCAB["<cls>"]
+_OPLM_PAD_ID = _OPLM_VOCAB["<pad>"]
+_OPLM_EOS_ID = _OPLM_VOCAB["<eos>"]
+_OPLM_UNK_ID = _OPLM_VOCAB["<unk>"]
+_OPLM_VOCAB_SIZE = len(_OPLM_VOCAB)
+_OPLM_ASCII_LUT = np.full(128, _OPLM_UNK_ID, dtype=np.int64)
+for _tok, _tid in _OPLM_VOCAB.items():
+    if len(_tok) == 1 and ord(_tok) < 128:
+        _OPLM_ASCII_LUT[ord(_tok)] = _tid
+
+
+def _fast_ascii_tokenize_and_pad(
+    truncated: Sequence[str],
+    tokenizer: OplmTokenizerFast,
+    *,
+    pad_to_multiple_of: int | None,
+) -> dict[str, Tensor] | None:
+    """Fast ASCII-LUT tokenization for canonical right-padded ``OplmTokenizerFast``.
+
+    Returns ``None`` (falling back to the HuggingFace Rust tokenizer) when the
+    batch is empty, the tokenizer differs from the canonical 33-token vocab, or
+    any sequence contains non-ASCII bytes or ``'<'`` (possible inline special token).
+    """
+    if (
+        not truncated
+        or type(tokenizer) is not _OplmTokenizerFast
+        or tokenizer.padding_side != "right"
+        or len(tokenizer) != _OPLM_VOCAB_SIZE
+        or tokenizer.cls_token_id != _OPLM_CLS_ID
+        or tokenizer.pad_token_id != _OPLM_PAD_ID
+        or tokenizer.eos_token_id != _OPLM_EOS_ID
+        or tokenizer.unk_token_id != _OPLM_UNK_ID
+    ):
+        return None
+    for seq in truncated:
+        if not seq.isascii() or "<" in seq:
+            return None
+
+    total_len = max(len(seq) for seq in truncated) + 2
+    if pad_to_multiple_of is not None and pad_to_multiple_of > 0:
+        rem = total_len % pad_to_multiple_of
+        if rem:
+            total_len += pad_to_multiple_of - rem
+
+    input_ids = np.full((len(truncated), total_len), _OPLM_PAD_ID, dtype=np.int64)
+    attention_mask = np.zeros((len(truncated), total_len), dtype=np.int64)
+    for row_idx, seq in enumerate(truncated):
+        n = len(seq)
+        input_ids[row_idx, 0] = _OPLM_CLS_ID
+        if n > 0:
+            input_ids[row_idx, 1 : n + 1] = _OPLM_ASCII_LUT[
+                np.frombuffer(seq.encode("ascii"), dtype=np.uint8)
+            ]
+        input_ids[row_idx, n + 1] = _OPLM_EOS_ID
+        attention_mask[row_idx, : n + 2] = 1
+    return {
+        "input_ids": torch.from_numpy(input_ids),
+        "attention_mask": torch.from_numpy(attention_mask),
+    }
+
+
 def tokenize_and_pad(
     batch: Sequence[Mapping[str, object] | str],
     tokenizer: OplmTokenizerFast,
@@ -150,13 +215,15 @@ def tokenize_and_pad(
     max_residues = max_length - 2  # room for <cls>/<eos>
     truncated = [seq[:max_residues] for seq in sequences]
 
-    encoded = tokenizer(
-        truncated, padding=True, pad_to_multiple_of=pad_to_multiple_of, return_tensors="pt"
-    )
-    out: dict[str, Tensor] = {
-        "input_ids": encoded["input_ids"],
-        "attention_mask": encoded["attention_mask"],
-    }
+    out = _fast_ascii_tokenize_and_pad(truncated, tokenizer, pad_to_multiple_of=pad_to_multiple_of)
+    if out is None:
+        encoded = tokenizer(
+            truncated, padding=True, pad_to_multiple_of=pad_to_multiple_of, return_tensors="pt"
+        )
+        out = {
+            "input_ids": encoded["input_ids"],
+            "attention_mask": encoded["attention_mask"],
+        }
 
     if weights is not None:
         total_len = int(out["input_ids"].shape[1])
@@ -473,26 +540,35 @@ class MLMCollator:
             packed["teacher_logits"] = teacher_logits.new_zeros((*shape, teacher_logits.shape[-1]))
             packed["teacher_mask"] = teacher_mask.new_zeros(shape)
         contact_entries: list[tuple[int, int, int, int, np.ndarray, np.ndarray | None]] = []
+        cu_seqlens_list = [0]
+        total_offset = 0
         for r, members in enumerate(rows):
             start = 0
             for segment, i in enumerate(members, start=1):
-                end = start + lengths[i]
-                packed["input_ids"][r, start:end] = input_ids[i, : lengths[i]]
+                seg_len = lengths[i]
+                end = start + seg_len
+                packed["input_ids"][r, start:end] = input_ids[i, :seg_len]
                 packed["attention_mask"][r, start:end] = 1
-                packed["labels"][r, start:end] = labels[i, : lengths[i]]
+                packed["labels"][r, start:end] = labels[i, :seg_len]
                 packed["segment_ids"][r, start:end] = segment
                 if teacher_logits is not None and teacher_mask is not None:
-                    packed["teacher_logits"][r, start:end] = teacher_logits[i, : lengths[i]]
-                    packed["teacher_mask"][r, start:end] = teacher_mask[i, : lengths[i]]
+                    packed["teacher_logits"][r, start:end] = teacher_logits[i, :seg_len]
+                    packed["teacher_mask"][r, start:end] = teacher_mask[i, :seg_len]
                 if row_contacts is not None and i in row_contacts:
                     seg_res_len, contact_len, arr, orig_idx = row_contacts[i]
                     contact_entries.append((r, start, seg_res_len, contact_len, arr, orig_idx))
+                total_offset += seg_len
+                cu_seqlens_list.append(total_offset)
                 start = end
+            if start < width:
+                total_offset += width - start
+                cu_seqlens_list.append(total_offset)
+        packed["cu_seqlens"] = torch.tensor(cu_seqlens_list, dtype=torch.int32)
         if row_contacts is not None:
             meta, values = _finalize_contact_batch(contact_entries)
             packed["teacher_contact_meta"] = meta
             packed["teacher_contact_values"] = values
-        return {**packed, "num_sequences": len(lengths)}
+        return {**packed, "num_sequences": len(lengths), "valid_tokens": int(sum(lengths))}
 
     def _collect_sequence_ids(self, batch: Sequence[Mapping[str, object] | str]) -> list[str]:
         """Pull each row's ``sequence_id`` from the batch, in row order.

@@ -238,9 +238,9 @@ def test_canon_full_operation_order():
     # record the RoPE event.
     original_apply_rotary = attn.rotary.apply_rotary
 
-    def recording_apply_rotary(q: torch.Tensor, k: torch.Tensor):
+    def recording_apply_rotary(*args, **kwargs):
         events.append("rope")
-        return original_apply_rotary(q, k)
+        return original_apply_rotary(*args, **kwargs)
 
     attn.rotary.apply_rotary = recording_apply_rotary
 

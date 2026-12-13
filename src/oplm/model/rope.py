@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import torch
 from torch import nn
 
@@ -121,12 +123,20 @@ class RotaryEmbedding(nn.Module):
         self.max_position_embeddings = new_len
         self._cache_initialized = True
 
-    def apply_rotary(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def apply_rotary(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        *,
+        layout: Literal["bhtd", "bthd"] = "bhtd",
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Rotate the first `rope_dim` channels of `q` and `k` in fp32.
 
         Args:
-            q: `(B, H, T, head_dim)` query tensor in any floating dtype.
-            k: `(B, H, T, head_dim)` key tensor in any floating dtype.
+            q: Query tensor of shape `(B, H, T, head_dim)` (when `layout="bhtd"`)
+                or `(B, T, H, head_dim)` (when `layout="bthd"`), in any floating dtype.
+            k: Key tensor matching `q`'s shape and dtype.
+            layout: Head/sequence axis ordering — `"bhtd"` (default) or `"bthd"`.
 
         Returns:
             Rotated `(q, k)` with the same shape and dtype as the inputs. When
@@ -135,21 +145,26 @@ class RotaryEmbedding(nn.Module):
         if self.rope_dim == 0:
             return q, k
 
-        seq_len = q.shape[-2]
-        self._maybe_extend_cache(seq_len, device=q.device)
-
-        cos = self.cos_cached[:seq_len]  # (T, rope_dim/2)
-        sin = self.sin_cached[:seq_len]
-        # Broadcast against (B, H, T, rope_dim/2).
-        cos = cos[None, None, :, :]
-        sin = sin[None, None, :, :]
+        if layout == "bthd":
+            seq_len = q.shape[1]
+            self._maybe_extend_cache(seq_len, device=q.device)
+            cos = self.cos_cached[:seq_len][None, :, None, :]  # (1, T, 1, rope_dim/2)
+            sin = self.sin_cached[:seq_len][None, :, None, :]
+        elif layout == "bhtd":
+            seq_len = q.shape[-2]
+            self._maybe_extend_cache(seq_len, device=q.device)
+            cos = self.cos_cached[:seq_len][None, None, :, :]  # (1, 1, T, rope_dim/2)
+            sin = self.sin_cached[:seq_len][None, None, :, :]
+        else:
+            raise ValueError(f"Unknown RoPE layout {layout!r}; expected 'bhtd' or 'bthd'.")
 
         return self._rotate(q, cos, sin), self._rotate(k, cos, sin)
 
     def _rotate(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         """Apply paired-channel rotation to the first `rope_dim` channels.
 
-        `x: (B, H, T, head_dim)`, `cos`/`sin: (1, 1, T, rope_dim/2)`.
+        `x` is `(B, H, T, head_dim)` or `(B, T, H, head_dim)` with `cos`/`sin`
+        broadcast-compatible along the sequence and trailing dims.
         """
         input_dtype = x.dtype
         if self.nope_dim == 0:

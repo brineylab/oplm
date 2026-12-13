@@ -16,7 +16,7 @@ from .embedding import OplmEmbedding
 from .ffn import make_ffn
 from .loop_modules import LoopCycleGate, LoopInputInjector, LoopStepConditioner
 from .looping import resolve_loop_schedule, validate_loop_extensions
-from .masking import prepare_attention_mask, segment_block_mask
+from .masking import prepare_attention_mask, segment_block_mask, segment_cu_seqlens
 from .norm import make_norm
 
 if TYPE_CHECKING:
@@ -72,6 +72,17 @@ def _build_sac_save_ops() -> frozenset:
     flex = getattr(torch.ops.higher_order, "flex_attention", None)
     if flex is not None:
         ops.add(flex)
+    # Varlen packed attention custom ops (FlashAttention varlen and PyTorch native varlen_attn).
+    oplm_ns = getattr(torch.ops, "oplm", None)
+    fa2_varlen = getattr(oplm_ns, "fa2_varlen_fwd", None) if oplm_ns is not None else None
+    if fa2_varlen is not None:
+        ops.add(fa2_varlen.default)
+    torch_attn_ns = getattr(torch.ops, "torch_attn", None)
+    torch_varlen = (
+        getattr(torch_attn_ns, "_varlen_attn", None) if torch_attn_ns is not None else None
+    )
+    if torch_varlen is not None:
+        ops.add(torch_varlen.default)
     return frozenset(ops)
 
 
@@ -291,6 +302,9 @@ class OplmBlock(nn.Module):
         block_mask: BlockMask | None = None,
         return_qk: bool = False,
         pass_idx: int = 0,
+        value_residual_bthd: bool = False,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
     ) -> tuple[torch.Tensor | None, ...]:
         # Attention sublayer. Hybrid feeds raw `x` (QKV-norm lives inside the
         # attention module); every other strategy applies the outer pre-norm.
@@ -323,6 +337,9 @@ class OplmBlock(nn.Module):
             block_mask=block_mask,
             return_qk=return_qk,
             pass_idx=pass_idx,
+            value_residual_bthd=value_residual_bthd,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
         )
         q_out: torch.Tensor | None = None
         k_out: torch.Tensor | None = None
@@ -395,6 +412,9 @@ class OplmBlock(nn.Module):
         block_mask: BlockMask | None = None,
         return_qk: bool = False,
         pass_idx: int = 0,
+        value_residual_bthd: bool = False,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
     ) -> tuple[torch.Tensor | None, ...]:
         """Run one transformer block.
 
@@ -403,12 +423,17 @@ class OplmBlock(nn.Module):
             attention_mask: `(B, T)` mask with `1` at real tokens, `0` at pads.
             output_attentions: When `True`, return the per-block attention
                 weights from `OplmAttention` (forces the SDPA fallback).
-            value_residual: `(B, H, T, d_head)` layer-0 values v1 for the
-                ResFormer value residual (later layers only); `None` otherwise.
+            value_residual: Layer-0 values v1 for the ResFormer value residual
+                (later layers only); `(B, H, T, d_head)` by default or
+                `(B, T, H, d_head)` when `value_residual_bthd=True`. `None` otherwise.
             segment_ids: `(B, T)` segment ids of a packed batch, or `None` (see `OplmAttention`).
             block_mask: FlexAttention block mask shared by every block of this forward, or `None`.
             return_qk: When `True`, also return post-RoPE `q, k` tensors from `OplmAttention`.
             pass_idx: Zero-based core loop pass index (used when `loop_untie_norms=True`).
+            value_residual_bthd: Forward `v1` in contiguous `(B, T, H, d_head)` layout.
+            cu_seqlens: Optional 1D `int32` cumulative segment offsets for
+                `packed_attention="varlen"`.
+            max_seqlen: Optional upper bound on segment length for `packed_attention="varlen"`.
 
         Returns:
             Flat tuple starting with `(y, attn_weights_or_None)`, followed by
@@ -435,6 +460,9 @@ class OplmBlock(nn.Module):
                     block_mask,
                     return_qk,
                     pass_idx,
+                    value_residual_bthd,
+                    cu_seqlens,
+                    max_seqlen,
                     use_reentrant=False,
                     context_fn=context_fn,
                 )
@@ -449,6 +477,9 @@ class OplmBlock(nn.Module):
                 block_mask,
                 return_qk,
                 pass_idx,
+                value_residual_bthd,
+                cu_seqlens,
+                max_seqlen,
                 use_reentrant=False,
             )
         return self._forward_impl(
@@ -460,6 +491,9 @@ class OplmBlock(nn.Module):
             block_mask,
             return_qk,
             pass_idx,
+            value_residual_bthd,
+            cu_seqlens,
+            max_seqlen,
         )
 
 
@@ -586,6 +620,7 @@ class OplmStack(nn.Module):
         segment_ids: torch.Tensor | None = None,
         return_qk_layers: tuple[int, ...] | None = None,
         return_hidden_layers: tuple[int, ...] | None = None,
+        cu_seqlens: torch.Tensor | None = None,
     ) -> (
         tuple[
             torch.Tensor,
@@ -655,15 +690,18 @@ class OplmStack(nn.Module):
         # reference, including when that physical block is revisited.
         # Stays None (and unused) when disabled.
         v1: torch.Tensor | None = None
-        # One FlexAttention block mask per forward, shared by every block (and every loop
+        # One packed attention descriptor per forward, shared by every block (and every loop
         # revisit); read from config at call time so tools can switch kernels on a live model.
+        packed_backend = getattr(self.config, "packed_attention", "sdpa")
         block_mask = None
-        if (
-            segment_ids is not None
-            and not output_attentions
-            and getattr(self.config, "packed_attention", "sdpa") == "flex"
-        ):
-            block_mask = segment_block_mask(segment_ids)
+        active_cu_seqlens: torch.Tensor | None = None
+        if segment_ids is not None and not output_attentions:
+            if packed_backend == "flex":
+                block_mask = segment_block_mask(segment_ids)
+            elif packed_backend == "varlen":
+                active_cu_seqlens = (
+                    cu_seqlens if cu_seqlens is not None else segment_cu_seqlens(segment_ids)
+                )
 
         def _run_block(
             cur_x: torch.Tensor,
@@ -686,6 +724,9 @@ class OplmStack(nn.Module):
                 block_mask=block_mask,
                 return_qk=want_qk,
                 pass_idx=pass_idx,
+                value_residual_bthd=True,
+                cu_seqlens=active_cu_seqlens,
+                max_seqlen=seq_len if active_cu_seqlens is not None else None,
             )
             if self.value_residual_enabled:
                 if want_qk:

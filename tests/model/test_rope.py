@@ -201,3 +201,27 @@ def test_rotation_phase_matches_inv_freq():
     expected_odd = torch.sin(positions * rope.inv_freq[0])
     assert torch.allclose(q_out[0, 0, :, 0], expected_even, atol=1e-5)
     assert torch.allclose(q_out[0, 0, :, 1], expected_odd, atol=1e-5)
+
+
+@pytest.mark.parametrize("rope_dim", [16, 8, 0])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_apply_rotary_bthd_matches_bhtd(rope_dim: int, dtype: torch.dtype):
+    """layout='bthd' matches layout='bhtd' bit-for-bit across full/partial/NoPE and dtypes."""
+    torch.manual_seed(0)
+    rope = RotaryEmbedding(head_dim=16, rope_dim=rope_dim, max_position_embeddings=32)
+    q_bhtd = torch.randn(2, 4, 12, 16, dtype=dtype)
+    k_bhtd = torch.randn(2, 4, 12, 16, dtype=dtype)
+
+    q_ref, k_ref = rope.apply_rotary(q_bhtd, k_bhtd, layout="bhtd")
+    q_bthd, k_bthd = rope.apply_rotary(
+        q_bhtd.transpose(1, 2).contiguous(),
+        k_bhtd.transpose(1, 2).contiguous(),
+        layout="bthd",
+    )
+
+    assert q_bthd.shape == (2, 12, 4, 16)
+    assert k_bthd.shape == (2, 12, 4, 16)
+    assert q_bthd.dtype == dtype
+    assert k_bthd.dtype == dtype
+    assert torch.equal(q_bthd.transpose(1, 2), q_ref)
+    assert torch.equal(k_bthd.transpose(1, 2), k_ref)
