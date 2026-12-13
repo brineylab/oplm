@@ -743,12 +743,14 @@ repeated runs skip recompilation.
 
 | Mode | When to use |
 |------|-------------|
-| `default` | Balanced; safe for all hardware. Required with gradient accumulation (see below). |
-| `reduce-overhead` | Uses CUDA graphs to reduce kernel-launch overhead; best for small batch sizes. |
-| `max-autotune` | Tries more optimization strategies; longest compile time, best peak throughput on Blackwell. |
+| `default` | Balanced; safe for all hardware and with gradient accumulation. |
+| `reduce-overhead` | Uses CUDA graphs to reduce kernel-launch overhead; best for small batch sizes (`gradient_accumulation_steps=1` only). |
+| `max-autotune` | Full Inductor/Triton/GEMM autotuning + CUDA graphs; longest compile time (`gradient_accumulation_steps=1` only). |
+| `max-autotune-no-cudagraphs` | Full Inductor/Triton/GEMM autotuning without CUDA graphs; safe with gradient accumulation, token mode, varlen attention, and DDP. Best peak throughput on Blackwell. |
 
-Recommended for all multi-GPU production runs. Use `compile_mode=max-autotune`
-on Blackwell for best throughput at the cost of a longer initial compile.
+Recommended for all multi-GPU production runs. Use `compile_mode=max-autotune-no-cudagraphs`
+on Blackwell for best peak throughput with gradient accumulation or varlen attention at the
+cost of a longer initial compile.
 
 > **CUDA-graph modes are incompatible with gradient accumulation.**
 > `reduce-overhead` and `max-autotune` enable CUDA graphs, which replay into a
@@ -757,9 +759,9 @@ on Blackwell for best throughput at the cost of a longer initial compile.
 > later micro-step's forward overwrites the static output buffer the previous
 > micro-step's backward still needs — `RuntimeError: accessing tensor output of
 > CUDAGraphs that has been overwritten by a subsequent run`. With
-> `gradient_accumulation_steps > 1`, use `compile_mode=default` (Inductor/Triton
-> fusion, no CUDA graphs) or `train.compile=false`. CUDA-graph modes are safe only
-> at `gradient_accumulation_steps=1`.
+> `gradient_accumulation_steps > 1`, use `compile_mode=default`,
+> `compile_mode=max-autotune-no-cudagraphs`, or `train.compile=false`. CUDA-graph
+> modes are safe only at `gradient_accumulation_steps=1`.
 
 ```bash
 # dynamic graph (default): one compiled graph handles variable-length batches
@@ -901,7 +903,8 @@ than `batch_size × max_position_embeddings` once packed. Token mode fixes the t
   a GPU's workers' batches interleave can shift within one cycle.
 - Token mode often derives accumulation above 1, and the CUDA-graph compile modes
   (`train.compile_mode: max-autotune` or `reduce-overhead`) are incompatible with gradient
-  accumulation (see the CUDA-graph note in [torch.compile](#torchcompile)); use `compile_mode: default` there.
+  accumulation (see the CUDA-graph note in [torch.compile](#torchcompile)); use
+  `compile_mode: default` or `max-autotune-no-cudagraphs` there.
 - Requires `data.pack_sequences: true` and `train.max_steps`. `oplm stream-replay` does not
   support token-mode runs.
 
