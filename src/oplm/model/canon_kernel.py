@@ -417,8 +417,10 @@ _NEVER = 2**30  # a run length no row reaches (T * D < 2**31): `fast=False`
 
 
 def _on_device(x: torch.Tensor) -> contextlib.AbstractContextManager:
-    """Launch on `x`'s GPU (Triton uses the current device); a no-op for interpreter CPU tensors."""
-    return torch.cuda.device(x.device) if x.is_cuda else contextlib.nullcontext()
+    """Launch on `x`'s GPU (Triton uses the current device); a no-op when already active or CPU."""
+    if not x.is_cuda or x.device.index == torch.cuda.current_device():
+        return contextlib.nullcontext()
+    return torch.cuda.device(x.device)
 
 
 def _check_row_size(T: int, D: int) -> None:
@@ -451,14 +453,15 @@ def canon_forward(
     """
     B, T, D = x.shape
     _check_row_size(T, D)
-    x = x.contiguous()
+    if not x.is_contiguous():
+        x = x.contiguous()
     k = weight.shape[1]
     cfg = config or FWD_CONFIGS.get((D, x.dtype, out_dtype), FwdConfig())
     _check_strip(cfg)
     out = torch.empty_like(
         x, dtype=torch.promote_types(x.dtype, out_dtype) if residual else out_dtype
     )
-    interpret = os.environ.get("TRITON_INTERPRET") == "1"
+    interpret = (not x.is_cuda) and os.environ.get("TRITON_INTERPRET") == "1"
     if out.numel() == 0:
         return out
     seg = segment_ids if segment_ids is not None else attention_mask  # unread when None
@@ -517,13 +520,15 @@ def canon_backward(
     """
     B, T, D = x.shape
     _check_row_size(T, D)
-    x = x.contiguous()
-    dy = dy.contiguous()
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not dy.is_contiguous():
+        dy = dy.contiguous()
     k = weight.shape[1]
     cfg = config or BWD_CONFIGS.get((D, x.dtype, out_dtype), BwdConfig())
     _check_strip(cfg)
     dx = torch.empty_like(x)
-    interpret = os.environ.get("TRITON_INTERPRET") == "1"
+    interpret = (not x.is_cuda) and os.environ.get("TRITON_INTERPRET") == "1"
     if x.numel() == 0:
         return dx, torch.zeros_like(weight)
     seg = segment_ids if segment_ids is not None else attention_mask  # unread when None
@@ -562,7 +567,10 @@ def canon_backward(
             num_warps=cfg.num_warps,  # ty: ignore[unknown-argument]
             num_stages=cfg.num_stages,  # ty: ignore[unknown-argument]
         )
-    return dx, partials.sum(0).to(weight.dtype)
+    dw = partials.sum(0)
+    if dw.dtype != weight.dtype:
+        dw = dw.to(weight.dtype)
+    return dx, dw
 
 
 # `custom_op`, not `triton_op`: Inductor traces into a `triton_op` body and re-emits its kernels,

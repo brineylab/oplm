@@ -13,6 +13,7 @@ __all__ = [
     "prepare_attention_mask",
     "segment_attention_mask",
     "segment_block_mask",
+    "segment_cu_seqlens",
     "zero_pad_positions",
 ]
 
@@ -45,6 +46,24 @@ def segment_block_mask(segment_ids: torch.Tensor) -> BlockMask:
     return create_block_mask(
         same_segment, B=rows, H=None, Q_LEN=width, KV_LEN=width, device=segment_ids.device
     )
+
+
+def segment_cu_seqlens(segment_ids: torch.Tensor) -> torch.Tensor:
+    """Cumulative sequence lengths (1D ``int32``) for a packed ``(B, T)`` ``segment_ids`` tensor.
+
+    Every contiguous run of identical segment ids within each row — including any trailing pad
+    run (segment ``0``) — becomes one segment, so ``cu_seqlens[0] == 0`` and
+    ``cu_seqlens[-1] == B * T``. Pad runs attend only to themselves within their row, matching
+    :func:`segment_attention_mask` and :func:`segment_block_mask` with no empty query rows.
+    """
+    rows, width = segment_ids.shape
+    starts = torch.empty((rows, width), dtype=torch.bool, device=segment_ids.device)
+    starts[:, 0] = True
+    if width > 1:
+        starts[:, 1:] = segment_ids[:, 1:] != segment_ids[:, :-1]
+    start_indices = starts.reshape(-1).nonzero(as_tuple=False).squeeze(-1).to(torch.int32)
+    end = torch.tensor([rows * width], dtype=torch.int32, device=segment_ids.device)
+    return torch.cat([start_indices, end])
 
 
 def prepare_attention_mask(

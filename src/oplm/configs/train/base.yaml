@@ -122,9 +122,10 @@ train:
   #        required before ~24B, needs world size > 1, and is currently
   #        incompatible with configured data.eval (see docs/training.md, "Fault tolerance").
   parallelism: ddp            # ddp | hsdp
-  # DDP gradient all-reduce bucket cap in MB (null = PyTorch default 25 MB). Larger
-  # values (e.g. 256) reduce bucket count and DDPOptimizer subgraphs on large multi-node runs.
-  ddp_bucket_cap_mb: null
+  # DDP gradient all-reduce bucket cap in MB (null = PyTorch default 25 MB). 256 MB avoids
+  # small-message NCCL latency cliffs and reduces DDPOptimizer subgraph fragmentation on
+  # multi-node DDP runs while keeping backward/all-reduce overlap intact.
+  ddp_bucket_cap_mb: 256
   # Process-group timeout (minutes); longer tolerates slow checkpoint writes or
   # requeue delays without a collective abort. Must be > 0.
   dist_timeout_minutes: 15

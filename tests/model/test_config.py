@@ -511,6 +511,16 @@ def test_packed_attention_flex_rejects_attention_dropout() -> None:
         OplmConfig(packed_attention="flex", attention_dropout=0.1)
 
 
+def test_packed_attention_varlen_round_trips() -> None:
+    cfg = OplmConfig(packed_attention="varlen")
+    assert OplmConfig.from_dict(cfg.to_dict()).packed_attention == "varlen"
+
+
+def test_packed_attention_varlen_rejects_attention_dropout() -> None:
+    with pytest.raises(ValueError, match="no attention dropout"):
+        OplmConfig(packed_attention="varlen", attention_dropout=0.1)
+
+
 def test_accepts_esmc_qk_norm_and_residual_scaling():
     """The ESM-C recipe's full-width QK norm and sqrt(L/36) residual scaling validate."""
     cfg = OplmConfig(qk_norm_mode="full", residual_scaling="esmc")

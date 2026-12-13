@@ -300,12 +300,12 @@ class Muon(torch.optim.Muon):
     """``torch.optim.Muon`` with batched Newton-Schulz, split across DDP ranks.
 
     Same update and same state (one ``momentum_buffer`` per parameter) as the base class,
-    so checkpoints are interchangeable with it. Every rank updates every momentum buffer,
-    but orthogonalizes only the matrices it owns (round-robin), stacked by shape. Each
-    rank writes its results into a buffer that is zero elsewhere and one sum all-reduce
-    per shape fills in the rest, so every rank applies bit-identical updates. This relies
-    on DDP: full, identical gradients on every rank. A single process owns every matrix
-    and communicates nothing.
+    so checkpoints are interchangeable with it. Every rank updates every momentum buffer
+    via vectorized ``_foreach`` ops, orthogonalizes only the matrices it owns
+    (round-robin, stacked by shape), and overlaps an asynchronous ``all_gather`` per shape
+    with Newton-Schulz on the next shape so every rank applies bit-identical updates. This
+    relies on DDP: full, identical gradients on every rank. A single process owns every
+    matrix and communicates nothing.
     """
 
     @torch.no_grad()
@@ -316,20 +316,40 @@ class Muon(torch.optim.Muon):
                 loss = closure()
         distributed = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
         world, rank = (dist.get_world_size(), dist.get_rank()) if distributed else (1, 0)
+        all_gather_fn = getattr(dist, "all_gather_single", dist.all_gather_into_tensor)
+
+        # Launch async all-gathers across all groups and shapes before waiting so
+        # Newton-Schulz on shape k+1 overlaps communication of shape k.
+        pending: list[
+            tuple[
+                list[torch.Tensor],
+                list[int],
+                list[list[int]],
+                torch.Tensor,
+                object,
+                float,
+                float,
+                float,
+            ]
+        ] = []
 
         for group in self.param_groups:
             params: list[torch.Tensor] = []
             grads: list[torch.Tensor] = []
             bufs: list[torch.Tensor] = []
             self._init_group(group, params, grads, bufs)
-            lr, momentum = group["lr"], group["momentum"]
+            if not params:
+                continue
+            lr, momentum, wd = group["lr"], group["momentum"], group["weight_decay"]
             num_heads = int(group.get("num_heads", 1))
             if num_heads < 1:
                 raise ValueError(f"Muon group num_heads must be >= 1, got {num_heads}")
 
+            torch._foreach_lerp_(bufs, grads, 1 - momentum)
+            updates_in = torch._foreach_lerp(grads, bufs, momentum) if group["nesterov"] else bufs
+
             by_shape: dict[torch.Size, list[int]] = {}
-            for i, (param, grad, buf) in enumerate(zip(params, grads, bufs, strict=True)):
-                buf.lerp_(grad, 1 - momentum)
+            for i, param in enumerate(params):
                 by_shape.setdefault(param.shape, []).append(i)
 
             for shape, indices in by_shape.items():
@@ -337,41 +357,81 @@ class Muon(torch.optim.Muon):
                     raise ValueError(
                         f"Muon group num_heads={num_heads} does not divide rows={shape[0]}"
                     )
-                updates = torch.zeros(
-                    (len(indices), *shape), dtype=torch.bfloat16, device=params[indices[0]].device
-                )
-                # Ownership counts across the whole group, so a shape with fewer matrices
-                # than ranks does not pile onto rank 0.
-                owned = [slot for slot, i in enumerate(indices) if i % world == rank]
-                if owned:
-                    stack = torch.stack(
-                        [
-                            (
-                                grads[indices[slot]].lerp(bufs[indices[slot]], momentum)
-                                if group["nesterov"]
-                                else bufs[indices[slot]]
-                            ).bfloat16()
-                            for slot in owned
-                        ]
-                    )
+                adjusted_lr = _adjust_muon_lr(lr, group["adjust_lr_fn"], shape, num_heads)
+                device = params[indices[0]].device
+
+                if not distributed:
+                    stack = torch.stack([updates_in[i] for i in indices]).bfloat16()
                     if num_heads > 1:
                         head_dim = shape[0] // num_heads
-                        ns_in = stack.reshape(len(owned) * num_heads, head_dim, shape[1])
-                        ns_out = _newton_schulz(
-                            ns_in, group["ns_coefficients"], group["ns_steps"], group["eps"]
-                        )
-                        updates[owned] = ns_out.reshape(len(owned), shape[0], shape[1])
+                        ortho = _newton_schulz(
+                            stack.reshape(len(indices) * num_heads, head_dim, shape[1]),
+                            group["ns_coefficients"],
+                            group["ns_steps"],
+                            group["eps"],
+                        ).reshape(len(indices), shape[0], shape[1])
                     else:
-                        updates[owned] = _newton_schulz(
+                        ortho = _newton_schulz(
                             stack, group["ns_coefficients"], group["ns_steps"], group["eps"]
                         )
-                if distributed:
-                    dist.all_reduce(updates)
-                adjusted_lr = _adjust_muon_lr(lr, group["adjust_lr_fn"], shape, num_heads)
-                for slot, i in enumerate(indices):
-                    params[i].mul_(1 - lr * group["weight_decay"])
-                    params[i].add_(updates[slot], alpha=-adjusted_lr)
+                    shape_params = [params[i] for i in indices]
+                    if wd != 0.0:
+                        torch._foreach_mul_(shape_params, 1 - lr * wd)
+                    torch._foreach_add_(shape_params, list(ortho.unbind(0)), alpha=-adjusted_lr)
+                    continue
+
+                # Ownership counts across the whole group, so a shape with fewer matrices
+                # than ranks does not pile onto rank 0.
+                owned_by_rank = [
+                    [slot for slot, i in enumerate(indices) if i % world == r] for r in range(world)
+                ]
+                per_rank = max(len(slots) for slots in owned_by_rank)
+                local_buf = torch.empty((per_rank, *shape), dtype=torch.bfloat16, device=device)
+                owned = owned_by_rank[rank]
+                if owned:
+                    stack = torch.stack([updates_in[indices[slot]] for slot in owned]).bfloat16()
+                    if num_heads > 1:
+                        head_dim = shape[0] // num_heads
+                        ortho = _newton_schulz(
+                            stack.reshape(len(owned) * num_heads, head_dim, shape[1]),
+                            group["ns_coefficients"],
+                            group["ns_steps"],
+                            group["eps"],
+                        ).reshape(len(owned), shape[0], shape[1])
+                    else:
+                        ortho = _newton_schulz(
+                            stack, group["ns_coefficients"], group["ns_steps"], group["eps"]
+                        )
+                    local_buf[: len(owned)].copy_(ortho)
+
+                gathered = torch.empty(
+                    (world, per_rank, *shape), dtype=torch.bfloat16, device=device
+                )
+                work = all_gather_fn(
+                    gathered.view(world * per_rank, *shape), local_buf, async_op=True
+                )
+                pending.append(
+                    (params, indices, owned_by_rank, gathered, work, lr, wd, adjusted_lr)
+                )
+
+        for params, indices, owned_by_rank, gathered, work, lr, wd, adjusted_lr in pending:
+            work.wait()  # ty: ignore[unresolved-attribute]  # torch.distributed.Work
+            ordered: list[torch.Tensor | None] = [None] * len(indices)
+            for r, slots in enumerate(owned_by_rank):
+                for local_idx, slot in enumerate(slots):
+                    ordered[slot] = gathered[r, local_idx]
+            shape_params = [params[i] for i in indices]
+            updates = [u for u in ordered if u is not None]
+            if wd != 0.0:
+                torch._foreach_mul_(shape_params, 1 - lr * wd)
+            torch._foreach_add_(shape_params, updates, alpha=-adjusted_lr)
         return loss
+
+
+def _should_use_fused_adamw(adamw_groups: Sequence[AdamwParamGroup]) -> bool:
+    """Return True when every AdamW parameter is a floating-point CUDA tensor."""
+    params = [p for g in adamw_groups for p in g.params]
+    return bool(params) and all(p.is_cuda and p.is_floating_point() for p in params)
 
 
 def _build_adamw_optimizer(
@@ -384,7 +444,8 @@ def _build_adamw_optimizer(
     depth exponent zero, and ``adamw_lr_mult=1`` every multiplier is ``1.0``, so this
     reduces to the original two-group (decay/no-decay) optimizer at ``cfg.lr``.
     LambdaLR captures each group's ``initial_lr`` and scales them all by the same
-    schedule λ, so the heterogeneous base LRs compose correctly.
+    schedule λ, so the heterogeneous base LRs compose correctly. Enables the fused
+    CUDA AdamW kernel automatically when all parameters are floating-point CUDA tensors.
     """
     base_lr = cfg.lr * cfg.adamw_lr_mult
     param_groups = [
@@ -401,6 +462,7 @@ def _build_adamw_optimizer(
         lr=base_lr,
         betas=(cfg.adam_beta1, cfg.adam_beta2),
         eps=cfg.adam_eps,
+        fused=_should_use_fused_adamw(adamw_groups),
     )
 
 

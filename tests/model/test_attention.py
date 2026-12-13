@@ -835,3 +835,55 @@ def test_canon_b_no_pad_leakage_into_real_tokens():
         out1, _ = attn(x1, mask)
         out2, _ = attn(x2, mask)
     assert torch.allclose(out1[:, real, :], out2[:, real, :], rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("qk_norm_mode", ["channel", "l2", "full"])
+def test_value_residual_bthd_matches_bhtd(qk_norm_mode: str):
+    """Internal BTHD value_residual path matches default BHTD path across QK-norm modes."""
+    torch.manual_seed(0)
+    cfg = _config(
+        value_residual="learnable",
+        qk_norm_mode=qk_norm_mode,
+        canon_enabled=True,
+        canon_positions=["B"],
+        canon_kernel_sizes=[3, 3],
+    )
+    layer0 = OplmAttention(cfg, layer_idx=0).eval()
+    layer1 = OplmAttention(cfg, layer_idx=1).eval()
+    x = torch.randn(2, 8, 32)
+    mask = _ones_mask(2, 8)
+    with torch.no_grad():
+        out0_bhtd, _, v1_bhtd = layer0(x, mask)
+        out1_bhtd, _, _ = layer1(x, mask, value_residual=v1_bhtd)
+
+        out0_bthd, _, v1_bthd = layer0(x, mask, value_residual_bthd=True)
+        out1_bthd, _, _ = layer1(x, mask, value_residual=v1_bthd, value_residual_bthd=True)
+
+    assert v1_bthd is not None and v1_bthd.shape == (2, 8, 4, 8)
+    assert torch.allclose(out0_bthd, out0_bhtd, rtol=1e-5, atol=1e-6)
+    assert torch.allclose(out1_bthd, out1_bhtd, rtol=1e-5, atol=1e-6)
+
+
+def test_value_residual_preserves_bf16_v_dtype(monkeypatch: pytest.MonkeyPatch):
+    """Mixing fp32 value_residual_lambda into bf16 v must not silently upcast v to fp32."""
+    torch.manual_seed(0)
+    layer1 = OplmAttention(_config(value_residual="learnable"), layer_idx=1).eval()
+    # Keep value_residual_lambda in fp32 (as in mixed-precision training) while projections
+    # emit bf16 activations.
+    for mod in (layer1.q_proj, layer1.k_proj, layer1.v_proj, layer1.o_proj):
+        mod.to(torch.bfloat16)
+
+    seen_v_dtypes: list[torch.dtype] = []
+    real_sdpa = layer1._sdpa_attention
+
+    def _spy_sdpa(q, k, v, attention_mask, segment_ids=None):
+        seen_v_dtypes.append(v.dtype)
+        return real_sdpa(q, k, v, attention_mask, segment_ids=segment_ids)
+
+    monkeypatch.setattr(layer1, "_sdpa_attention", _spy_sdpa)
+
+    x = torch.randn(2, 6, 32, dtype=torch.bfloat16)
+    v1 = torch.randn(2, 4, 6, 8, dtype=torch.bfloat16)
+    with torch.no_grad():
+        layer1(x, _ones_mask(2, 6), value_residual=v1)
+    assert seen_v_dtypes == [torch.bfloat16]

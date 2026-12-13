@@ -49,7 +49,7 @@ _VALID_CANON_ACTIVATIONS = ("none", "silu", "gelu")
 _VALID_CLASSIFIER_POOLS = ("mean", "cls")
 _VALID_CANON_POSITIONS = frozenset({"A", "B", "C", "D"})
 _VALID_GRADIENT_CHECKPOINTING_MODES = ("full", "selective")
-_VALID_PACKED_ATTENTIONS = ("sdpa", "flex")
+_VALID_PACKED_ATTENTIONS = ("sdpa", "flex", "varlen")
 
 _DEFAULT_VOCAB_SIZE = 33
 
@@ -380,10 +380,11 @@ class OplmConfig(PretrainedConfig):
                 f"packed_attention must be one of {_VALID_PACKED_ATTENTIONS}; "
                 f"got {self.packed_attention!r}."
             )
-        if self.packed_attention == "flex" and self.attention_dropout > 0:
+        if self.packed_attention in {"flex", "varlen"} and self.attention_dropout > 0:
             raise ValueError(
-                "packed_attention='flex' has no attention dropout; set attention_dropout=0.0 "
-                f"(got {self.attention_dropout}) or use packed_attention='sdpa'."
+                f"packed_attention={self.packed_attention!r} has no attention dropout; "
+                f"set attention_dropout=0.0 (got {self.attention_dropout}) or use "
+                "packed_attention='sdpa'."
             )
 
         if self.mup_base_width < 1:

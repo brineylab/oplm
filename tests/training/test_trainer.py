@@ -413,21 +413,30 @@ def test_accelerator_ddp_bucket_cap_mb_wiring(
     training_parquet: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`train.ddp_bucket_cap_mb` attaches DistributedDataParallelKwargs only when set."""
+    """DDP attaches gradient_as_bucket_view, broadcast_buffers=False, and optional bucket cap."""
     from oplm.training.trainer import Trainer
 
     configure_accelerator_device("cpu", monkeypatch)
 
     default_cfg = tiny_train_cfg(tmp_path / "default", training_parquet, max_steps=1)
+    default_cfg.train.ddp_bucket_cap_mb = None
     default_trainer = Trainer(default_cfg)
-    assert default_trainer.accelerator.ddp_handler is None
+    assert default_trainer.accelerator.ddp_handler is not None
+    assert default_trainer.accelerator.ddp_handler.to_kwargs() == {
+        "broadcast_buffers": False,
+        "gradient_as_bucket_view": True,
+    }
 
     custom_cfg = tiny_train_cfg(tmp_path / "custom", training_parquet, max_steps=1)
     custom_cfg.train.ddp_bucket_cap_mb = 256
     custom_trainer = Trainer(custom_cfg)
     assert custom_trainer.accelerator.ddp_handler is not None
     assert custom_trainer.accelerator.ddp_handler.bucket_cap_mb == 256
-    assert custom_trainer.accelerator.ddp_handler.to_kwargs() == {"bucket_cap_mb": 256}
+    assert custom_trainer.accelerator.ddp_handler.to_kwargs() == {
+        "broadcast_buffers": False,
+        "bucket_cap_mb": 256,
+        "gradient_as_bucket_view": True,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -657,3 +666,80 @@ def test_loop_startup_reports_physical_effective_depth_and_unique_parameters(
     assert f"unique_parameters={unique}" in caplog.text
     assert f"strategy={strategy}" in caplog.text
     assert "range=[1, 3)" in caplog.text
+
+
+def test_grad_norm_and_microbatch_loss_do_not_sync_mid_step(
+    tmp_path: Path,
+    training_parquet: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """grad_norm stays on-device until _log_step and micro-batch losses stay on-device
+    until the optimizer step boundary (no mid-step host-device syncs)."""
+    from oplm.training.trainer import Trainer
+
+    configure_accelerator_device("cpu", monkeypatch)
+    cfg = tiny_train_cfg(
+        tmp_path,
+        training_parquet,
+        max_steps=2,
+        log_every=2,
+        gradient_accumulation_steps=2,
+        max_grad_norm=1.0,
+    )
+    trainer = Trainer(cfg)
+
+    events: list[str] = []
+    real_clip = trainer.accelerator.clip_grad_norm_
+
+    class _TrackedNorm(torch.Tensor):
+        """Tensor subclass that records any scalar host read via .item() or float()."""
+
+        def item(self) -> float:
+            events.append("grad_norm_sync")
+            return super().item()
+
+        def __float__(self) -> float:
+            events.append("grad_norm_sync")
+            return super().__float__()
+
+    norm_values = iter([0.5, 2.0])
+
+    def _spy_clip(parameters, max_norm, norm_type=2):
+        real_clip(parameters, max_norm, norm_type=norm_type)
+        events.append("clip")
+        return torch.tensor(next(norm_values), dtype=torch.float32).as_subclass(_TrackedNorm)
+
+    monkeypatch.setattr(trainer.accelerator, "clip_grad_norm_", _spy_clip)
+
+    real_step = trainer.optimizer.step
+
+    def _spy_step(*args, **kwargs):
+        events.append("optimizer_step")
+        return real_step(*args, **kwargs)
+
+    monkeypatch.setattr(trainer.optimizer, "step", _spy_step)
+
+    captured_logs: list[dict[str, float]] = []
+    real_log_metrics = trainer._log_metrics
+
+    def _spy_log_metrics(metrics: dict[str, float]) -> None:
+        events.append("log_metrics")
+        captured_logs.append(dict(metrics))
+        real_log_metrics(metrics)
+
+    monkeypatch.setattr(trainer, "_log_metrics", _spy_log_metrics)
+
+    trainer.train()
+
+    # Neither clip() call may sync grad_norm before its paired optimizer_step,
+    # and step 1 (non-logging step) must not sync grad_norm at all.
+    assert "grad_norm_sync" not in events[: events.index("optimizer_step")]
+    first_clip_idx = events.index("clip")
+    second_clip_idx = events.index("clip", first_clip_idx + 1)
+    assert "grad_norm_sync" not in events[first_clip_idx:second_clip_idx]
+
+    # Window stats logged at step 2 must still be exact: mean(0.5, 2.0)=1.25, max=2.0, clip_frac=0.5
+    assert len(captured_logs) == 1
+    assert captured_logs[0]["train/grad_norm"] == pytest.approx(1.25)
+    assert captured_logs[0]["train/grad_norm_max"] == pytest.approx(2.0)
+    assert captured_logs[0]["train/clip_frac"] == pytest.approx(0.5)

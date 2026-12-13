@@ -167,3 +167,68 @@ def test_make_norm_accepts_tuple_shape():
     x = torch.randn(2, 4, 8)
     out = norm(x)
     assert out.shape == x.shape
+
+
+def test_layernorm_uses_fused_functional_layer_norm(monkeypatch: pytest.MonkeyPatch):
+    """OplmLayerNorm delegates to F.layer_norm rather than manual unfused ops."""
+    import torch.nn.functional as F
+
+    called = 0
+    real_ln = F.layer_norm
+
+    def _spy_ln(*args, **kwargs):
+        nonlocal called
+        called += 1
+        return real_ln(*args, **kwargs)
+
+    monkeypatch.setattr(F, "layer_norm", _spy_ln)
+    norm = OplmLayerNorm(16)
+    x = torch.randn(2, 4, 16, dtype=torch.bfloat16)
+    out = norm(x)
+    assert called == 1
+    assert out.dtype == torch.bfloat16
+
+
+def test_rmsnorm_uses_fused_functional_rms_norm(monkeypatch: pytest.MonkeyPatch):
+    """OplmRMSNorm delegates to F.rms_norm rather than manual unfused ops."""
+    import torch.nn.functional as F
+
+    called = 0
+    real_rms = F.rms_norm
+
+    def _spy_rms(*args, **kwargs):
+        nonlocal called
+        called += 1
+        return real_rms(*args, **kwargs)
+
+    monkeypatch.setattr(F, "rms_norm", _spy_rms)
+    norm = OplmRMSNorm(16)
+    x = torch.randn(2, 4, 16, dtype=torch.bfloat16)
+    out = norm(x)
+    assert called == 1
+    assert out.dtype == torch.bfloat16
+
+
+def test_norms_work_on_meta_device():
+    ln = OplmLayerNorm(16).to("meta")
+    rms = OplmRMSNorm(16).to("meta")
+    x = torch.empty(2, 4, 16, dtype=torch.bfloat16, device="meta")
+    assert ln(x).shape == x.shape
+    assert ln(x).dtype == torch.bfloat16
+    assert rms(x).shape == x.shape
+    assert rms(x).dtype == torch.bfloat16
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_norms_preserve_input_dtype_under_cuda_bf16_autocast():
+    """Both OplmLayerNorm and OplmRMSNorm preserve input dtype under CUDA bf16 autocast."""
+    device = torch.device("cuda")
+    ln = OplmLayerNorm(32).to(device)
+    rms = OplmRMSNorm(32).to(device)
+    x_bf16 = torch.randn(2, 8, 32, device=device, dtype=torch.bfloat16)
+    x_fp32 = torch.randn(2, 8, 32, device=device, dtype=torch.float32)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        assert ln(x_bf16).dtype == torch.bfloat16
+        assert ln(x_fp32).dtype == torch.float32
+        assert rms(x_bf16).dtype == torch.bfloat16
+        assert rms(x_fp32).dtype == torch.float32

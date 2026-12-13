@@ -451,6 +451,7 @@ _TRAIN_PRODUCTION_OVERRIDES = {
     "embedding_weight_decay",
     "weight_decay_to_init",
     "gc_collect_every",
+    "ddp_bucket_cap_mb",
 }
 
 
@@ -1101,8 +1102,9 @@ def test_gc_collect_every_validation() -> None:
 
 
 def test_ddp_bucket_cap_mb_validation() -> None:
-    assert load_config([]).train.ddp_bucket_cap_mb is None
-    assert load_config(["train.ddp_bucket_cap_mb=256"]).train.ddp_bucket_cap_mb == 256
+    assert load_config([]).train.ddp_bucket_cap_mb == 256
+    assert load_config(["train.ddp_bucket_cap_mb=null"]).train.ddp_bucket_cap_mb is None
+    assert load_config(["train.ddp_bucket_cap_mb=128"]).train.ddp_bucket_cap_mb == 128
     assert TrainConfig().ddp_bucket_cap_mb is None
     assert TrainConfig(ddp_bucket_cap_mb=256).ddp_bucket_cap_mb == 256
     for bad in (0, -25, True, False, 12.5):

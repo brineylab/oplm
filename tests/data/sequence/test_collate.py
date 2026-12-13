@@ -499,6 +499,53 @@ def test_primitive_pad_to_multiple_none_reproduces_batch_max(tokenizer) -> None:
     assert torch.equal(out_none["attention_mask"], out_default["attention_mask"])
 
 
+@pytest.mark.parametrize("pad_to_multiple_of", [None, 8, 16])
+def test_tokenize_and_pad_ascii_lut_matches_hf_tokenizer_and_bypasses_hf_call(
+    tokenizer, pad_to_multiple_of: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plain ASCII sequences use the vectorized LUT fast path and stay bit-identical to HF."""
+    seqs = [
+        "ACDEFGHIKLMNPQRSTVWY",
+        "XBUZO.-|",
+        "acdefJ* 123",
+        "",
+        "".join(chr(c) for c in range(32, 127) if chr(c) != "<"),
+    ]
+    ref = tokenizer(seqs, padding=True, pad_to_multiple_of=pad_to_multiple_of, return_tensors="pt")
+
+    hf_calls = 0
+    real_call = type(tokenizer).__call__
+
+    def _spy_call(self, *args, **kwargs):
+        nonlocal hf_calls
+        hf_calls += 1
+        return real_call(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(tokenizer), "__call__", _spy_call)
+
+    got = tokenize_and_pad(seqs, tokenizer, max_length=256, pad_to_multiple_of=pad_to_multiple_of)
+    assert hf_calls == 0
+    assert torch.equal(got["input_ids"], ref["input_ids"])
+    assert torch.equal(got["attention_mask"], ref["attention_mask"])
+
+    # Special token syntax ('<') and non-ASCII fall back cleanly to the HF tokenizer.
+    for fallback_seq in ("A<mask>C", "AαC"):
+        prev = hf_calls
+        fb = tokenize_and_pad(
+            [fallback_seq], tokenizer, max_length=64, pad_to_multiple_of=pad_to_multiple_of
+        )
+        assert hf_calls == prev + 1
+        ref_fb = real_call(
+            tokenizer,
+            [fallback_seq],
+            padding=True,
+            pad_to_multiple_of=pad_to_multiple_of,
+            return_tensors="pt",
+        )
+        assert torch.equal(fb["input_ids"], ref_fb["input_ids"])
+        assert torch.equal(fb["attention_mask"], ref_fb["attention_mask"])
+
+
 def test_collator_pad_to_multiple_of_shapes(tokenizer) -> None:
     """MLMCollator with pad_to_multiple_of=16: all output tensors share T divisible by 16."""
     multiple = 16
@@ -682,6 +729,21 @@ def test_fixed_shape_pack_checks_token_lengths(
     collator = MLMCollator(tokenizer, max_length=16, pack_sequences=True, pack_rows=4)
     with pytest.raises(ValueError, match="token_length"):
         collator(_seqs())
+
+
+@pytest.mark.parametrize("pack_rows", [None, 4])
+def test_packed_collator_emits_cu_seqlens_matching_segment_ids(
+    tokenizer, pack_rows: int | None
+) -> None:
+    """Packed collator precomputes int32 cu_seqlens on CPU matching segment_cu_seqlens."""
+    from oplm.model.masking import segment_cu_seqlens
+
+    collator = MLMCollator(tokenizer, max_length=16, pack_sequences=True, pack_rows=pack_rows)
+    out = collator(_seqs())
+    assert "cu_seqlens" in out
+    expected = segment_cu_seqlens(out["segment_ids"])
+    assert out["cu_seqlens"].dtype == torch.int32
+    assert torch.equal(out["cu_seqlens"], expected)
 
 
 # --------------------------------------------------------------------------- #
