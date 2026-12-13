@@ -54,7 +54,10 @@ __all__ = [
     "FwdConfig",
     "canon_backward",
     "canon_conv_kernel",
+    "canon_conv_qkv_kernel",
     "canon_forward",
+    "canon_qkv_backward",
+    "canon_qkv_forward",
     "canon_self_check",
 ]
 
@@ -165,19 +168,21 @@ if TRITON_AVAILABLE:
         tl.store(dx_ptr + offs, dx, mask=io_ok)
 
     @triton.jit
-    def _canon_fwd_kernel(
+    def _canon_fwd_body(
         x_ptr,
         w_ptr,
-        mask_ptr,
-        seg_ptr,
+        mask_row,
+        seg_row,
         out_ptr,
+        row,
+        t0,
+        d,
+        d_ok,
         T,
         D,
         stride_wd,
         stride_wk,
-        stride_mb,
         stride_mt,
-        stride_sb,
         stride_st,
         K: tl.constexpr,
         LEFT: tl.constexpr,
@@ -197,13 +202,6 @@ if TRITON_AVAILABLE:
         # the rest shift along. `run` is `_clean_run` of the newest row whose flags were read: a
         # loop step whose last new row has run >= FAST_RUN = K + UNROLL - 1 reads only real tokens
         # of one segment, so every tap of its outputs is kept and it needs no masks.
-        b = tl.program_id(0).to(tl.int64)
-        t0 = tl.program_id(1) * STRIP
-        d = tl.program_id(2) * BLOCK_D + tl.arange(0, BLOCK_D)
-        d_ok = d < D
-        row = b * T * D  # int64 row base; within-row offsets fit int32
-        mask_row = mask_ptr + b * stride_mb
-        seg_row = seg_ptr + b * stride_sb
         RIGHT: tl.constexpr = K - 1 - LEFT
 
         w = ()
@@ -273,14 +271,12 @@ if TRITON_AVAILABLE:
                     xs, reals, segs = xs[1:], reals[1:], segs[1:]
 
     @triton.jit
-    def _canon_bwd_kernel(
-        dy_ptr,
+    def _canon_fwd_kernel(
         x_ptr,
         w_ptr,
         mask_ptr,
         seg_ptr,
-        dx_ptr,
-        dw_part_ptr,
+        out_ptr,
         T,
         D,
         stride_wd,
@@ -288,6 +284,108 @@ if TRITON_AVAILABLE:
         stride_mb,
         stride_mt,
         stride_sb,
+        stride_st,
+        K: tl.constexpr,
+        LEFT: tl.constexpr,
+        HAS_SEG: tl.constexpr,
+        RESIDUAL: tl.constexpr,
+        CONV_DTYPE: tl.constexpr,
+        ROUND_CONV: tl.constexpr,
+        ROUND_OUT: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        STRIP: tl.constexpr,
+        UNROLL: tl.constexpr,
+        FAST_RUN: tl.constexpr,
+        HOIST: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        t0 = tl.program_id(1) * STRIP
+        d = tl.program_id(2) * BLOCK_D + tl.arange(0, BLOCK_D)
+        d_ok = d < D
+        row = b * T * D  # int64 row base; within-row offsets fit int32
+        mask_row = mask_ptr + b * stride_mb
+        seg_row = seg_ptr + b * stride_sb
+        _canon_fwd_body(
+            x_ptr, w_ptr, mask_row, seg_row, out_ptr, row, t0, d, d_ok, T, D,
+            stride_wd, stride_wk, stride_mt, stride_st,
+            K, LEFT, HAS_SEG, RESIDUAL, CONV_DTYPE, ROUND_CONV, ROUND_OUT,
+            BLOCK_D, STRIP, UNROLL, FAST_RUN, HOIST,
+        )  # fmt: skip
+
+    @triton.jit
+    def _canon_qkv_fwd_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        wq_ptr,
+        wk_ptr,
+        wv_ptr,
+        mask_ptr,
+        seg_ptr,
+        oq_ptr,
+        ok_ptr,
+        ov_ptr,
+        T,
+        D,
+        stride_wd,
+        stride_wk,
+        stride_mb,
+        stride_mt,
+        stride_sb,
+        stride_st,
+        N_D_BLOCKS: tl.constexpr,
+        K: tl.constexpr,
+        LEFT: tl.constexpr,
+        HAS_SEG: tl.constexpr,
+        RESIDUAL: tl.constexpr,
+        CONV_DTYPE: tl.constexpr,
+        ROUND_CONV: tl.constexpr,
+        ROUND_OUT: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        STRIP: tl.constexpr,
+        UNROLL: tl.constexpr,
+        FAST_RUN: tl.constexpr,
+        HOIST: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        t0 = tl.program_id(1) * STRIP
+        pid_2 = tl.program_id(2)
+        stream = pid_2 // N_D_BLOCKS
+        d_blk = pid_2 - stream * N_D_BLOCKS
+        d = d_blk * BLOCK_D + tl.arange(0, BLOCK_D)
+        d_ok = d < D
+        row = b * T * D
+        mask_row = mask_ptr + b * stride_mb
+        seg_row = seg_ptr + b * stride_sb
+        x_ptr = tl.where(stream == 0, q_ptr, tl.where(stream == 1, k_ptr, v_ptr))
+        w_ptr = tl.where(stream == 0, wq_ptr, tl.where(stream == 1, wk_ptr, wv_ptr))
+        out_ptr = tl.where(stream == 0, oq_ptr, tl.where(stream == 1, ok_ptr, ov_ptr))
+        _canon_fwd_body(
+            x_ptr, w_ptr, mask_row, seg_row, out_ptr, row, t0, d, d_ok, T, D,
+            stride_wd, stride_wk, stride_mt, stride_st,
+            K, LEFT, HAS_SEG, RESIDUAL, CONV_DTYPE, ROUND_CONV, ROUND_OUT,
+            BLOCK_D, STRIP, UNROLL, FAST_RUN, HOIST,
+        )  # fmt: skip
+
+    @triton.jit
+    def _canon_bwd_body(
+        dy_ptr,
+        x_ptr,
+        w_ptr,
+        mask_row,
+        seg_row,
+        dx_ptr,
+        dw_part_ptr,
+        part,
+        row,
+        s0,
+        d,
+        d_ok,
+        T,
+        D,
+        stride_wd,
+        stride_wk,
+        stride_mt,
         stride_st,
         K: tl.constexpr,
         LEFT: tl.constexpr,
@@ -309,14 +407,6 @@ if TRITON_AVAILABLE:
         # `gs` holds dy's rows t = s - RIGHT .. s + LEFT (oldest first: tap i is gs[K - 1 - i]);
         # dw's k sums stay in registers. `run` and the mask-free loop steps are as in the forward
         # (s is one of its own k outputs, so a clean window makes every pair kept).
-        b = tl.program_id(0).to(tl.int64)
-        pid_t = tl.program_id(1)
-        s0 = pid_t * STRIP
-        d = tl.program_id(2) * BLOCK_D + tl.arange(0, BLOCK_D)
-        d_ok = d < D
-        row = b * T * D  # int64 row base; within-row offsets fit int32
-        mask_row = mask_ptr + b * stride_mb
-        seg_row = seg_ptr + b * stride_sb
         RIGHT: tl.constexpr = K - 1 - LEFT
 
         w, dw = (), ()
@@ -408,9 +498,117 @@ if TRITON_AVAILABLE:
                     )
                     gs, in_rows, segs = gs[1:], in_rows[1:], segs[1:]
 
-        part = (b * tl.num_programs(1) + pid_t) * D * K
+        # Coalesced `(..., K, D)` store so adjacent threads write stride-1 channel offsets.
         for i in tl.static_range(K):
-            tl.store(dw_part_ptr + part + d * K + i, dw[i], mask=d_ok)
+            tl.store(dw_part_ptr + part + i * D + d, dw[i], mask=d_ok)
+
+    @triton.jit
+    def _canon_bwd_kernel(
+        dy_ptr,
+        x_ptr,
+        w_ptr,
+        mask_ptr,
+        seg_ptr,
+        dx_ptr,
+        dw_part_ptr,
+        T,
+        D,
+        stride_wd,
+        stride_wk,
+        stride_mb,
+        stride_mt,
+        stride_sb,
+        stride_st,
+        K: tl.constexpr,
+        LEFT: tl.constexpr,
+        HAS_SEG: tl.constexpr,
+        RESIDUAL: tl.constexpr,
+        CONV_DTYPE: tl.constexpr,
+        ROUND_G: tl.constexpr,
+        ROUND_DX: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        STRIP: tl.constexpr,
+        UNROLL: tl.constexpr,
+        FAST_RUN: tl.constexpr,
+        HOIST: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        pid_t = tl.program_id(1)
+        s0 = pid_t * STRIP
+        d = tl.program_id(2) * BLOCK_D + tl.arange(0, BLOCK_D)
+        d_ok = d < D
+        row = b * T * D  # int64 row base; within-row offsets fit int32
+        mask_row = mask_ptr + b * stride_mb
+        seg_row = seg_ptr + b * stride_sb
+        part = (b * tl.num_programs(1) + pid_t) * K * D
+        _canon_bwd_body(
+            dy_ptr, x_ptr, w_ptr, mask_row, seg_row, dx_ptr, dw_part_ptr, part, row, s0, d, d_ok,
+            T, D, stride_wd, stride_wk, stride_mt, stride_st,
+            K, LEFT, HAS_SEG, RESIDUAL, CONV_DTYPE, ROUND_G, ROUND_DX,
+            BLOCK_D, STRIP, UNROLL, FAST_RUN, HOIST,
+        )  # fmt: skip
+
+    @triton.jit
+    def _canon_qkv_bwd_kernel(
+        dyq_ptr,
+        dyk_ptr,
+        dyv_ptr,
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        wq_ptr,
+        wk_ptr,
+        wv_ptr,
+        mask_ptr,
+        seg_ptr,
+        dxq_ptr,
+        dxk_ptr,
+        dxv_ptr,
+        dw_part_ptr,
+        T,
+        D,
+        stride_wd,
+        stride_wk,
+        stride_mb,
+        stride_mt,
+        stride_sb,
+        stride_st,
+        N_D_BLOCKS: tl.constexpr,
+        K: tl.constexpr,
+        LEFT: tl.constexpr,
+        HAS_SEG: tl.constexpr,
+        RESIDUAL: tl.constexpr,
+        CONV_DTYPE: tl.constexpr,
+        ROUND_G: tl.constexpr,
+        ROUND_DX: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        STRIP: tl.constexpr,
+        UNROLL: tl.constexpr,
+        FAST_RUN: tl.constexpr,
+        HOIST: tl.constexpr,
+    ):
+        b = tl.program_id(0).to(tl.int64)
+        pid_t = tl.program_id(1)
+        s0 = pid_t * STRIP
+        pid_2 = tl.program_id(2)
+        stream = pid_2 // N_D_BLOCKS
+        d_blk = pid_2 - stream * N_D_BLOCKS
+        d = d_blk * BLOCK_D + tl.arange(0, BLOCK_D)
+        d_ok = d < D
+        row = b * T * D
+        mask_row = mask_ptr + b * stride_mb
+        seg_row = seg_ptr + b * stride_sb
+        dy_ptr = tl.where(stream == 0, dyq_ptr, tl.where(stream == 1, dyk_ptr, dyv_ptr))
+        x_ptr = tl.where(stream == 0, q_ptr, tl.where(stream == 1, k_ptr, v_ptr))
+        w_ptr = tl.where(stream == 0, wq_ptr, tl.where(stream == 1, wk_ptr, wv_ptr))
+        dx_ptr = tl.where(stream == 0, dxq_ptr, tl.where(stream == 1, dxk_ptr, dxv_ptr))
+        part = ((b * tl.num_programs(1) + pid_t) * 3 + stream) * K * D
+        _canon_bwd_body(
+            dy_ptr, x_ptr, w_ptr, mask_row, seg_row, dx_ptr, dw_part_ptr, part, row, s0, d, d_ok,
+            T, D, stride_wd, stride_wk, stride_mt, stride_st,
+            K, LEFT, HAS_SEG, RESIDUAL, CONV_DTYPE, ROUND_G, ROUND_DX,
+            BLOCK_D, STRIP, UNROLL, FAST_RUN, HOIST,
+        )  # fmt: skip
 
 
 _NEVER = 2**30  # a run length no row reaches (T * D < 2**31): `fast=False`
@@ -533,7 +731,7 @@ def canon_backward(
         return dx, torch.zeros_like(weight)
     seg = segment_ids if segment_ids is not None else attention_mask  # unread when None
     grid = (B, triton.cdiv(T, cfg.strip), triton.cdiv(D, cfg.block_d))
-    partials = torch.empty(B * grid[1], D, k, device=x.device, dtype=torch.float32)
+    partials = torch.empty(B * grid[1], k, D, device=x.device, dtype=torch.float32)
     # ty ignores: Triton boundary, plain values for tl.constexpr parameters.
     with _on_device(x):
         _canon_bwd_kernel[grid](
@@ -567,10 +765,222 @@ def canon_backward(
             num_warps=cfg.num_warps,  # ty: ignore[unknown-argument]
             num_stages=cfg.num_stages,  # ty: ignore[unknown-argument]
         )
-    dw = partials.sum(0)
-    if dw.dtype != weight.dtype:
-        dw = dw.to(weight.dtype)
+    dw = (
+        partials.sum(0)
+        .transpose(0, 1)
+        .to(dtype=weight.dtype, copy=True, memory_format=torch.contiguous_format)
+    )
     return dx, dw
+
+
+def canon_qkv_forward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    wv: torch.Tensor,
+    attention_mask: torch.Tensor,
+    segment_ids: torch.Tensor | None,
+    out_dtype: torch.dtype,
+    residual: bool,
+    *,
+    config: FwdConfig | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused multi-pointer 3-stream Triton Canon conv for Canon-B `(Q, K, V)`.
+
+    Computes the same outputs as three separate `canon_forward` calls on `(q, wq)`,
+    `(k, wk)`, and `(v, wv)` in one kernel launch with zero `torch.cat` traffic.
+    """
+    if not (q.shape == k.shape == v.shape):
+        raise ValueError(f"Q/K/V shapes must match; got {q.shape}, {k.shape}, {v.shape}")
+    if not (wq.shape == wk.shape == wv.shape):
+        raise ValueError(f"Q/K/V weight shapes must match; got {wq.shape}, {wk.shape}, {wv.shape}")
+    if not (q.dtype == k.dtype == v.dtype):
+        raise ValueError(f"Q/K/V dtypes must match; got {q.dtype}, {k.dtype}, {v.dtype}")
+    if not (wq.dtype == wk.dtype == wv.dtype):
+        raise ValueError(f"Q/K/V weight dtypes must match; got {wq.dtype}, {wk.dtype}, {wv.dtype}")
+
+    B, T, D = q.shape
+    _check_row_size(T, D)
+    if not q.is_contiguous():
+        q = q.contiguous()
+    if not k.is_contiguous():
+        k = k.contiguous()
+    if not v.is_contiguous():
+        v = v.contiguous()
+    if not (wq.stride() == wk.stride() == wv.stride()):
+        wq, wk, wv = wq.contiguous(), wk.contiguous(), wv.contiguous()
+
+    k_size = wq.shape[1]
+    cfg = config or FWD_CONFIGS.get((D, q.dtype, out_dtype), FwdConfig())
+    _check_strip(cfg)
+    out_t = torch.promote_types(q.dtype, out_dtype) if residual else out_dtype
+    oq = torch.empty_like(q, dtype=out_t)
+    ok = torch.empty_like(k, dtype=out_t)
+    ov = torch.empty_like(v, dtype=out_t)
+    interpret = (not q.is_cuda) and os.environ.get("TRITON_INTERPRET") == "1"
+    if oq.numel() == 0:
+        return oq, ok, ov
+    seg = segment_ids if segment_ids is not None else attention_mask  # unread when None
+    n_d_blocks = triton.cdiv(D, cfg.block_d)
+    grid = (B, triton.cdiv(T, cfg.strip), 3 * n_d_blocks)
+    # ty ignores: Triton boundary, plain values for tl.constexpr parameters.
+    with _on_device(q):
+        _canon_qkv_fwd_kernel[grid](
+            q,
+            k,
+            v,
+            wq,
+            wk,
+            wv,
+            attention_mask,
+            seg,
+            oq,
+            ok,
+            ov,
+            T,
+            D,
+            wq.stride(0),
+            wq.stride(1),
+            attention_mask.stride(0),
+            attention_mask.stride(1),
+            seg.stride(0),
+            seg.stride(1),
+            N_D_BLOCKS=n_d_blocks,
+            K=k_size,  # ty: ignore[invalid-argument-type]
+            LEFT=k_size // 2,  # ty: ignore[invalid-argument-type]
+            HAS_SEG=segment_ids is not None,  # ty: ignore[invalid-argument-type]
+            RESIDUAL=residual,  # ty: ignore[invalid-argument-type]
+            CONV_DTYPE=_TL_DTYPES[out_dtype],  # ty: ignore[invalid-argument-type]
+            ROUND_CONV=interpret and out_dtype == torch.bfloat16,  # ty: ignore[invalid-argument-type]
+            ROUND_OUT=interpret and out_t == torch.bfloat16,  # ty: ignore[invalid-argument-type]
+            BLOCK_D=cfg.block_d,  # ty: ignore[invalid-argument-type]
+            STRIP=cfg.strip,  # ty: ignore[invalid-argument-type]
+            UNROLL=cfg.unroll,  # ty: ignore[invalid-argument-type]
+            FAST_RUN=k_size + cfg.unroll - 1 if cfg.fast else _NEVER,  # ty: ignore[invalid-argument-type]
+            HOIST=cfg.hoist,  # ty: ignore[invalid-argument-type]
+            num_warps=cfg.num_warps,  # ty: ignore[unknown-argument]
+            num_stages=cfg.num_stages,  # ty: ignore[unknown-argument]
+        )
+    return oq, ok, ov
+
+
+def canon_qkv_backward(
+    dyq: torch.Tensor,
+    dyk: torch.Tensor,
+    dyv: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    wv: torch.Tensor,
+    attention_mask: torch.Tensor,
+    segment_ids: torch.Tensor | None,
+    out_dtype: torch.dtype,
+    residual: bool,
+    *,
+    config: BwdConfig | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gradients of `canon_qkv_forward`: `(dxq, dxk, dxv, dwq, dwk, dwv)` in one kernel launch."""
+    B, T, D = q.shape
+    _check_row_size(T, D)
+    if not q.is_contiguous():
+        q = q.contiguous()
+    if not k.is_contiguous():
+        k = k.contiguous()
+    if not v.is_contiguous():
+        v = v.contiguous()
+    if not dyq.is_contiguous():
+        dyq = dyq.contiguous()
+    if not dyk.is_contiguous():
+        dyk = dyk.contiguous()
+    if not dyv.is_contiguous():
+        dyv = dyv.contiguous()
+    if not (wq.stride() == wk.stride() == wv.stride()):
+        wq, wk, wv = wq.contiguous(), wk.contiguous(), wv.contiguous()
+
+    k_size = wq.shape[1]
+    cfg = config or BWD_CONFIGS.get((D, q.dtype, out_dtype), BwdConfig())
+    _check_strip(cfg)
+    dxq = torch.empty_like(q)
+    dxk = torch.empty_like(k)
+    dxv = torch.empty_like(v)
+    interpret = (not q.is_cuda) and os.environ.get("TRITON_INTERPRET") == "1"
+    if q.numel() == 0:
+        return (
+            dxq,
+            dxk,
+            dxv,
+            torch.zeros_like(wq),
+            torch.zeros_like(wk),
+            torch.zeros_like(wv),
+        )
+    seg = segment_ids if segment_ids is not None else attention_mask  # unread when None
+    n_strips = triton.cdiv(T, cfg.strip)
+    n_d_blocks = triton.cdiv(D, cfg.block_d)
+    grid = (B, n_strips, 3 * n_d_blocks)
+    partials = torch.empty(B * n_strips, 3, k_size, D, device=q.device, dtype=torch.float32)
+    # ty ignores: Triton boundary, plain values for tl.constexpr parameters.
+    with _on_device(q):
+        _canon_qkv_bwd_kernel[grid](
+            dyq,
+            dyk,
+            dyv,
+            q,
+            k,
+            v,
+            wq,
+            wk,
+            wv,
+            attention_mask,
+            seg,
+            dxq,
+            dxk,
+            dxv,
+            partials,
+            T,
+            D,
+            wq.stride(0),
+            wq.stride(1),
+            attention_mask.stride(0),
+            attention_mask.stride(1),
+            seg.stride(0),
+            seg.stride(1),
+            N_D_BLOCKS=n_d_blocks,
+            K=k_size,  # ty: ignore[invalid-argument-type]
+            LEFT=k_size // 2,  # ty: ignore[invalid-argument-type]
+            HAS_SEG=segment_ids is not None,  # ty: ignore[invalid-argument-type]
+            RESIDUAL=residual,  # ty: ignore[invalid-argument-type]
+            CONV_DTYPE=_TL_DTYPES[out_dtype],  # ty: ignore[invalid-argument-type]
+            ROUND_G=interpret and out_dtype == torch.bfloat16,  # ty: ignore[invalid-argument-type]
+            ROUND_DX=interpret and q.dtype == torch.bfloat16,  # ty: ignore[invalid-argument-type]
+            BLOCK_D=cfg.block_d,  # ty: ignore[invalid-argument-type]
+            STRIP=cfg.strip,  # ty: ignore[invalid-argument-type]
+            UNROLL=cfg.unroll,  # ty: ignore[invalid-argument-type]
+            FAST_RUN=k_size + cfg.unroll - 1 if cfg.fast else _NEVER,  # ty: ignore[invalid-argument-type]
+            HOIST=cfg.hoist,  # ty: ignore[invalid-argument-type]
+            num_warps=cfg.num_warps,  # ty: ignore[unknown-argument]
+            num_stages=cfg.num_stages,  # ty: ignore[unknown-argument]
+        )
+    dw_all = partials.sum(0)
+    dwq = (
+        dw_all[0]
+        .transpose(0, 1)
+        .to(dtype=wq.dtype, copy=True, memory_format=torch.contiguous_format)
+    )
+    dwk = (
+        dw_all[1]
+        .transpose(0, 1)
+        .to(dtype=wk.dtype, copy=True, memory_format=torch.contiguous_format)
+    )
+    dwv = (
+        dw_all[2]
+        .transpose(0, 1)
+        .to(dtype=wv.dtype, copy=True, memory_format=torch.contiguous_format)
+    )
+    return dxq, dxk, dxv, dwq, dwk, dwv
 
 
 # `custom_op`, not `triton_op`: Inductor traces into a `triton_op` body and re-emits its kernels,
@@ -643,6 +1053,122 @@ def canon_conv_kernel(
     """`torch.ops.oplm.canon_conv`: Triton Canon conv with autograd; same signature and function
     as `conv.canon_conv_reference`."""
     return torch.ops.oplm.canon_conv(x, weight, attention_mask, segment_ids, out_dtype, residual)
+
+
+@torch.library.custom_op("oplm::canon_conv_qkv", mutates_args=())
+def _canon_conv_qkv_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    wv: torch.Tensor,
+    attention_mask: torch.Tensor,
+    segment_ids: torch.Tensor | None,
+    out_dtype: torch.dtype,
+    residual: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return canon_qkv_forward(q, k, v, wq, wk, wv, attention_mask, segment_ids, out_dtype, residual)
+
+
+@_canon_conv_qkv_op.register_fake
+def _(q, k, v, wq, wk, wv, attention_mask, segment_ids, out_dtype, residual):  # noqa: ANN001, ANN202
+    out_t = torch.promote_types(q.dtype, out_dtype) if residual else out_dtype
+    return (
+        q.new_empty(q.shape, dtype=out_t),
+        k.new_empty(k.shape, dtype=out_t),
+        v.new_empty(v.shape, dtype=out_t),
+    )
+
+
+@torch.library.custom_op("oplm::canon_conv_qkv_backward", mutates_args=())
+def _canon_conv_qkv_backward_op(
+    dyq: torch.Tensor,
+    dyk: torch.Tensor,
+    dyv: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    wv: torch.Tensor,
+    attention_mask: torch.Tensor,
+    segment_ids: torch.Tensor | None,
+    out_dtype: torch.dtype,
+    residual: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return canon_qkv_backward(
+        dyq, dyk, dyv, q, k, v, wq, wk, wv, attention_mask, segment_ids, out_dtype, residual
+    )
+
+
+@_canon_conv_qkv_backward_op.register_fake
+def _(  # noqa: ANN001, ANN202
+    dyq, dyk, dyv, q, k, v, wq, wk, wv, attention_mask, segment_ids, out_dtype, residual
+):
+    return (
+        q.new_empty(q.shape),
+        k.new_empty(k.shape),
+        v.new_empty(v.shape),
+        wq.new_empty(wq.shape),
+        wk.new_empty(wk.shape),
+        wv.new_empty(wv.shape),
+    )
+
+
+def _setup_qkv_context(ctx, inputs, output):  # noqa: ANN001, ANN202
+    q, k, v, wq, wk, wv, attention_mask, segment_ids, out_dtype, residual = inputs
+    ctx.save_for_backward(q, k, v, wq, wk, wv, attention_mask, segment_ids)
+    ctx.out_dtype = out_dtype
+    ctx.residual = residual
+
+
+def _backward_qkv(ctx, dyq, dyk, dyv):  # noqa: ANN001, ANN202
+    q, k, v, wq, wk, wv, attention_mask, segment_ids = ctx.saved_tensors
+    out_t = torch.promote_types(q.dtype, ctx.out_dtype) if ctx.residual else ctx.out_dtype
+    if dyq is None:
+        dyq = q.new_zeros(q.shape, dtype=out_t)
+    if dyk is None:
+        dyk = k.new_zeros(k.shape, dtype=out_t)
+    if dyv is None:
+        dyv = v.new_zeros(v.shape, dtype=out_t)
+    dxq, dxk, dxv, dwq, dwk, dwv = _canon_conv_qkv_backward_op(
+        dyq,
+        dyk,
+        dyv,
+        q,
+        k,
+        v,
+        wq,
+        wk,
+        wv,
+        attention_mask,
+        segment_ids,
+        ctx.out_dtype,
+        ctx.residual,
+    )
+    return dxq, dxk, dxv, dwq, dwk, dwv, None, None, None, None
+
+
+_canon_conv_qkv_op.register_autograd(_backward_qkv, setup_context=_setup_qkv_context)
+
+
+def canon_conv_qkv_kernel(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    wv: torch.Tensor,
+    attention_mask: torch.Tensor,
+    segment_ids: torch.Tensor | None,
+    out_dtype: torch.dtype,
+    residual: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`torch.ops.oplm.canon_conv_qkv`: fused 3-stream Triton Canon conv for Canon-B `(Q, K, V)`."""
+    return torch.ops.oplm.canon_conv_qkv(
+        q, k, v, wq, wk, wv, attention_mask, segment_ids, out_dtype, residual
+    )
 
 
 class CanonKernelMismatch(RuntimeError):

@@ -10,7 +10,9 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .canon_kernel import canon_conv_qkv_kernel
 from .conv import CanonConv
+from .conv import _use_kernel as _use_canon_kernel
 from .masking import segment_attention_mask
 from .norm import OplmLayerNorm, make_norm
 from .rope import RotaryEmbedding
@@ -60,6 +62,16 @@ def _detect_torch_varlen_attn() -> Any:
 _FLASH_ATTN_VARLEN_FNS: tuple[Any, Any, bool] | None = _detect_flash_attn_varlen()
 _HAS_FLASH_ATTN_VARLEN: bool = _FLASH_ATTN_VARLEN_FNS is not None
 _TORCH_VARLEN_ATTN: Any = _detect_torch_varlen_attn()
+
+
+def _has_hooks(module: nn.Module) -> bool:
+    """Return True when any forward or backward hook is attached to ``module``."""
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
+    )
 
 
 @torch.library.custom_op("oplm::fa2_varlen_fwd", mutates_args=())
@@ -527,19 +539,83 @@ class OplmAttention(nn.Module):
 
         When `bthd=True`, `q, k, v` are contiguous `(B, T, H, d_head)` so the
         `(B, T, D)` merge and split back are zero-copy views with no transposes.
+        On CUDA with the Triton Canon kernel active and no hooks attached to
+        `conv_b_q/k/v`, all three streams run in a single multi-pointer
+        `oplm::canon_conv_qkv` launch.
         """
         if bthd:
             batch, seq_len, heads, head_dim = q.shape
+            q_m = q.reshape(batch, seq_len, self.hidden_size)
+            k_m = k.reshape(batch, seq_len, self.hidden_size)
+            v_m = v.reshape(batch, seq_len, self.hidden_size)
+            device_type = q_m.device.type
+            if torch.is_autocast_enabled(device_type):
+                out_dtype = torch.get_autocast_dtype(device_type)
+                same_out_dtype = True
+            else:
+                out_dtype = q_m.dtype
+                same_out_dtype = q_m.dtype == k_m.dtype == v_m.dtype
 
-            def conv_bthd(t: torch.Tensor, layer: CanonConv) -> torch.Tensor:
-                merged = t.reshape(batch, seq_len, self.hidden_size)
-                merged = layer(merged, attention_mask, segment_ids, residual=self.canon_residual)
-                return merged.view(batch, seq_len, heads, head_dim)
+            if (
+                same_out_dtype
+                and not _has_hooks(self.conv_b_q)
+                and not _has_hooks(self.conv_b_k)
+                and not _has_hooks(self.conv_b_v)
+            ):
+                q_in = q_m.to(out_dtype)
+                if _use_canon_kernel(q_in, out_dtype):
+                    wq = self.conv_b_q.conv.weight.squeeze(1)
+                    wk = self.conv_b_k.conv.weight.squeeze(1)
+                    wv = self.conv_b_v.conv.weight.squeeze(1)
+                    if wq.dtype == wk.dtype == wv.dtype:
+                        k_in = k_m.to(out_dtype)
+                        v_in = v_m.to(out_dtype)
+                        act = self.conv_b_q._activation
+                        if act is None:
+                            oq, ok, ov = canon_conv_qkv_kernel(
+                                q_in,
+                                k_in,
+                                v_in,
+                                wq,
+                                wk,
+                                wv,
+                                attention_mask,
+                                segment_ids,
+                                out_dtype,
+                                self.canon_residual,
+                            )
+                        else:
+                            cq, ck, cv = canon_conv_qkv_kernel(
+                                q_in,
+                                k_in,
+                                v_in,
+                                wq,
+                                wk,
+                                wv,
+                                attention_mask,
+                                segment_ids,
+                                out_dtype,
+                                False,
+                            )
+                            oq, ok, ov = act(cq), act(ck), act(cv)
+                            if self.canon_residual:
+                                oq, ok, ov = q_in + oq, k_in + ok, v_in + ov
+                        return (
+                            oq.view(batch, seq_len, heads, head_dim),
+                            ok.view(batch, seq_len, heads, head_dim),
+                            ov.view(batch, seq_len, heads, head_dim),
+                        )
 
             return (
-                conv_bthd(q, self.conv_b_q),
-                conv_bthd(k, self.conv_b_k),
-                conv_bthd(v, self.conv_b_v),
+                self.conv_b_q(q_m, attention_mask, segment_ids, residual=self.canon_residual).view(
+                    batch, seq_len, heads, head_dim
+                ),
+                self.conv_b_k(k_m, attention_mask, segment_ids, residual=self.canon_residual).view(
+                    batch, seq_len, heads, head_dim
+                ),
+                self.conv_b_v(v_m, attention_mask, segment_ids, residual=self.canon_residual).view(
+                    batch, seq_len, heads, head_dim
+                ),
             )
 
         batch, heads, seq_len, head_dim = q.shape

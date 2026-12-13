@@ -887,3 +887,67 @@ def test_value_residual_preserves_bf16_v_dtype(monkeypatch: pytest.MonkeyPatch):
     with torch.no_grad():
         layer1(x, _ones_mask(2, 6), value_residual=v1)
     assert seen_v_dtypes == [torch.bfloat16]
+
+
+@pytest.mark.parametrize("canon_activation", ["none", "silu"])
+def test_canon_b_dispatches_to_fused_qkv_when_unhooked_and_respects_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+    canon_activation: str,
+) -> None:
+    """Unhooked Canon-B uses 1 fused 3-stream call when the kernel is active; hooks bypass it."""
+    import oplm.model.attention as attn_mod
+    import oplm.model.conv as conv_mod
+
+    torch.manual_seed(0)
+    cfg = _config(
+        canon_enabled=True,
+        canon_positions=["B"],
+        canon_kernel_sizes=[4, 4],
+        canon_activation=canon_activation,
+    )
+    attn = OplmAttention(cfg, layer_idx=0).eval()
+    x = torch.randn(2, 8, 32)
+    mask = _ones_mask(2, 8)
+    with torch.no_grad():
+        ref_out, _ = attn(x, mask)
+
+    fused_calls = 0
+
+    def _fake_fused_qkv(q, k, v, wq, wk, wv, m, seg, out_dtype, residual):
+        nonlocal fused_calls
+        fused_calls += 1
+        return (
+            conv_mod.canon_conv_reference(q, wq, m, seg, out_dtype, residual),
+            conv_mod.canon_conv_reference(k, wk, m, seg, out_dtype, residual),
+            conv_mod.canon_conv_reference(v, wv, m, seg, out_dtype, residual),
+        )
+
+    monkeypatch.setattr(attn_mod, "_use_canon_kernel", lambda x, dt: True)
+    monkeypatch.setattr(attn_mod, "canon_conv_qkv_kernel", _fake_fused_qkv)
+
+    # Unhooked -> single fused 3-stream op fires and matches reference bit-for-bit.
+    with torch.no_grad():
+        got_out, _ = attn(x, mask)
+    assert fused_calls == 1
+    assert torch.allclose(got_out, ref_out, rtol=1e-5, atol=1e-6)
+
+    # With a pre-hook on conv_b_q (as canon_self_check attaches), falls back to individual modules.
+    hook_fired = 0
+    handle = attn.conv_b_q.register_forward_pre_hook(lambda m, args: None)
+    try:
+        def _count_hook(m, args, out):
+            nonlocal hook_fired
+            hook_fired += 1
+
+        h2 = attn.conv_b_k.register_forward_hook(_count_hook)
+        try:
+            with torch.no_grad():
+                hooked_out, _ = attn(x, mask)
+        finally:
+            h2.remove()
+    finally:
+        handle.remove()
+
+    assert fused_calls == 1  # did NOT call fused path while hooked
+    assert hook_fired == 1
+    assert torch.allclose(hooked_out, ref_out, rtol=1e-5, atol=1e-6)
