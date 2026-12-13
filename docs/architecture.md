@@ -152,8 +152,10 @@ rollout. It is slower and `O(B*H*T^2)` in memory, so it is for inspection, not t
 **Packed batches.** `packed_attention` selects the kernel for packed rows (`data.pack_sequences`; see
 [data.md](data.md)). `sdpa` passes a dense block-diagonal mask whose cost grows with row width. `flex`
 uses FlexAttention with a block mask that skips the 128-token blocks between sequences, needs
-`train.compile` for speed on GPU, has no attention dropout, and has no backward on CPU. Eval
-(unpacked) batches always use SDPA.
+`train.compile` for speed on GPU, has no attention dropout, and has no backward on CPU. `varlen`
+runs variable-length FlashAttention directly on contiguous `(B, T, H, d)` Q/K/V using `cu_seqlens`
+(preferring `flash_attn` on CUDA, falling back to PyTorch native `varlen_attn`, and to block-diagonal
+SDPA on CPU/fp32) with no attention dropout. Eval (unpacked) batches always use SDPA.
 
 ## Positional encoding
 

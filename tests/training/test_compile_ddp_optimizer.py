@@ -84,6 +84,64 @@ def test_compile_full_mode_leaves_ddp_optimizer_default(
     assert torch._dynamo.config.optimize_ddp == default
 
 
+def test_compile_selective_mode_without_checkpointing_keeps_ddp_optimizer(
+    tmp_path: Path,
+    training_parquet: Path,
+    reset_dynamo: None,
+    restore_optimize_ddp: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """gradient_checkpointing=False with mode='selective' must NOT disable optimize_ddp."""
+    import torch._dynamo
+
+    from oplm.training.trainer import Trainer
+
+    configure_accelerator_device("cpu", monkeypatch)
+
+    default = torch._dynamo.config.optimize_ddp
+    cfg = tiny_train_cfg(
+        tmp_path,
+        training_parquet,
+        max_steps=1,
+        compile=True,
+        gradient_checkpointing=False,
+        gradient_checkpointing_mode="selective",
+    )
+    Trainer(cfg)
+
+    assert torch._dynamo.config.optimize_ddp == default
+
+
+def test_mix_order_reduction_workaround_gated_by_torch_version(
+    tmp_path: Path,
+    training_parquet: Path,
+    reset_dynamo: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """mix_order_reduction is disabled only on torch < 2.13 (pytorch/pytorch#169811)."""
+    from torch._inductor import config as inductor_config
+
+    from oplm.training.trainer import Trainer, _needs_mix_order_reduction_workaround
+
+    assert _needs_mix_order_reduction_workaround("2.10.0+cu128") is True
+    assert _needs_mix_order_reduction_workaround("2.11.0+cu130") is True
+    assert _needs_mix_order_reduction_workaround("2.12.1") is True
+    assert _needs_mix_order_reduction_workaround("2.13.0+cu130") is False
+    assert _needs_mix_order_reduction_workaround("3.0.0") is False
+
+    configure_accelerator_device("cpu", monkeypatch)
+    if hasattr(inductor_config.triton, "mix_order_reduction"):
+        orig = inductor_config.triton.mix_order_reduction
+        try:
+            inductor_config.triton.mix_order_reduction = True
+            monkeypatch.setattr(torch, "__version__", "2.13.0+cu130")
+            cfg = tiny_train_cfg(tmp_path, training_parquet, max_steps=1, compile=True)
+            Trainer(cfg)
+            assert inductor_config.triton.mix_order_reduction is True
+        finally:
+            inductor_config.triton.mix_order_reduction = orig
+
+
 # ---------------------------------------------------------------------------
 # Multi-GPU peak-memory ordering under DDP + compile (the physical fix)
 # ---------------------------------------------------------------------------

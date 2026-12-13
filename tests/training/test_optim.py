@@ -679,3 +679,76 @@ def test_fold_model_optimizer_partition_uses_module_types_and_init_targets() -> 
         params["parcae.input_matrix_continuous"],
         torch.ones_like(params["parcae.input_matrix_continuous"]),
     )
+
+
+def test_muon_uses_overlapping_async_all_gather(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Distributed Muon launches async all-gathers for every shape before waiting."""
+    import torch.distributed as dist
+
+    from oplm.training.optim import Muon
+
+    events: list[str] = []
+
+    class _FakeWork:
+        def __init__(self, idx: int) -> None:
+            self._idx = idx
+
+        def wait(self) -> None:
+            events.append(f"wait:{self._idx}")
+
+    def _fake_all_gather(
+        output_tensor: torch.Tensor, input_tensor: torch.Tensor, *, async_op: bool = False
+    ) -> _FakeWork:
+        assert async_op is True
+        idx = sum(1 for e in events if e.startswith("launch:"))
+        events.append(f"launch:{idx}")
+        # Simulate rank 0 + rank 1 slots (world=2): copy local into slot 0, zero into slot 1.
+        chunks = output_tensor.chunk(2, dim=0)
+        chunks[0].copy_(input_tensor)
+        chunks[1].zero_()
+        return _FakeWork(idx)
+
+    def _forbid_all_reduce(*args: object, **kwargs: object) -> None:
+        raise AssertionError("Muon should use async all_gather, not all_reduce")
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "all_reduce", _forbid_all_reduce)
+    if hasattr(dist, "all_gather_single"):
+        monkeypatch.setattr(dist, "all_gather_single", _fake_all_gather)
+    monkeypatch.setattr(dist, "all_gather_into_tensor", _fake_all_gather)
+
+    params = [
+        torch.nn.Parameter(torch.randn(8, 8)),
+        torch.nn.Parameter(torch.randn(8, 8)),
+        torch.nn.Parameter(torch.randn(8, 16)),
+    ]
+    for p in params:
+        p.grad = torch.randn_like(p)
+    opt = Muon(params, lr=0.02, weight_decay=0.01)
+    opt.step()
+
+    # Both shape gathers launch before either wait runs (comm overlaps NS compute).
+    assert events == ["launch:0", "launch:1", "wait:0", "wait:1"]
+
+
+def test_adamw_fused_enabled_only_when_all_params_on_cuda() -> None:
+    """``_should_use_fused_adamw`` returns False on CPU and True only for CUDA fp params."""
+    from oplm.training.optim import _should_use_fused_adamw, build_optimizers
+
+    model = _model()
+    groups = partition_optimizer_params(model, TrainConfig(optimizer="adamw"))
+    assert _should_use_fused_adamw(groups.adamw_groups) is False
+
+    (opt,) = build_optimizers(model, TrainConfig(optimizer="adamw"))
+    assert opt.defaults["fused"] is False
+
+    if torch.cuda.is_available():
+        cuda_model = _model().cuda()
+        cuda_groups = partition_optimizer_params(cuda_model, TrainConfig(optimizer="adamw"))
+        assert _should_use_fused_adamw(cuda_groups.adamw_groups) is True
+        (cuda_opt,) = build_optimizers(cuda_model, TrainConfig(optimizer="adamw"))
+        assert cuda_opt.defaults["fused"] is True
+

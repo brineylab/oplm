@@ -58,6 +58,30 @@ def test_mlm_task_step_matches_direct_model_call(tmp_path: Path, training_parque
     assert task.flops_per_token(cfg) == estimate_flops_per_token(cfg.model)
 
 
+def test_device_dataloader_precomputes_valid_tokens_and_mlm_task_uses_it(
+    tmp_path: Path, training_parquet: Path
+) -> None:
+    """DeviceDataLoader computes valid_tokens on CPU and MLMTask.step reuses it without GPU sync."""
+    from oplm.data.sequence.loaders import DeviceDataLoader
+
+    cfg = tiny_train_cfg(tmp_path, training_parquet)
+    task = MLMTask()
+    dl = DeviceDataLoader(task.build_dataloader(cfg), torch.device("cpu"))
+    batch = next(iter(dl))
+    expected_tokens = int(batch["attention_mask"].sum().item())
+    assert batch["valid_tokens"] == expected_tokens
+
+    class _NoSumMask(torch.Tensor):
+        def sum(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+            raise AssertionError("MLMTask.step should read batch['valid_tokens'], not sum mask")
+
+    model = task.build_model(cfg, None).eval()
+    poisoned_batch = dict(batch)
+    poisoned_batch["attention_mask"] = batch["attention_mask"].as_subclass(_NoSumMask)
+    result = task.step(model, poisoned_batch)
+    assert result.tokens == expected_tokens
+
+
 class _AuxMetricTask(MLMTask):
     """MLMTask that also reports a per-micro-batch metric and declines to estimate FLOPs."""
 

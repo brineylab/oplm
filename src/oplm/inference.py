@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 import torch
 from torch import Tensor
@@ -59,12 +60,22 @@ def load_model_for_inference(
     cfg: OplmConfig,
     *,
     device: torch.device | str = "cpu",
+    dtype: torch.dtype | None = None,
+    compile: bool = False,
 ) -> OplmForMaskedLM:
     """Load an inference-ready model.
 
     Prefers a HuggingFace export (``<dir>/hf`` or a directory that already
     contains ``config.json``); otherwise reconstructs from ``cfg.model`` and a
     bare state-dict file.
+
+    Args:
+        model_path: Checkpoint directory, HuggingFace export directory, or weights file.
+        cfg: Resolved OPLM configuration (used when loading a bare state dict).
+        device: Target device (e.g. ``"cuda"`` or ``"cpu"``).
+        dtype: Optional target weight dtype (e.g. ``torch.bfloat16`` for fast GPU inference).
+            ``None`` keeps the checkpoint's stored dtype.
+        compile: When ``True``, wraps the model with ``torch.compile(model, dynamic=True)``.
     """
     model: OplmForMaskedLM
     hf_dir = _find_hf_export(Path(model_path))
@@ -75,8 +86,13 @@ def load_model_for_inference(
         state_dict = load_model_state_dict(model_path)
         model = OplmForMaskedLM(cfg.model)
         model.load_state_dict(state_dict)
-    model.to(device)
+    if dtype is not None:
+        model.to(device=device, dtype=dtype)
+    else:
+        model.to(device)
     model.eval()
+    if compile:
+        model = cast("OplmForMaskedLM", torch.compile(model, dynamic=True))
     return model
 
 
