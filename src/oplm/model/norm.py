@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 if TYPE_CHECKING:
@@ -46,14 +47,20 @@ class OplmLayerNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         input_dtype = x.dtype
-        x_fp32 = x.to(torch.float32)
-        mean = x_fp32.mean(-1, keepdim=True)
-        var = x_fp32.var(-1, keepdim=True, unbiased=False)
-        x_norm = (x_fp32 - mean) * torch.rsqrt(var + self.eps)
-        x_norm = x_norm * self.weight.to(torch.float32)
-        if self.bias is not None:
-            x_norm = x_norm + self.bias.to(torch.float32)
-        return x_norm.to(input_dtype)
+        weight = self.weight if self.weight.dtype == input_dtype else self.weight.to(input_dtype)
+        bias = (
+            None
+            if self.bias is None
+            else (self.bias if self.bias.dtype == input_dtype else self.bias.to(input_dtype))
+        )
+        if x.is_cuda and torch.is_autocast_enabled("cuda"):
+            # PyTorch's CUDA autocast promotes F.layer_norm to fp32 output, which
+            # would break OplmLayerNorm's dtype-preservation contract (e.g. turning
+            # bf16 Q/K into fp32 before Canon-B and attention). CUDA's native
+            # layer_norm kernel already accumulates mean/variance in fp32 internally.
+            with torch.amp.autocast("cuda", enabled=False):
+                return F.layer_norm(x, self.normalized_shape, weight, bias, self.eps)
+        return F.layer_norm(x, self.normalized_shape, weight, bias, self.eps)
 
     def extra_repr(self) -> str:
         return (
@@ -82,11 +89,14 @@ class OplmRMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         input_dtype = x.dtype
-        x_fp32 = x.to(torch.float32)
-        rms = torch.sqrt(x_fp32.pow(2).mean(-1, keepdim=True) + self.eps)
-        x_norm = x_fp32 / rms
-        x_norm = x_norm * self.weight.to(torch.float32)
-        return x_norm.to(input_dtype)
+        weight = self.weight if self.weight.dtype == input_dtype else self.weight.to(input_dtype)
+        if x.is_cuda and torch.is_autocast_enabled("cuda"):
+            # PyTorch 2.13+ CUDA autocast promotes F.rms_norm to fp32 output;
+            # disable autocast so OplmRMSNorm preserves input dtype while CUDA's
+            # native rms_norm kernel still accumulates in fp32 internally.
+            with torch.amp.autocast("cuda", enabled=False):
+                return F.rms_norm(x, self.normalized_shape, weight, self.eps)
+        return F.rms_norm(x, self.normalized_shape, weight, self.eps)
 
     def extra_repr(self) -> str:
         return f"normalized_shape={self.normalized_shape}, eps={self.eps}"

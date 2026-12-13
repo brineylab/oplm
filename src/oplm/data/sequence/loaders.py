@@ -82,10 +82,17 @@ class DeviceDataLoader:
     def __iter__(self):
         for batch in self._dataloader:
             if isinstance(batch, Mapping):
-                yield {
+                # Count non-padding tokens on CPU before non-blocking H2D transfer so the
+                # training loop never has to call `attention_mask.sum().item()` on CUDA.
+                moved: dict[str, object] = {
                     k: v.to(self._device, non_blocking=True) if isinstance(v, torch.Tensor) else v
                     for k, v in batch.items()
                 }
+                if "valid_tokens" not in moved:
+                    mask = batch.get("attention_mask")
+                    if isinstance(mask, torch.Tensor) and mask.device.type == "cpu":
+                        moved["valid_tokens"] = int(mask.sum().item())
+                yield moved
             else:  # a batch object that owns its placement (oplm.fold.data.collate.FoldBatch)
                 yield batch.to(self._device, non_blocking=True)
 

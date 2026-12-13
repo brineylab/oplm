@@ -853,6 +853,13 @@ Costs and limits:
   reference backward to check its gradients against `sdpa`). With sequence-count packing, rows
   and width vary per batch, so a compiled run with `train.compile_dynamic: false` recompiles
   flex for every new shape; the default `compile_dynamic: true` avoids that.
+- `model.packed_attention: varlen` runs packed batches directly in contiguous `(B, T, H, d)` layout
+  through a compile-safe variable-length FlashAttention kernel (preferring `flash_attn` on CUDA,
+  falling back to PyTorch native `torch.nn.attention.varlen.varlen_attn`, and to block-diagonal SDPA
+  on CPU or fp32 without autocast). `MLMCollator` precomputes `cu_seqlens` on CPU inside DataLoader
+  workers and `MLMTask` marks its length dynamic so `train.compile_dynamic: false` keeps a single
+  compiled graph across batches with varying segment counts. Like `flex`, it has no attention
+  dropout.
 - It is incompatible with `model.mask_dropout`, which rescales by each row's
   masked fraction. The loader refuses that combination.
 - Evaluation batches are never packed, so eval numbers stay comparable.

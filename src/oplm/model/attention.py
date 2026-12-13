@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -20,6 +21,204 @@ if TYPE_CHECKING:
     from .configuration_oplm import OplmConfig
 
 __all__ = ["OplmAttention"]
+
+
+def _flash_attn_has_split_window(fwd_fn: Any) -> bool:
+    """Return True when ``_flash_attn_varlen_forward`` expects ``window_size_left/right``."""
+    opoverload = getattr(fwd_fn, "_opoverload", None)
+    schema = getattr(opoverload, "_schema", None)
+    if schema is not None:
+        return any(arg.name == "window_size_left" for arg in schema.arguments)
+    return "window_size_left" in inspect.signature(fwd_fn).parameters
+
+
+def _detect_flash_attn_varlen() -> tuple[Any, Any, bool] | None:
+    """Detect ``flash_attn`` varlen forward/backward ops and window-arg convention once."""
+    try:
+        from flash_attn.flash_attn_interface import (  # ty: ignore[unresolved-import]  # optional CUDA dependency
+            _flash_attn_varlen_backward,
+            _flash_attn_varlen_forward,
+        )
+    except Exception:
+        return None
+    return (
+        _flash_attn_varlen_forward,
+        _flash_attn_varlen_backward,
+        _flash_attn_has_split_window(_flash_attn_varlen_forward),
+    )
+
+
+def _detect_torch_varlen_attn() -> Any:
+    """Detect PyTorch native ``torch.nn.attention.varlen.varlen_attn`` once."""
+    try:
+        from torch.nn.attention.varlen import varlen_attn
+    except Exception:
+        return None
+    return varlen_attn
+
+
+_FLASH_ATTN_VARLEN_FNS: tuple[Any, Any, bool] | None = _detect_flash_attn_varlen()
+_HAS_FLASH_ATTN_VARLEN: bool = _FLASH_ATTN_VARLEN_FNS is not None
+_TORCH_VARLEN_ATTN: Any = _detect_torch_varlen_attn()
+
+
+@torch.library.custom_op("oplm::fa2_varlen_fwd", mutates_args=())
+def _fa2_varlen_fwd_op(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    assert _FLASH_ATTN_VARLEN_FNS is not None
+    fwd_fn, _, split_window = _FLASH_ATTN_VARLEN_FNS
+    if split_window:
+        res = fwd_fn(
+            q,
+            k,
+            v,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            dropout_p=0.0,
+            softmax_scale=scale,
+            causal=False,
+            window_size_left=-1,
+            window_size_right=-1,
+            softcap=0.0,
+            alibi_slopes=None,
+            return_softmax=False,
+            block_table=None,
+        )
+        return res[0], res[1]
+    res = fwd_fn(
+        q,
+        k,
+        v,
+        cu_seqlens,
+        cu_seqlens,
+        max_seqlen,
+        max_seqlen,
+        dropout_p=0.0,
+        softmax_scale=scale,
+        causal=False,
+        window_size=(-1, -1),
+        softcap=0.0,
+        alibi_slopes=None,
+        return_softmax=False,
+        block_table=None,
+    )
+    lse = res[1] if len(res) == 4 else res[5]
+    return res[0], lse
+
+
+@_fa2_varlen_fwd_op.register_fake
+def _(q, k, v, cu_seqlens, max_seqlen, scale):  # noqa: ANN001, ANN202
+    total_q, heads, _ = q.shape
+    return torch.empty_like(q), torch.empty((heads, total_q), dtype=torch.float32, device=q.device)
+
+
+@torch.library.custom_op("oplm::fa2_varlen_bwd", mutates_args=())
+def _fa2_varlen_bwd_op(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    max_seqlen: int,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    assert _FLASH_ATTN_VARLEN_FNS is not None
+    _, bwd_fn, split_window = _FLASH_ATTN_VARLEN_FNS
+    dq = torch.empty_like(q)
+    dk = torch.empty_like(k)
+    dv = torch.empty_like(v)
+    if split_window:
+        bwd_fn(
+            dout,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            dq,
+            dk,
+            dv,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            dropout_p=0.0,
+            softmax_scale=scale,
+            causal=False,
+            window_size_left=-1,
+            window_size_right=-1,
+            softcap=0.0,
+            alibi_slopes=None,
+            deterministic=False,
+            rng_state=None,
+        )
+    else:
+        bwd_fn(
+            dout,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            dq,
+            dk,
+            dv,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            dropout_p=0.0,
+            softmax_scale=scale,
+            causal=False,
+            window_size=(-1, -1),
+            softcap=0.0,
+            alibi_slopes=None,
+            deterministic=False,
+            rng_state=None,
+        )
+    return dq, dk, dv
+
+
+@_fa2_varlen_bwd_op.register_fake
+def _(dout, q, k, v, out, lse, cu_seqlens, max_seqlen, scale):  # noqa: ANN001, ANN202
+    return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+
+
+def _fa2_varlen_setup_ctx(ctx, inputs, output):  # noqa: ANN001, ANN202
+    q, k, v, cu_seqlens, max_seqlen, scale = inputs
+    out, lse = output
+    ctx.save_for_backward(q, k, v, out, lse, cu_seqlens)
+    ctx.max_seqlen = max_seqlen
+    ctx.scale = scale
+
+
+def _fa2_varlen_backward(ctx, dout, _dlse):  # noqa: ANN001, ANN202
+    q, k, v, out, lse, cu_seqlens = ctx.saved_tensors
+    dq, dk, dv = _fa2_varlen_bwd_op(
+        dout.contiguous(),
+        q,
+        k,
+        v,
+        out,
+        lse,
+        cu_seqlens,
+        ctx.max_seqlen,
+        ctx.scale,
+    )
+    return dq, dk, dv, None, None, None
+
+
+_fa2_varlen_fwd_op.register_autograd(_fa2_varlen_backward, setup_context=_fa2_varlen_setup_ctx)
 
 
 class OplmAttention(nn.Module):
@@ -241,27 +440,47 @@ class OplmAttention(nn.Module):
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _project_qkv(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Project to Q/K/V and reshape from `(B, T, D)` to `(B, H, T, d_head)`."""
+    def _project_qkv(
+        self, x: torch.Tensor, *, bthd: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Project to Q/K/V and reshape from `(B, T, D)` to BHTD or BTHD."""
         batch, seq_len, _ = x.shape
         h, d = self.num_attention_heads, self.head_dim
+
+        if bthd:
+            return (
+                self.q_proj(x).view(batch, seq_len, h, d),
+                self.k_proj(x).view(batch, seq_len, h, d),
+                self.v_proj(x).view(batch, seq_len, h, d),
+            )
 
         def split(t: torch.Tensor) -> torch.Tensor:
             return t.view(batch, seq_len, h, d).transpose(1, 2)
 
         return split(self.q_proj(x)), split(self.k_proj(x)), split(self.v_proj(x))
 
-    def _qk_norm(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _qk_norm(
+        self, q: torch.Tensor, k: torch.Tensor, *, bthd: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply QK normalization for the configured mode (no-op when `qk_norm=False`).
 
         Channel mode uses the per-head `q_norm`/`k_norm` modules (their internals
         already cast to fp32 and return the input dtype). L2 mode dispatches to
         `_qk_l2_norm`. Full mode merges the heads, norms over `hidden_size`, and
-        splits them back. When `qk_norm=False`, both norms are `nn.Identity`.
+        splits them back (zero-copy when `bthd=True`). When `qk_norm=False`, both
+        norms are `nn.Identity`.
         """
         if self.qk_l2:
-            return self._qk_l2_norm(q, k)
+            return self._qk_l2_norm(q, k, bthd=bthd)
         if self.qk_full:
+            if bthd:
+                batch, seq_len, heads, head_dim = q.shape
+                q_normed = self.q_norm(q.reshape(batch, seq_len, self.hidden_size))
+                k_normed = self.k_norm(k.reshape(batch, seq_len, self.hidden_size))
+                return (
+                    q_normed.view(batch, seq_len, heads, head_dim),
+                    k_normed.view(batch, seq_len, heads, head_dim),
+                )
             batch, heads, seq_len, head_dim = q.shape
 
             def full(t: torch.Tensor, norm: nn.Module) -> torch.Tensor:
@@ -271,7 +490,9 @@ class OplmAttention(nn.Module):
             return full(q, self.q_norm), full(k, self.k_norm)
         return self.q_norm(q), self.k_norm(k)
 
-    def _qk_l2_norm(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _qk_l2_norm(
+        self, q: torch.Tensor, k: torch.Tensor, *, bthd: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """L2-normalize Q,K over `d_head` in fp32, then scale Q per head.
 
         Q and K are unit-normalized over the head dimension so each logit is a
@@ -279,12 +500,13 @@ class OplmAttention(nn.Module):
         scale `qk_l2_scale`. The accompanying attention kernel uses scale `1.0`.
         Computed in fp32 for stability and returned in the inputs' dtype.
 
-        Shapes: q, k are `(B, H, T, d_head)`; `qk_l2_scale` is `(H,)` broadcast
-        as `(1, H, 1, 1)`.
+        Shapes: `q, k` are `(B, H, T, d_head)` (default) or `(B, T, H, d_head)`
+        when `bthd=True`; `qk_l2_scale` is `(H,)` broadcast along the head axis.
         """
         q_hat = F.normalize(q.float(), p=2.0, dim=-1)
         k_hat = F.normalize(k.float(), p=2.0, dim=-1)
-        scale = self.qk_l2_scale.to(torch.float32).view(1, -1, 1, 1)  # (1, H, 1, 1)
+        scale_shape = (1, 1, -1, 1) if bthd else (1, -1, 1, 1)
+        scale = self.qk_l2_scale.to(torch.float32).view(*scale_shape)
         q_hat = q_hat * scale
         return q_hat.to(q.dtype), k_hat.to(k.dtype)
 
@@ -298,15 +520,28 @@ class OplmAttention(nn.Module):
         v: torch.Tensor,
         attention_mask: torch.Tensor,
         segment_ids: torch.Tensor | None = None,
+        *,
+        bthd: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Apply the per-stream Canon-B depthwise conv to Q/K/V.
 
-        Each tensor is `(B, H, T, d_head)`; `CanonConv` operates on a
-        `(B, T, D)` view, so the heads are merged before the conv and split back
-        after. The conv runs along the time axis per channel, which commutes
-        with the head reshape, so this is identical to convolving the flat
-        `(B, T, D)` projection output.
+        When `bthd=True`, `q, k, v` are contiguous `(B, T, H, d_head)` so the
+        `(B, T, D)` merge and split back are zero-copy views with no transposes.
         """
+        if bthd:
+            batch, seq_len, heads, head_dim = q.shape
+
+            def conv_bthd(t: torch.Tensor, layer: CanonConv) -> torch.Tensor:
+                merged = t.reshape(batch, seq_len, self.hidden_size)
+                merged = layer(merged, attention_mask, segment_ids, residual=self.canon_residual)
+                return merged.view(batch, seq_len, heads, head_dim)
+
+            return (
+                conv_bthd(q, self.conv_b_q),
+                conv_bthd(k, self.conv_b_k),
+                conv_bthd(v, self.conv_b_v),
+            )
+
         batch, heads, seq_len, head_dim = q.shape
 
         def conv(t: torch.Tensor, layer: CanonConv) -> torch.Tensor:
@@ -317,19 +552,27 @@ class OplmAttention(nn.Module):
 
         return conv(q, self.conv_b_q), conv(k, self.conv_b_k), conv(v, self.conv_b_v)
 
-    def _apply_rope(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.rotary.apply_rotary(q, k)
+    def _apply_rope(
+        self, q: torch.Tensor, k: torch.Tensor, *, bthd: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.rotary.apply_rotary(q, k, layout="bthd" if bthd else "bhtd")
 
-    def _output_projection(self, attn_out: torch.Tensor, gate_input: torch.Tensor) -> torch.Tensor:
-        """Reshape `(B, H, T, d_head)` back to `(B, T, D)`, gate (optional), project.
+    def _output_projection(
+        self, attn_out: torch.Tensor, gate_input: torch.Tensor, *, bthd: bool = False
+    ) -> torch.Tensor:
+        """Reshape attention output to `(B, T, D)`, gate (optional), project.
 
         `gate_input` is the `(B, T, D)` attention input; with the output gate
         enabled, the merged attention output is multiplied elementwise by
         `act(gate_proj(gate_input))` before `o_proj` (head-specific G1 gating,
         since `D = H * d_head`).
         """
-        batch, _, seq_len, _ = attn_out.shape
-        merged = attn_out.transpose(1, 2).contiguous().view(batch, seq_len, self.hidden_size)
+        if bthd:
+            batch, seq_len, _, _ = attn_out.shape
+            merged = attn_out.reshape(batch, seq_len, self.hidden_size)
+        else:
+            batch, _, seq_len, _ = attn_out.shape
+            merged = attn_out.transpose(1, 2).contiguous().view(batch, seq_len, self.hidden_size)
         if self.attn_output_gate != "none":
             act = torch.sigmoid if self.attn_output_gate == "sigmoid" else F.silu
             merged = merged * act(self.gate_proj(gate_input))  # (B, T, D)
@@ -410,6 +653,71 @@ class OplmAttention(nn.Module):
         out = torch.matmul(attn_dropped.to(v.dtype), v)  # (B, H, T, d_head)
         return out, attn
 
+    def _varlen_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        attention_mask: torch.Tensor,
+        segment_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Variable-length packed attention directly on `(B, T, H, d_head)`.
+
+        On Ampere+ CUDA GPUs (SM >= 8.0) with bf16/fp16 (autocast or native) and
+        `head_dim <= 256`, prefers FlashAttention varlen (`oplm::fa2_varlen_fwd`,
+        compile-safe), falling back to PyTorch native
+        `torch.nn.attention.varlen.varlen_attn`, and finally to block-diagonal SDPA
+        on pre-Ampere GPUs (e.g. V100/T4), CPU, or fp32 without autocast.
+        """
+        batch, seq_len, heads, head_dim = q.shape
+        device_type = q.device.type
+        if torch.is_autocast_enabled(device_type):
+            dtype = torch.get_autocast_dtype(device_type)
+            q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
+
+        if (
+            q.is_cuda
+            and q.dtype in (torch.bfloat16, torch.float16)
+            and head_dim <= 256
+            and torch.cuda.get_device_capability(q.device)[0] >= 8
+        ):
+            q_flat = q.reshape(batch * seq_len, heads, head_dim).contiguous()
+            k_flat = k.reshape(batch * seq_len, heads, head_dim).contiguous()
+            v_flat = v.reshape(batch * seq_len, heads, head_dim).contiguous()
+            cu = cu_seqlens if cu_seqlens.dtype == torch.int32 else cu_seqlens.to(torch.int32)
+            if _HAS_FLASH_ATTN_VARLEN:
+                out, _ = torch.ops.oplm.fa2_varlen_fwd(
+                    q_flat, k_flat, v_flat, cu, max_seqlen, self.attn_scale
+                )
+                return out.view(batch, seq_len, heads, head_dim)
+            if _TORCH_VARLEN_ATTN is not None:
+                out = _TORCH_VARLEN_ATTN(
+                    q_flat,
+                    k_flat,
+                    v_flat,
+                    cu,
+                    cu,
+                    max_seqlen,
+                    max_seqlen,
+                    scale=self.attn_scale,
+                )
+                return out.view(batch, seq_len, heads, head_dim)
+
+        if segment_ids is None:
+            lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.long)
+            seg_range = torch.arange(1, lengths.numel() + 1, device=cu_seqlens.device)
+            segment_ids = torch.repeat_interleave(seg_range, lengths).view(batch, seq_len)
+        out_bhtd = self._sdpa_attention(
+            q.transpose(1, 2),
+            k.transpose(1, 2),
+            v.transpose(1, 2),
+            attention_mask,
+            segment_ids,
+        )
+        return out_bhtd.transpose(1, 2)
+
     # ------------------------------------------------------------------
     # Forward
     # ------------------------------------------------------------------
@@ -424,17 +732,21 @@ class OplmAttention(nn.Module):
         block_mask: BlockMask | None = None,
         return_qk: bool = False,
         pass_idx: int = 0,
+        value_residual_bthd: bool = False,
+        cu_seqlens: torch.Tensor | None = None,
+        max_seqlen: int | None = None,
     ) -> tuple[torch.Tensor | None, ...]:
-        """Run dual-path multi-head attention.
+        """Run multi-head attention.
 
         Args:
             x: `(B, T, D)` residual-stream input.
             attention_mask: `(B, T)` tensor with `1` at real tokens, `0` at pads.
             output_attentions: When `True`, return the fp32 attention weights;
                 selects the manual softmax path (SDPA exposes no weights).
-            value_residual: `(B, H, T, d_head)` layer-0 values v1 to blend into
-                this layer's values (`value_residual != "none"` and
-                `layer_idx > 0` only); `None` disables the blend.
+            value_residual: Layer-0 values `v1` to blend into this layer's values
+                (`value_residual != "none"` and `layer_idx > 0` only); shape is
+                `(B, H, T, d_head)` by default, or `(B, T, H, d_head)` when
+                `value_residual_bthd=True`. `None` disables the blend.
             segment_ids: `(B, T)` segment ids of a packed batch (several sequences per row:
                 `1..n` per sequence, `0` at pads), or `None`. Attention and Canon-B then stay
                 within each sequence.
@@ -443,20 +755,29 @@ class OplmAttention(nn.Module):
                 mask in the SDPA path.
             return_qk: When `True`, append post-RoPE `(q, k)` tensors (each `(B, H, T, d_head)`)
                 to the returned tuple while leaving FlexAttention/SDPA untouched.
+            pass_idx: Zero-based core loop pass index (used when `loop_untie_norms=True`).
+            value_residual_bthd: When `True`, accept and return `v1` in contiguous
+                `(B, T, H, d_head)` layout to avoid per-layer transposes inside `OplmStack`.
+            cu_seqlens: Optional 1D `int32` cumulative segment offsets for
+                `packed_attention == "varlen"`.
+            max_seqlen: Upper bound on any segment's length when `cu_seqlens` is supplied;
+                defaults to `x.shape[1]`.
 
         Returns:
             `(output, attn_weights_or_None)` when `value_residual` and `return_qk` are both off;
             otherwise appends `v1_or_None` (when `value_residual` is enabled) and/or `q, k`
             (when `return_qk=True`) as flat tuple elements.
         """
-        q, k, v = self._project_qkv(x)
-        q, k = self._qk_norm(q, k)
+        # Stay in contiguous (B, T, H, d_head) through QKV projection, QK/V norm,
+        # Canon-B, value residual, and RoPE — eliminating 6 transposes per layer.
+        q, k, v = self._project_qkv(x, bthd=True)
+        q, k = self._qk_norm(q, k, bthd=True)
         v = self._apply_v_norm(v)
         # Canon-B: depthwise conv on the projected, normed Q/K/V before RoPE.
         # Applied before the value residual so layer 0 exposes (and later layers
         # blend toward) the conv'd values.
         if self.canon_b_enabled:
-            q, k, v = self._apply_canon_b(q, k, v, attention_mask, segment_ids)
+            q, k, v = self._apply_canon_b(q, k, v, attention_mask, segment_ids, bthd=True)
         # ResFormer: physical layer 0 always bypasses mixing, including revisits.
         # Other layers blend toward its first execution's values.
         if self.layer_idx > 0 and value_residual is not None:
@@ -468,25 +789,62 @@ class OplmAttention(nn.Module):
                 lam = self.loop_value_residual_lambdas[pass_idx - 1]
             else:
                 lam = self.value_residual_lambda
-            v = lam * v + (1.0 - lam) * value_residual
-        q, k = self._apply_rope(q, k)
+            vr = value_residual if value_residual_bthd else value_residual.transpose(1, 2)
+            # Cast the scalar lambda to v.dtype so fp32 parameter storage does not
+            # silently upcast the full bf16/fp16 value tensor to fp32.
+            lam_v = lam.to(v.dtype)
+            v = lam_v * v + (1.0 - lam_v) * vr.to(v.dtype)
+        q, k = self._apply_rope(q, k, bthd=True)
+
+        q_bhtd: torch.Tensor | None = None
+        k_bhtd: torch.Tensor | None = None
+        v_bhtd: torch.Tensor | None = None
 
         if output_attentions:
-            out, attn = self._manual_attention(q, k, v, attention_mask, segment_ids)
+            q_bhtd, k_bhtd, v_bhtd = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            out, attn = self._manual_attention(q_bhtd, k_bhtd, v_bhtd, attention_mask, segment_ids)
+            out = self._output_projection(out, x)
+        elif cu_seqlens is not None:
+            out_bthd = self._varlen_attention(
+                q,
+                k,
+                v,
+                cu_seqlens,
+                max_seqlen if max_seqlen is not None else x.shape[1],
+                attention_mask,
+                segment_ids,
+            )
+            attn = None
+            out = self._output_projection(out_bthd, x, bthd=True)
         elif block_mask is not None:
-            out = self._flex_attention(q, k, v, block_mask)
+            q_bhtd, k_bhtd, v_bhtd = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            out = self._flex_attention(q_bhtd, k_bhtd, v_bhtd, block_mask)
             attn = None
+            out = self._output_projection(out, x)
         else:
-            out = self._sdpa_attention(q, k, v, attention_mask, segment_ids)
+            q_bhtd, k_bhtd, v_bhtd = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+            out = self._sdpa_attention(q_bhtd, k_bhtd, v_bhtd, attention_mask, segment_ids)
             attn = None
+            out = self._output_projection(out, x)
 
-        out = self._output_projection(out, x)
         out = F.dropout(out, p=self.hidden_dropout, training=self.training)
+        if return_qk:
+            if q_bhtd is None:
+                q_bhtd = q.transpose(1, 2)
+            if k_bhtd is None:
+                k_bhtd = k.transpose(1, 2)
         if self.value_residual_enabled:
-            v1 = v if self.layer_idx == 0 else None
+            if self.layer_idx == 0:
+                v1 = (
+                    v
+                    if value_residual_bthd
+                    else (v_bhtd if v_bhtd is not None else v.transpose(1, 2))
+                )
+            else:
+                v1 = None
             if return_qk:
-                return out, attn, v1, q, k
+                return out, attn, v1, q_bhtd, k_bhtd
             return out, attn, v1
         if return_qk:
-            return out, attn, q, k
+            return out, attn, q_bhtd, k_bhtd
         return out, attn

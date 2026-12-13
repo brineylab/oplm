@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
     from accelerate import Accelerator
@@ -100,6 +101,33 @@ class TrainTask(Protocol):
         ...
 
 
+def _model_packed_attention(model: nn.Module) -> str | None:
+    """Inspect the underlying model config's ``packed_attention`` across DDP/compile wrappers."""
+    cur: Any = model
+    for _ in range(4):
+        cfg = getattr(cur, "config", None)
+        if cfg is not None:
+            return getattr(cfg, "packed_attention", None)
+        nxt = getattr(cur, "_orig_mod", None) or getattr(cur, "module", None)
+        if nxt is None or nxt is cur:
+            break
+        cur = nxt
+    return None
+
+
+def _maybe_varlen_cu_seqlens(model: nn.Module, batch: Mapping[str, Any]) -> torch.Tensor | None:
+    """Return precomputed ``cu_seqlens`` marked dynamic for Dynamo when ``varlen`` is active."""
+    cu_seqlens = batch.get("cu_seqlens")
+    if cu_seqlens is None or _model_packed_attention(model) != "varlen":
+        return None
+    # Packed batches vary in segment count; mark dim 0 dynamic so compile_dynamic=False
+    # keeps one compiled graph across all batches instead of recompiling per segment count.
+    from torch import _dynamo
+
+    _dynamo.maybe_mark_dynamic(cu_seqlens, 0)
+    return cu_seqlens
+
+
 class MLMTask:
     """Default task: masked-language-model pretraining with :class:`OplmForMaskedLM`."""
 
@@ -126,15 +154,24 @@ class MLMTask:
         return build_train_dataloader(cfg)
 
     def step(self, model: nn.Module, batch: Any) -> StepResult:
-        outputs = model(
-            input_ids=batch["input_ids"],
-            attention_mask=batch["attention_mask"],
-            labels=batch["labels"],
-            segment_ids=batch.get("segment_ids"),  # packed batches only
+        forward_kwargs: dict[str, Any] = {
+            "input_ids": batch["input_ids"],
+            "attention_mask": batch["attention_mask"],
+            "labels": batch["labels"],
+            "segment_ids": batch.get("segment_ids"),  # packed batches only
+        }
+        cu_seqlens = _maybe_varlen_cu_seqlens(model, batch)
+        if cu_seqlens is not None:
+            forward_kwargs["cu_seqlens"] = cu_seqlens
+        outputs = model(**forward_kwargs)
+        tokens = (
+            int(batch["valid_tokens"])
+            if "valid_tokens" in batch
+            else int(batch["attention_mask"].sum().item())
         )
         return StepResult(
             loss=outputs["loss"],
-            tokens=int(batch["attention_mask"].sum().item()),
+            tokens=tokens,
             samples=batch.get("num_sequences", len(batch["input_ids"])),
         )
 
@@ -241,6 +278,9 @@ class DistillMLMTask(MLMTask):
             "labels": None,
             "segment_ids": batch.get("segment_ids"),  # packed batches only
         }
+        cu_seqlens = _maybe_varlen_cu_seqlens(model, batch)
+        if cu_seqlens is not None:
+            forward_kwargs["cu_seqlens"] = cu_seqlens
         if use_contacts:
             if self._distill.contact_head == "attention":
                 forward_kwargs["return_qk_layers"] = self._qk_layers
@@ -250,7 +290,11 @@ class DistillMLMTask(MLMTask):
         outputs = model(**forward_kwargs)
         logits = outputs["logits"].float()  # (R, T, V) fp32
         labels: torch.Tensor = batch["labels"]
-        tokens = int(batch["attention_mask"].sum().item())
+        tokens = (
+            int(batch["valid_tokens"])
+            if "valid_tokens" in batch
+            else int(batch["attention_mask"].sum().item())
+        )
         samples = batch.get("num_sequences", len(batch["input_ids"]))
 
         masked = labels != -100

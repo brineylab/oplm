@@ -79,6 +79,29 @@ _LOSS_SPIKE_MULTIPLIER = 3.0
 _LOSS_SPIKE_WARMUP_LOGS = 50
 
 
+def _needs_mix_order_reduction_workaround(version: str | None = None) -> bool:
+    """Return True when PyTorch needs Inductor's mix-order-reduction pass disabled.
+
+    PyTorch 2.10–2.12 hit ``assert not isinstance(node1, FusedMixOrderReductions)``
+    during backward compilation (pytorch/pytorch#169811). PyTorch 2.13+ fixes the
+    crash, allowing Inductor's fused mix-order reduction optimization to stay on.
+    """
+    raw = torch.__version__ if version is None else version
+    parts = raw.split("+", 1)[0].split(".", 2)
+    try:
+        major = int(parts[0])
+        minor_digits = ""
+        for ch in parts[1]:
+            if ch.isdigit():
+                minor_digits += ch
+            else:
+                break
+        minor = int(minor_digits)
+    except (IndexError, ValueError):
+        return True
+    return (major, minor) < (2, 13)
+
+
 def _remote_upload_drain_budget(env: Mapping[str, str] | None = None) -> float:
     """Seconds to wait on the background remote upload before giving up.
 
@@ -332,10 +355,14 @@ class Trainer:
         kwargs_handlers: list[Any] = [
             InitProcessGroupKwargs(timeout=timedelta(minutes=cfg.train.dist_timeout_minutes))
         ]
-        if cfg.train.parallelism == "ddp" and cfg.train.ddp_bucket_cap_mb is not None:
-            kwargs_handlers.append(
-                DistributedDataParallelKwargs(bucket_cap_mb=cfg.train.ddp_bucket_cap_mb)
-            )
+        if cfg.train.parallelism == "ddp":
+            ddp_kwargs: dict[str, Any] = {
+                "gradient_as_bucket_view": True,
+                "broadcast_buffers": False,
+            }
+            if cfg.train.ddp_bucket_cap_mb is not None:
+                ddp_kwargs["bucket_cap_mb"] = cfg.train.ddp_bucket_cap_mb
+            kwargs_handlers.append(DistributedDataParallelKwargs(**ddp_kwargs))
         log_with = "wandb" if cfg.train.wandb_enabled else None
         self.accelerator = Accelerator(
             mixed_precision=cfg.train.mixed_precision,
@@ -628,6 +655,10 @@ class Trainer:
             from oplm.training.parallel import apply_hsdp
 
             model = apply_hsdp(model, self.accelerator, mixed_precision=cfg.train.mixed_precision)
+        else:
+            # Place parameters on the target device before constructing optimizers so
+            # AdamW sees CUDA tensors and enables the fused CUDA kernel.
+            model = model.to(self.accelerator.device)
 
         # Optimizer and dataloader
         optimizers = build_optimizers(model, cfg.train)
@@ -717,7 +748,10 @@ class Trainer:
             # next to the recompute SAC saves back). Gate on `selective` only so
             # `full`/`none` keep the default overlap. The flag is a process-global
             # dynamo config, set once before compile, and is numerically transparent.
-            if getattr(cfg.model, "gradient_checkpointing_mode", "full") == "selective":
+            if (
+                gradient_checkpointing
+                and getattr(cfg.model, "gradient_checkpointing_mode", "full") == "selective"
+            ):
                 # `from torch import _dynamo` (not `import torch._dynamo`) so the local
                 # binding is `_dynamo`, not `torch` — the latter would shadow the
                 # module-level `torch` and break the `torch.compile` call just below.
@@ -769,7 +803,9 @@ class Trainer:
             # raised past the fix.
             from torch._inductor import config as _inductor_config
 
-            if hasattr(_inductor_config.triton, "mix_order_reduction"):
+            if _needs_mix_order_reduction_workaround() and hasattr(
+                _inductor_config.triton, "mix_order_reduction"
+            ):
                 _inductor_config.triton.mix_order_reduction = False
             _status(
                 f"[dim]Compiling model (torch.compile, dynamic={cfg.train.compile_dynamic})"
@@ -900,9 +936,9 @@ class Trainer:
         self._window_loss_sum = 0.0
         self._window_steps = 0
         self._window_token_capacity = 0
-        self._window_grad_norm_sum = 0.0
-        self._window_grad_norm_max = 0.0
-        self._window_clipped = 0
+        self._window_grad_norm_sum: torch.Tensor | None = None
+        self._window_grad_norm_max: torch.Tensor | None = None
+        self._window_clipped: torch.Tensor | None = None
         self._window_data_wait = 0.0  # seconds blocked on the DataLoader (no GPU sync)
         self._window_tokens_start = 0
         self._window_samples_start = 0
@@ -996,7 +1032,7 @@ class Trainer:
             phase = straggler.phase
         step_open = False  # an optimizer step's first micro-batch has been fetched
         current_loss = float("nan")
-        step_loss_sum = 0.0
+        step_loss_sum: torch.Tensor | None = None
         last_step_did_save = False
         # Canon kernel self-check: once per run (a resume included), on the first micro-batch,
         # when the model's Canon calls will take the Triton kernel (autocast sets their dtype).
@@ -1076,12 +1112,32 @@ class Trainer:
                                 self.model.parameters(),
                                 cfg.max_grad_norm,
                             )
-                            # Window stats for _log_step. float() syncs, but the per-step
-                            # loss.item() below already does; no extra cost.
-                            grad_norm = float(self._last_grad_norm)
-                        self._window_grad_norm_sum += grad_norm
-                        self._window_grad_norm_max = max(self._window_grad_norm_max, grad_norm)
-                        self._window_clipped += int(grad_norm > cfg.max_grad_norm)
+                            # Accumulate window stats on-device to avoid a mid-step GPU->CPU
+                            # sync right before optimizer.step(); _log_step reads scalars
+                            # once per log interval.
+                            if self._last_grad_norm is not None:
+                                norm_t = (
+                                    self._last_grad_norm.detach().to(torch.float32)
+                                    if isinstance(self._last_grad_norm, torch.Tensor)
+                                    else torch.tensor(
+                                        float(self._last_grad_norm),
+                                        dtype=torch.float32,
+                                        device=self.accelerator.device,
+                                    )
+                                )
+                                clipped_t = (norm_t > cfg.max_grad_norm).to(torch.int64)
+                                if self._window_grad_norm_sum is None:
+                                    self._window_grad_norm_sum = norm_t.clone()
+                                    self._window_grad_norm_max = norm_t.clone()
+                                    self._window_clipped = clipped_t
+                                else:
+                                    assert self._window_grad_norm_max is not None
+                                    assert self._window_clipped is not None
+                                    self._window_grad_norm_sum = self._window_grad_norm_sum + norm_t
+                                    self._window_grad_norm_max = torch.maximum(
+                                        self._window_grad_norm_max, norm_t
+                                    )
+                                    self._window_clipped = self._window_clipped + clipped_t
 
                     with phase("optimizer"):
                         for optimizer in self.optimizers:
@@ -1092,10 +1148,13 @@ class Trainer:
                             if callable(step_aux):
                                 step_aux(self.accelerator, cfg.max_grad_norm, self.global_step)
 
-                # Accumulate the per-micro-batch loss so logging reports the mean
-                # across the optimizer step, not just the final micro-batch.
-                with phase("sync"):
-                    step_loss_sum += loss.detach().item()
+                # Accumulate the per-micro-batch loss on-device so accumulation
+                # micro-batches do not force host syncs; read once at the optimizer
+                # step boundary below.
+                loss_detached = loss.detach().to(torch.float32)
+                step_loss_sum = (
+                    loss_detached if step_loss_sum is None else step_loss_sum + loss_detached
+                )
 
                 # Track tokens and samples (local; reduced across ranks on the opt-step
                 # boundary below) and the data cursor's micro-batch count (Task 3.3 --
@@ -1119,8 +1178,13 @@ class Trainer:
                 # scaler skipped).
                 if self._ema is not None and not self.accelerator.optimizer_step_was_skipped:
                     self._ema.update_parameters(self._unwrapped_model)
-                current_loss = step_loss_sum / self._active_grad_accum
-                step_loss_sum = 0.0
+                with phase("sync"):
+                    current_loss = (
+                        float(step_loss_sum.item()) / self._active_grad_accum
+                        if step_loss_sum is not None
+                        else float("nan")
+                    )
+                step_loss_sum = None
                 self._window_loss_sum += current_loss
                 self._window_steps += 1
                 if self._active_tokens_per_step is not None:
@@ -1623,9 +1687,21 @@ class Trainer:
         if self._window_steps > 0:
             metrics["train/loss_mean"] = self._window_loss_sum / self._window_steps
             if self.cfg.train.max_grad_norm > 0:
-                metrics["train/grad_norm"] = self._window_grad_norm_sum / self._window_steps
-                metrics["train/grad_norm_max"] = self._window_grad_norm_max
-                metrics["train/clip_frac"] = self._window_clipped / self._window_steps
+                if self._window_grad_norm_sum is not None:
+                    assert self._window_grad_norm_max is not None
+                    assert self._window_clipped is not None
+                    grad_norm_sum, grad_norm_max, clipped = torch.stack(
+                        [
+                            self._window_grad_norm_sum,
+                            self._window_grad_norm_max,
+                            self._window_clipped.to(torch.float32),
+                        ]
+                    ).tolist()
+                else:
+                    grad_norm_sum, grad_norm_max, clipped = 0.0, 0.0, 0.0
+                metrics["train/grad_norm"] = grad_norm_sum / self._window_steps
+                metrics["train/grad_norm_max"] = grad_norm_max
+                metrics["train/clip_frac"] = clipped / self._window_steps
             # Seconds per optimizer step blocked on the DataLoader; ~0 unless it starves the GPU.
             metrics["train/data_wait_s"] = self._window_data_wait / self._window_steps
         samples_delta = self._samples_seen - self._window_samples_start
@@ -1638,9 +1714,9 @@ class Trainer:
         self._window_loss_sum = 0.0
         self._window_steps = 0
         self._window_token_capacity = 0
-        self._window_grad_norm_sum = 0.0
-        self._window_grad_norm_max = 0.0
-        self._window_clipped = 0
+        self._window_grad_norm_sum = None
+        self._window_grad_norm_max = None
+        self._window_clipped = None
         self._window_data_wait = 0.0
         self._window_tokens_start = self.tokens_seen
         self._window_samples_start = self._samples_seen
@@ -2521,6 +2597,7 @@ class Trainer:
             )
             else v
             for k, v in batch.items()
+            if k != "cu_seqlens"
         }
         if "teacher_contact_meta" in small and small["teacher_contact_meta"]:
             small["teacher_contact_meta"] = [
