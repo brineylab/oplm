@@ -959,3 +959,142 @@ def test_self_check_tolerance_scales_with_tensor(shift, raises):
             run()
     else:
         assert run() == 1
+
+
+@kernel
+@pytest.mark.parametrize("packed", [True, False])
+@pytest.mark.parametrize("residual", [True, False])
+@pytest.mark.parametrize("k", [4, 7])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_canon_qkv_matches_separate_calls(
+    packed: bool, residual: bool, k: int, dtype: torch.dtype
+) -> None:
+    """Multi-pointer fused 3-stream Canon-B matches 3 separate Canon calls forward + backward."""
+    from oplm.model.canon_kernel import canon_conv_kernel, canon_conv_qkv_kernel
+
+    q0, wq0, mask, seg = _case(2, 96, 40, k, packed, seed=101 + k, dtype=dtype)
+    k0, wk0, _, _ = _case(2, 96, 40, k, packed, seed=202 + k, dtype=dtype)
+    v0, wv0, _, _ = _case(2, 96, 40, k, packed, seed=303 + k, dtype=dtype)
+    gen = torch.Generator().manual_seed(404 + k)
+    dyq = torch.randn(q0.shape, generator=gen).to(DEVICE, dtype)
+    dyk = torch.randn(k0.shape, generator=gen).to(DEVICE, dtype)
+    dyv = torch.randn(v0.shape, generator=gen).to(DEVICE, dtype)
+
+    # Reference: 3 separate canon_conv_kernel calls
+    rq = q0.clone().requires_grad_()
+    rk = k0.clone().requires_grad_()
+    rv = v0.clone().requires_grad_()
+    rwq = wq0.clone().requires_grad_()
+    rwk = wk0.clone().requires_grad_()
+    rwv = wv0.clone().requires_grad_()
+    roq = canon_conv_kernel(rq, rwq, mask, seg, dtype, residual)
+    rok = canon_conv_kernel(rk, rwk, mask, seg, dtype, residual)
+    rov = canon_conv_kernel(rv, rwv, mask, seg, dtype, residual)
+    (roq * dyq + rok * dyk + rov * dyv).sum().backward()
+
+    # Fused 3-stream op
+    fq = q0.clone().requires_grad_()
+    fk = k0.clone().requires_grad_()
+    fv = v0.clone().requires_grad_()
+    fwq = wq0.clone().requires_grad_()
+    fwk = wk0.clone().requires_grad_()
+    fwv = wv0.clone().requires_grad_()
+    foq, fok, fov = canon_conv_qkv_kernel(fq, fk, fv, fwq, fwk, fwv, mask, seg, dtype, residual)
+    (foq * dyq + fok * dyk + fov * dyv).sum().backward()
+
+    assert torch.equal(foq, roq)
+    assert torch.equal(fok, rok)
+    assert torch.equal(fov, rov)
+    assert torch.equal(fq.grad, rq.grad)
+    assert torch.equal(fk.grad, rk.grad)
+    assert torch.equal(fv.grad, rv.grad)
+    assert torch.equal(fwq.grad, rwq.grad)
+    assert torch.equal(fwk.grad, rwk.grad)
+    assert torch.equal(fwv.grad, rwv.grad)
+
+
+@kernel
+@pytest.mark.parametrize(
+    ("packed", "dtype", "residual"),
+    [(True, torch.bfloat16, True), (False, torch.float32, False)],
+    ids=["packed-bf16", "unpacked-fp32"],
+)
+def test_canon_qkv_opcheck(packed: bool, dtype: torch.dtype, residual: bool) -> None:
+    q, wq, mask, seg = _case(2, 37, 64, 7, packed, seed=51, dtype=dtype, interior_pads=not packed)
+    k, wk, _, _ = _case(2, 37, 64, 7, packed, seed=52, dtype=dtype, interior_pads=not packed)
+    v, wv, _, _ = _case(2, 37, 64, 7, packed, seed=53, dtype=dtype, interior_pads=not packed)
+    args = (
+        q.requires_grad_(),
+        k.requires_grad_(),
+        v.requires_grad_(),
+        wq.requires_grad_(),
+        wk.requires_grad_(),
+        wv.requires_grad_(),
+        mask,
+        seg,
+        dtype,
+        residual,
+    )
+    torch.library.opcheck(torch.ops.oplm.canon_conv_qkv, args)
+
+
+@kernel
+def test_canon_qkv_handles_empty_sequence() -> None:
+    from oplm.model.canon_kernel import canon_conv_qkv_kernel
+
+    q = torch.empty(2, 0, 16, device=DEVICE, dtype=torch.bfloat16, requires_grad=True)
+    k = torch.empty(2, 0, 16, device=DEVICE, dtype=torch.bfloat16, requires_grad=True)
+    v = torch.empty(2, 0, 16, device=DEVICE, dtype=torch.bfloat16, requires_grad=True)
+    wq = torch.randn(16, 4, device=DEVICE, requires_grad=True)
+    wk = torch.randn(16, 4, device=DEVICE, requires_grad=True)
+    wv = torch.randn(16, 4, device=DEVICE, requires_grad=True)
+    mask = torch.empty(2, 0, device=DEVICE, dtype=torch.long)
+    oq, ok, ov = canon_conv_qkv_kernel(q, k, v, wq, wk, wv, mask, None, torch.bfloat16, True)
+    assert oq.shape == ok.shape == ov.shape == (2, 0, 16)
+    (oq.sum() + ok.sum() + ov.sum()).backward()
+    assert wq.grad is not None and wk.grad is not None and wv.grad is not None
+    assert (wq.grad == 0).all() and (wk.grad == 0).all() and (wv.grad == 0).all()
+
+
+@pytest.mark.skipif(
+    not conv_mod.TRITON_AVAILABLE or os.environ.get("TRITON_INTERPRET") == "1",
+    reason="needs Triton's compiler (not the interpreter)",
+)
+@pytest.mark.parametrize("phase", ["fwd", "bwd"])
+def test_canon_qkv_sm100_does_not_spill(phase: str) -> None:
+    from oplm.model import canon_kernel as ck
+
+    if not (Path(ck.triton.__file__).parent / "backends/nvidia/bin/ptxas").exists():
+        pytest.skip("Triton without the bundled NVIDIA ptxas")
+    cfg = ck.FwdConfig() if phase == "fwd" else ck.BwdConfig()
+    fn = ck._canon_qkv_fwd_kernel if phase == "fwd" else ck._canon_qkv_bwd_kernel
+    x_t, c_t = "*bf16", ck.tl.bfloat16
+    if phase == "fwd":
+        dtypes = {
+            "q_ptr": x_t, "k_ptr": x_t, "v_ptr": x_t,
+            "wq_ptr": "*fp32", "wk_ptr": "*fp32", "wv_ptr": "*fp32",
+            "mask_ptr": "*i64", "seg_ptr": "*i64",
+            "oq_ptr": x_t, "ok_ptr": x_t, "ov_ptr": x_t,
+            "T": "i32", "D": "i32", "stride_wd": "i32", "stride_mb": "i32", "stride_sb": "i32",
+        }
+    else:
+        dtypes = {
+            "dyq_ptr": x_t, "dyk_ptr": x_t, "dyv_ptr": x_t,
+            "q_ptr": x_t, "k_ptr": x_t, "v_ptr": x_t,
+            "wq_ptr": "*fp32", "wk_ptr": "*fp32", "wv_ptr": "*fp32",
+            "mask_ptr": "*i64", "seg_ptr": "*i64",
+            "dxq_ptr": x_t, "dxk_ptr": x_t, "dxv_ptr": x_t,
+            "dw_part_ptr": "*fp32",
+            "T": "i32", "D": "i32", "stride_wd": "i32", "stride_mb": "i32", "stride_sb": "i32",
+        }
+    constexprs = {
+        "N_D_BLOCKS": 5 if phase == "fwd" else 10,
+        "K": 7, "LEFT": 3, "HAS_SEG": True, "RESIDUAL": True, "CONV_DTYPE": c_t,
+        "BLOCK_D": cfg.block_d, "STRIP": cfg.strip, "UNROLL": cfg.unroll,
+        "FAST_RUN": 7 + cfg.unroll - 1, "HOIST": cfg.hoist,
+        "stride_wk": 1, "stride_mt": 1, "stride_st": 1,
+    }
+    rounding = ("ROUND_CONV", "ROUND_OUT") if phase == "fwd" else ("ROUND_G", "ROUND_DX")
+    constexprs |= dict.fromkeys(rounding, False)
+    stack = _sm100_stack_bytes(fn, dtypes, constexprs, cfg)
+    assert stack == 0, f"qkv {phase} {cfg} spills on sm_100: {stack} B stack"

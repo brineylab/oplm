@@ -29,7 +29,12 @@ _VALID_SCHEDULERS = (
 _VALID_OPTIMIZERS = ("adamw", "muon")
 _VALID_MIXED_PRECISION = ("bf16", "fp16", "no")
 _VALID_PARALLELISM = ("ddp", "hsdp")
-_VALID_COMPILE_MODES = ("default", "reduce-overhead", "max-autotune")
+_VALID_COMPILE_MODES = (
+    "default",
+    "reduce-overhead",
+    "max-autotune",
+    "max-autotune-no-cudagraphs",
+)
 _VALID_MUON_ADJUST_LR_FNS = ("match_rms_adamw", "original")
 
 # Effective default for ``train.eval_every`` when left null. The field itself
@@ -202,11 +207,14 @@ class TrainConfig:
     #   None  — Dynamo auto-selects (single-element tensors → static, others → dynamic).
     compile: bool = False
     # Compilation mode passed to torch.compile(mode=...).
-    # "default"          — balanced; safe for all hardware.
-    # "reduce-overhead"  — uses CUDA graphs to reduce kernel-launch overhead;
-    #                      best for small batch sizes.
-    # "max-autotune"     — tries more optimization strategies; longest compile
-    #                      time, best peak throughput on Blackwell.
+    # "default"                     — balanced; safe for all hardware.
+    # "reduce-overhead"             — uses CUDA graphs to reduce kernel-launch overhead;
+    #                                 best for small batch sizes.
+    # "max-autotune"                — autotunes matmuls/Triton kernels + CUDA graphs;
+    #                                 incompatible with gradient accumulation.
+    # "max-autotune-no-cudagraphs"  — full Inductor/Triton/GEMM autotuning without CUDA
+    #                                 graphs; safe with gradient accumulation, varlen,
+    #                                 and multi-GPU DDP (best peak throughput on Blackwell).
     compile_mode: str = "default"
     # dynamic flag for torch.compile: True (one dynamic graph), False (static per
     # shape — pair with pad_to_multiple_of to bound the shape space), None (auto).
