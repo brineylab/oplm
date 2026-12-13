@@ -1106,3 +1106,10 @@ def test_ddp_bucket_cap_mb_validation() -> None:
     for bad in (0, -25, True, False, 12.5):
         with pytest.raises(ValueError, match="ddp_bucket_cap_mb"):
             TrainConfig(ddp_bucket_cap_mb=bad)  # type: ignore[arg-type]
+
+
+def test_compile_mode_allows_max_autotune_no_cudagraphs() -> None:
+    cfg = TrainConfig(compile_mode="max-autotune-no-cudagraphs")
+    assert cfg.compile_mode == "max-autotune-no-cudagraphs"
+    loaded = load_config(["train.compile_mode=max-autotune-no-cudagraphs"])
+    assert loaded.train.compile_mode == "max-autotune-no-cudagraphs"
