@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from accelerate import Accelerator
 
     from oplm.config import DistillConfig, TrainConfig
+    from oplm.training.optim import PowerScheduleState
 
 __all__ = [
     "DISTILL_AUX_SIDECAR_NAME",
@@ -713,11 +714,14 @@ class AuxContactManager:
         distill_cfg: DistillConfig,
         train_cfg: TrainConfig,
         total_steps: int,
+        *,
+        power_state: PowerScheduleState | None = None,
     ) -> None:
         self.head = head
         self.head_type = distill_cfg.contact_head
         self._base_lr = float(distill_cfg.contact_head_lr)
         self._warmup_steps = int(distill_cfg.contact_head_warmup_steps)
+        self._backbone_warmup_steps = int(train_cfg.warmup_steps)
         self._weight_decay = 0.01
         min_ratio = train_cfg.min_lr / train_cfg.lr if train_cfg.lr > 0 else 0.0
         self._schedule_fn = get_schedule_fn(
@@ -726,8 +730,12 @@ class AuxContactManager:
             total_steps=total_steps,
             min_ratio=min_ratio,
             stable_steps=train_cfg.stable_steps,
+            wsd_power_alpha=train_cfg.wsd_power_alpha,
+            wsd_power_tokens=train_cfg.wsd_power_tokens,
+            power_state=power_state,
         )
         self.aux_start_step: int = 0
+        self.aux_start_mult: float = 1.0
         self.optimizer = torch.optim.AdamW(
             self.head.parameters(),
             lr=self._base_lr,
@@ -749,8 +757,8 @@ class AuxContactManager:
                 dist.broadcast(p.data, src=0)
 
     def lr_for_step(self, step: int) -> float:
-        """Live LR: ``contact_head_lr * backbone_schedule_lambda(step) * warmup_ramp(step)``."""
-        backbone_mult = float(self._schedule_fn(step))
+        """Live LR: ``contact_head_lr * (backbone_lambda(step) / aux_start_mult) * warmup_ramp``."""
+        backbone_mult = float(self._schedule_fn(step)) / self.aux_start_mult
         if self._warmup_steps == 0:
             ramp = 1.0
         else:
@@ -769,16 +777,45 @@ class AuxContactManager:
             group["lr"] = lr
 
     def sync_schedule(self, global_step: int, *, fresh_start: bool) -> None:
-        """Align the auxiliary LR schedule after init, resume, or branch_from."""
+        """Align the auxiliary LR schedule after init, resume, or branch_from.
+
+        When a brand-new contact head is attached mid-run (e.g. branching a
+        ``wsd_power`` decay tail where the backbone multiplier has already
+        decayed below 1.0), ``aux_start_mult`` normalizes the schedule at
+        ``global_step`` so the head warms up to its configured ``contact_head_lr``
+        and then tracks the backbone's relative decay down to ``min_lr``.
+        """
         if fresh_start:
             self.aux_start_step = int(global_step)
+            start_mult = float(self._schedule_fn(global_step))
+            if (
+                global_step > 0
+                and global_step >= self._backbone_warmup_steps
+                and start_mult > 0.0
+                and math.isfinite(start_mult)
+            ):
+                self.aux_start_mult = start_mult
+            else:
+                self.aux_start_mult = 1.0
         self._apply_lr(global_step)
 
-    def step(self, accelerator: Accelerator, max_grad_norm: float, global_step: int) -> None:
-        """All-reduce aux grads across ranks, clip, step AdamW, zero grads, and advance LR."""
+    def step_schedule(self, global_step: int) -> None:
+        """Update the auxiliary LR for ``global_step`` after post-step counters advance."""
+        self._apply_lr(global_step)
+
+    def step(
+        self,
+        accelerator: Accelerator,
+        max_grad_norm: float,
+        global_step: int,
+        *,
+        advance_lr: bool = True,
+    ) -> None:
+        """All-reduce aux grads across ranks, clip, step AdamW, zero grads, and maybe update LR."""
         if accelerator.optimizer_step_was_skipped:
             self.optimizer.zero_grad(set_to_none=True)
-            self._apply_lr(global_step + 1)
+            if advance_lr:
+                self._apply_lr(global_step + 1)
             return
 
         distributed = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
@@ -795,12 +832,14 @@ class AuxContactManager:
 
         self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)
-        self._apply_lr(global_step + 1)
+        if advance_lr:
+            self._apply_lr(global_step + 1)
 
     def state_dict(self) -> dict[str, Any]:
         return {
             "head_type": self.head_type,
             "aux_start_step": self.aux_start_step,
+            "aux_start_mult": self.aux_start_mult,
             "head": {k: v.detach().cpu() for k, v in self.head.state_dict().items()},
             "optimizer": self.optimizer.state_dict(),
         }
@@ -839,6 +878,10 @@ class AuxContactManager:
             self.head.load_state_dict(head_backup)
             raise
         self.aux_start_step = int(state.get("aux_start_step", 0))
+        raw_start_mult = float(state.get("aux_start_mult", 1.0))
+        self.aux_start_mult = (
+            raw_start_mult if raw_start_mult > 0.0 and math.isfinite(raw_start_mult) else 1.0
+        )
         if reset_hparams:
             for group in self.optimizer.param_groups:
                 group["lr"] = self._base_lr
