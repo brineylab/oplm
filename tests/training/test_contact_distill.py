@@ -18,6 +18,7 @@ from oplm.training.contact_distill import (
     compute_contact_distill_loss,
     masked_apc,
 )
+from oplm.training.optim import PowerScheduleState
 
 
 def test_masked_apc_matches_eval_apply_apc() -> None:
@@ -210,6 +211,79 @@ def test_aux_contact_manager_branch_warmup_and_decay() -> None:
     assert mgr.lr_for_step(1_012_500) == pytest.approx(0.5e-3, rel=1e-5)
     # Step 1,025,000: decayed cleanly to 0.0 (never stuck on stable_steps)
     assert mgr.lr_for_step(1_025_000) == pytest.approx(0.0, abs=1e-12)
+
+
+def test_aux_contact_manager_wsd_power_token_indexed_and_branch_normalization() -> None:
+    """Aux contact head follows token-indexed wsd_power and normalizes on mid-run branches."""
+    head = AttentionContactHead(num_layers=2, num_heads=4, attn_scales=(0.25, 0.25))
+    distill_cfg = DistillConfig(
+        contact_weight=1.0,
+        contact_head="attention",
+        contact_layers=2,
+        contact_head_lr=1e-3,
+        contact_head_warmup_steps=200,
+    )
+    train_cfg = TrainConfig(
+        scheduler="wsd_power",
+        lr=3e-3,
+        min_lr=0.0,
+        warmup_steps=2000,
+        stable_steps=398_000,
+        max_steps=450_000,
+        wsd_power_alpha=0.5,
+        wsd_power_tokens=200_000_000_000,
+    )
+
+    # 1) Fresh start from step 0 follows token-indexed wsd_power (not step-indexed fallback).
+    state_from_zero = PowerScheduleState(tokens_seen=0)
+    mgr_zero = AuxContactManager(
+        head, distill_cfg, train_cfg, total_steps=450_000, power_state=state_from_zero
+    )
+    mgr_zero.sync_schedule(global_step=0, fresh_start=True)
+    assert mgr_zero.aux_start_mult == pytest.approx(1.0)
+    state_from_zero.tokens_seen = 8_290_000_000
+    assert mgr_zero.lr_for_step(2000) == pytest.approx(1e-3, rel=1e-5)
+    assert state_from_zero.warmup_end_tokens == 8_290_000_000
+    # +1.0T tokens past warmup = 5x wsd_power_tokens -> (1 + 5)^(-0.5) = 6^(-0.5),
+    # whereas the step-indexed fallback at step 200k would wrongly yield 100^(-0.5) = 0.1.
+    state_from_zero.tokens_seen = 1_008_290_000_000
+    expected_mid = 1e-3 * (6.0**-0.5)
+    assert mgr_zero.lr_for_step(200_000) == pytest.approx(expected_mid, rel=1e-5)
+
+    # 2) Branching into the decay tail normalizes by the backbone's live wsd_power multiplier
+    # so the new contact head warms up to contact_head_lr and tracks relative decay to 0.
+    tokens_at_branch = 4_133_000_000_000
+    warmup_end = 8_290_000_000
+    expected_branch_mult = (1.0 + (tokens_at_branch - warmup_end) / 200_000_000_000) ** -0.5
+    state_branch = PowerScheduleState(tokens_seen=tokens_at_branch, warmup_end_tokens=warmup_end)
+    mgr_branch = AuxContactManager(
+        head, distill_cfg, train_cfg, total_steps=450_000, power_state=state_branch
+    )
+    mgr_branch.sync_schedule(global_step=400_000, fresh_start=True)
+    assert mgr_branch.aux_start_step == 400_000
+    assert mgr_branch.aux_start_mult == pytest.approx(expected_branch_mult, rel=1e-5)
+    assert mgr_branch.current_lr == pytest.approx(1e-3 / 200.0, rel=1e-5)
+    assert mgr_branch.lr_for_step(400_199) == pytest.approx(
+        1e-3 * (1.0 - 199.0 / 50_000.0), rel=1e-5
+    )
+    assert mgr_branch.lr_for_step(425_000) == pytest.approx(0.5e-3, rel=1e-5)
+    assert mgr_branch.lr_for_step(450_000) == pytest.approx(0.0, abs=1e-12)
+
+    # 3) state_dict round-trips aux_start_mult; legacy sidecars default safely to 1.0.
+    saved = mgr_branch.state_dict()
+    assert saved["aux_start_mult"] == pytest.approx(expected_branch_mult, rel=1e-5)
+    mgr_restored = AuxContactManager(
+        head, distill_cfg, train_cfg, total_steps=450_000, power_state=state_branch
+    )
+    mgr_restored.load_state_dict(saved)
+    assert mgr_restored.aux_start_mult == pytest.approx(expected_branch_mult, rel=1e-5)
+    mgr_restored.sync_schedule(global_step=425_000, fresh_start=False)
+    assert mgr_restored.current_lr == pytest.approx(0.5e-3, rel=1e-5)
+
+    legacy = dict(saved)
+    legacy.pop("aux_start_mult")
+    mgr_restored.load_state_dict(legacy)
+    assert mgr_restored.aux_start_mult == pytest.approx(1.0)
 
 
 def test_contact_heads_emit_fp32_under_bf16_autocast_and_skip_zero_pair_segments() -> None:
