@@ -13,25 +13,28 @@ from tests.training._distributed_muon_worker import run_steps
 
 
 @pytest.mark.slow
-def test_two_ranks_match_one_process(tmp_path: Path) -> None:
-    """Each rank computes half the updates; both end bit-equal to one process doing all."""
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_multi_ranks_match_one_process(tmp_path: Path, world_size: int) -> None:
+    """Distributed ranks (both all_gather and hybrid all_reduce) stay bit-equal to one process."""
     worker = Path(__file__).with_name("_distributed_muon_worker.py")
+    out_dir = tmp_path / f"world_{world_size}"
+    out_dir.mkdir()
     subprocess.run(
         [
             sys.executable,
             "-m",
             "torch.distributed.run",
-            "--nproc_per_node=2",
+            f"--nproc_per_node={world_size}",
             "--rdzv_backend=c10d",
             "--rdzv_endpoint=localhost:0",
             str(worker),
-            str(tmp_path),
+            str(out_dir),
         ],
         check=True,
         timeout=300,
     )
     expected = run_steps()
-    for rank in (0, 1):
-        got = torch.load(tmp_path / f"rank{rank}.pt")
+    for rank in range(world_size):
+        got = torch.load(out_dir / f"rank{rank}.pt")
         for a, b in zip(got, expected, strict=True):
             assert torch.equal(a, b)
