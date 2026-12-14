@@ -837,7 +837,13 @@ class Trainer:
         # constructed after accelerator/device placement and before resume/branch sidecar restore.
         prepare_aux = getattr(self.task, "prepare_aux", None)
         if callable(prepare_aux):
-            prepare_aux(self._unwrapped_model, self.accelerator, cfg, self.total_steps)
+            prepare_aux(
+                self._unwrapped_model,
+                self.accelerator,
+                cfg,
+                self.total_steps,
+                power_state=self._power_schedule_state,
+            )
         # EMA (train.ema_decay). Built after prepare/compile so the copy sits on the
         # right device, and before the resume below so a checkpoint's ema.pt lands in it.
         self._ema: AveragedModel | None = None
@@ -1146,7 +1152,12 @@ class Trainer:
                         if self.accelerator.sync_gradients:
                             step_aux = getattr(self.task, "step_aux", None)
                             if callable(step_aux):
-                                step_aux(self.accelerator, cfg.max_grad_norm, self.global_step)
+                                step_aux(
+                                    self.accelerator,
+                                    cfg.max_grad_norm,
+                                    self.global_step,
+                                    advance_lr=False,
+                                )
 
                 # Accumulate the per-micro-batch loss on-device so accumulation
                 # micro-batches do not force host syncs; read once at the optimizer
@@ -1228,6 +1239,9 @@ class Trainer:
                 self._power_schedule_state.tokens_seen = self.tokens_seen
                 for scheduler in self.schedulers:
                     scheduler.step()
+                step_aux_schedule = getattr(self.task, "step_aux_schedule", None)
+                if callable(step_aux_schedule):
+                    step_aux_schedule(self.global_step)
 
                 # Opportunistically commit a pending async save (Task 2.3) once every
                 # rank's local write has actually finished, not merely started --
@@ -2084,13 +2098,13 @@ class Trainer:
             distill_aux_task=self.task,
         )
         self.global_step = state["global_step"]
-        sync_aux = getattr(self.task, "sync_aux_schedule", None)
-        if callable(sync_aux):
-            sync_aux(self.global_step, fresh_start=not state.get("distill_aux_restored", False))
         self.epoch = state["epoch"]
         self.tokens_seen = state["tokens_seen"]
         self._sync_batch_schedule()
         self._restore_power_schedule_state(state, keep_decay_start=True)
+        sync_aux = getattr(self.task, "sync_aux_schedule", None)
+        if callable(sync_aux):
+            sync_aux(self.global_step, fresh_start=not state.get("distill_aux_restored", False))
         self._samples_seen = int(
             state.get("samples_seen", self.global_step * self._global_effective_batch_size())
         )
