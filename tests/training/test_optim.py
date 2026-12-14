@@ -682,12 +682,14 @@ def test_fold_model_optimizer_partition_uses_module_types_and_init_targets() -> 
 
 
 def test_muon_uses_overlapping_async_all_gather(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Distributed Muon launches async all-gathers for every shape before waiting."""
+    """Distributed Muon overlaps NS(k) with comm(k-1) while keeping <=1 comm buffer in flight."""
     import torch.distributed as dist
 
+    from oplm.training import optim as optim_mod
     from oplm.training.optim import Muon
 
     events: list[str] = []
+    real_ns = optim_mod._newton_schulz
 
     class _FakeWork:
         def __init__(self, idx: int) -> None:
@@ -695,6 +697,11 @@ def test_muon_uses_overlapping_async_all_gather(monkeypatch: pytest.MonkeyPatch)
 
         def wait(self) -> None:
             events.append(f"wait:{self._idx}")
+
+    def _tracked_ns(*args: object, **kwargs: object) -> torch.Tensor:
+        idx = sum(1 for e in events if e.startswith("ns:"))
+        events.append(f"ns:{idx}")
+        return real_ns(*args, **kwargs)  # ty: ignore[invalid-argument-type]
 
     def _fake_all_gather(
         output_tensor: torch.Tensor, input_tensor: torch.Tensor, *, async_op: bool = False
@@ -709,8 +716,9 @@ def test_muon_uses_overlapping_async_all_gather(monkeypatch: pytest.MonkeyPatch)
         return _FakeWork(idx)
 
     def _forbid_all_reduce(*args: object, **kwargs: object) -> None:
-        raise AssertionError("Muon should use async all_gather, not all_reduce")
+        raise AssertionError("Muon should use async all_gather when world * per_rank <= 2 * N")
 
+    monkeypatch.setattr(optim_mod, "_newton_schulz", _tracked_ns)
     monkeypatch.setattr(dist, "is_available", lambda: True)
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: 2)
@@ -730,8 +738,233 @@ def test_muon_uses_overlapping_async_all_gather(monkeypatch: pytest.MonkeyPatch)
     opt = Muon(params, lr=0.02, weight_decay=0.01)
     opt.step()
 
-    # Both shape gathers launch before either wait runs (comm overlaps NS compute).
-    assert events == ["launch:0", "launch:1", "wait:0", "wait:1"]
+    # Shape 1's NS overlaps shape 0's async all_gather, and shape 0's buffer is drained
+    # before shape 1 allocates and launches its collective.
+    assert events == ["ns:0", "launch:0", "ns:1", "wait:0", "launch:1", "wait:1"]
+
+
+def test_muon_balanced_ownership_avoids_mod8_resonance(monkeypatch: pytest.MonkeyPatch) -> None:
+    """8-weight-per-layer OPLM blocks balance evenly across 8 ranks instead of piling onto 1."""
+    import torch.distributed as dist
+
+    from oplm.training.optim import Muon
+
+    gather_shapes: list[tuple[int, ...]] = []
+
+    class _FakeWork:
+        def wait(self) -> None:
+            pass
+
+    def _fake_all_gather(
+        output_tensor: torch.Tensor, input_tensor: torch.Tensor, *, async_op: bool = False
+    ) -> _FakeWork:
+        assert async_op is True
+        gather_shapes.append(tuple(output_tensor.shape))
+        output_tensor.zero_()
+        return _FakeWork()
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    if hasattr(dist, "all_gather_single"):
+        monkeypatch.setattr(dist, "all_gather_single", _fake_all_gather)
+    monkeypatch.setattr(dist, "all_gather_into_tensor", _fake_all_gather)
+
+    # 8 layers × (5 attn (8,8) + 2 ffn up/gate (16,8) + 1 ffn down (8,16)) = 64 params.
+    # Old i % 8 ownership pinned all 8 down_proj onto rank 7 (alloc 8*8=64 instead of 8*1=8).
+    params: list[torch.nn.Parameter] = []
+    for _ in range(8):
+        for shape in [(8, 8)] * 5 + [(16, 8)] * 2 + [(8, 16)]:
+            p = torch.nn.Parameter(torch.randn(shape))
+            p.grad = torch.randn(shape)
+            params.append(p)
+
+    Muon(params, lr=0.02, weight_decay=0.01).step()
+    assert gather_shapes == [(40, 8, 8), (16, 16, 8), (8, 8, 16)]
+
+
+def test_muon_hybrid_all_gather_and_all_reduce_matches_single_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Large worlds switch sparse shapes to async all_reduce and stay bit-equal to 1-rank Muon."""
+    import torch.distributed as dist
+
+    from oplm.training.optim import Muon
+
+    world = 8
+    # Group 0 (per-head): 6 × (8, 8) -> world*1=8 <= 2*6=12 (all_gather)
+    # Group 1: 5 × (8, 8) -> world*1=8 <= 2*5=10 (all_gather)
+    #          3 × (16, 8) -> world*1=8 > 2*3=6 (all_reduce, exact 3-matrix buffer!)
+    #          1 × (8, 16) -> world*1=8 > 2*1=2 (all_reduce, exact 1-matrix buffer!)
+    gen = torch.Generator().manual_seed(17)
+    base_g0 = [torch.randn((8, 8), generator=gen) for _ in range(6)]
+    base_g1 = (
+        [torch.randn((8, 8), generator=gen) for _ in range(5)]
+        + [torch.randn((16, 8), generator=gen) for _ in range(3)]
+        + [torch.randn((8, 16), generator=gen)]
+    )
+    grads_g0 = [[torch.randn((8, 8), generator=gen) for _ in range(6)] for _ in range(2)]
+    grads_g1 = [[torch.randn(t.shape, generator=gen) for t in base_g1] for _ in range(2)]
+
+    # Single-process reference
+    ref_g0 = [torch.nn.Parameter(t.clone()) for t in base_g0]
+    ref_g1 = [torch.nn.Parameter(t.clone()) for t in base_g1]
+    ref_opt = Muon(
+        [{"params": ref_g0, "num_heads": 2}, {"params": ref_g1}],
+        lr=0.02,
+        weight_decay=0.01,
+    )
+    for step_idx in range(2):
+        for p, g in zip(ref_g0, grads_g0[step_idx], strict=True):
+            p.grad = g.clone()
+        for p, g in zip(ref_g1, grads_g1[step_idx], strict=True):
+            p.grad = g.clone()
+        ref_opt.step()
+
+    # Simulated 8-rank world: run all ranks lockstep per step via two-pass collective replay.
+    rank_g0 = [[torch.nn.Parameter(t.clone()) for t in base_g0] for _ in range(world)]
+    rank_g1 = [[torch.nn.Parameter(t.clone()) for t in base_g1] for _ in range(world)]
+    rank_opts = [
+        Muon(
+            [{"params": rank_g0[r], "num_heads": 2}, {"params": rank_g1[r]}],
+            lr=0.02,
+            weight_decay=0.01,
+        )
+        for r in range(world)
+    ]
+
+    recorded_ops: list[tuple[str, tuple[int, ...]]] = []
+
+    class _NoOpWork:
+        def wait(self) -> None:
+            pass
+
+    def _run_distributed_step(step_idx: int) -> None:
+        ag_inputs: dict[int, list[torch.Tensor]] = {}
+        ar_inputs: dict[int, list[torch.Tensor]] = {}
+        saved_states = [
+            (
+                [p.detach().clone() for p in rank_g0[r]],
+                [p.detach().clone() for p in rank_g1[r]],
+                {
+                    k: {sk: sv.clone() for sk, sv in v.items()}
+                    for k, v in rank_opts[r].state.items()
+                },
+            )
+            for r in range(world)
+        ]
+
+        # Pass 1: capture every rank's outgoing collective payload for this step.
+        for r in range(world):
+            call_idx = 0
+
+            def _capture_ag(
+                out: torch.Tensor,
+                inp: torch.Tensor,
+                *,
+                async_op: bool = False,
+                _r: int = r,
+            ) -> _NoOpWork:
+                nonlocal call_idx
+                assert async_op is True
+                ag_inputs.setdefault(call_idx, [torch.empty(0)] * world)[_r] = inp.clone()
+                if step_idx == 0 and _r == 0:
+                    recorded_ops.append(("all_gather", tuple(out.shape)))
+                call_idx += 1
+                out.zero_()
+                return _NoOpWork()
+
+            def _capture_ar(
+                tensor: torch.Tensor,
+                op: object = dist.ReduceOp.SUM,
+                *,
+                async_op: bool = False,
+                _r: int = r,
+            ) -> _NoOpWork:
+                nonlocal call_idx
+                assert async_op is True
+                assert op == dist.ReduceOp.SUM
+                ar_inputs.setdefault(call_idx, [torch.empty(0)] * world)[_r] = tensor.clone()
+                if step_idx == 0 and _r == 0:
+                    recorded_ops.append(("all_reduce", tuple(tensor.shape)))
+                call_idx += 1
+                return _NoOpWork()
+
+            monkeypatch.setattr(dist, "is_available", lambda: True)
+            monkeypatch.setattr(dist, "is_initialized", lambda: True)
+            monkeypatch.setattr(dist, "get_world_size", lambda: world)
+            monkeypatch.setattr(dist, "get_rank", lambda _r=r: _r)
+            monkeypatch.setattr(dist, "all_reduce", _capture_ar)
+            if hasattr(dist, "all_gather_single"):
+                monkeypatch.setattr(dist, "all_gather_single", _capture_ag)
+            monkeypatch.setattr(dist, "all_gather_into_tensor", _capture_ag)
+
+            for p, g in zip(rank_g0[r], grads_g0[step_idx], strict=True):
+                p.grad = g.clone()
+            for p, g in zip(rank_g1[r], grads_g1[step_idx], strict=True):
+                p.grad = g.clone()
+            rank_opts[r].step()
+
+        # Pass 2: restore pre-step state and replay exact gathered/reduced outputs.
+        for r in range(world):
+            s_g0, s_g1, s_state = saved_states[r]
+            for p, t in zip(rank_g0[r], s_g0, strict=True):
+                p.data.copy_(t)
+            for p, t in zip(rank_g1[r], s_g1, strict=True):
+                p.data.copy_(t)
+            rank_opts[r].state.clear()
+            for k, v in s_state.items():
+                rank_opts[r].state[k] = v
+
+            call_idx = 0
+
+            def _replay_ag(
+                out: torch.Tensor,
+                inp: torch.Tensor,
+                *,
+                async_op: bool = False,
+            ) -> _NoOpWork:
+                nonlocal call_idx
+                out.copy_(torch.cat(ag_inputs[call_idx], dim=0))
+                call_idx += 1
+                return _NoOpWork()
+
+            def _replay_ar(
+                tensor: torch.Tensor,
+                op: object = dist.ReduceOp.SUM,
+                *,
+                async_op: bool = False,
+            ) -> _NoOpWork:
+                nonlocal call_idx
+                tensor.copy_(torch.stack(ar_inputs[call_idx], dim=0).sum(dim=0))
+                call_idx += 1
+                return _NoOpWork()
+
+            monkeypatch.setattr(dist, "get_rank", lambda _r=r: _r)
+            monkeypatch.setattr(dist, "all_reduce", _replay_ar)
+            if hasattr(dist, "all_gather_single"):
+                monkeypatch.setattr(dist, "all_gather_single", _replay_ag)
+            monkeypatch.setattr(dist, "all_gather_into_tensor", _replay_ag)
+
+            for p, g in zip(rank_g0[r], grads_g0[step_idx], strict=True):
+                p.grad = g.clone()
+            for p, g in zip(rank_g1[r], grads_g1[step_idx], strict=True):
+                p.grad = g.clone()
+            rank_opts[r].step()
+
+    for step_idx in range(2):
+        _run_distributed_step(step_idx)
+
+    assert recorded_ops == [
+        ("all_gather", (8, 8, 8)),
+        ("all_gather", (8, 8, 8)),
+        ("all_reduce", (3, 16, 8)),
+        ("all_reduce", (1, 8, 16)),
+    ]
+    for r in range(world):
+        for got, exp in zip(rank_g0[r] + rank_g1[r], ref_g0 + ref_g1, strict=True):
+            assert torch.equal(got, exp)
 
 
 def test_adamw_fused_enabled_only_when_all_params_on_cuda() -> None:
@@ -751,4 +984,3 @@ def test_adamw_fused_enabled_only_when_all_params_on_cuda() -> None:
         assert _should_use_fused_adamw(cuda_groups.adamw_groups) is True
         (cuda_opt,) = build_optimizers(cuda_model, TrainConfig(optimizer="adamw"))
         assert cuda_opt.defaults["fused"] is True
-
