@@ -226,6 +226,12 @@ Consumed by `OplmForSequenceClassification` / `OplmForTokenClassification`.
 | `model.initializer_range` | `float` | `0.02` | Truncated-normal init std. |
 | `model.gradient_checkpointing` | `bool` | `false` | Activation checkpointing in the encoder. |
 | `model.gradient_checkpointing_mode` | `str` | `full` | `full` \| `selective`. `full` recomputes the whole block (max memory savings, ~+30% compute); `selective` keeps matmul/SDPA/FlexAttention/varlen-attention outputs resident and recomputes only cheap ops (less memory savings, much less extra compute). Inert unless `gradient_checkpointing` is `true`. On multi-GPU with `train.compile` and `gradient_checkpointing=true`, `selective` makes the trainer auto-disable DDPOptimizer (`torch._dynamo.config.optimize_ddp = False`) so SAC isn't fragmented into a full recompute — see [training.md](training.md#what-a-training-step-does). |
+| `model.packed_attention` | `str` | `sdpa` | Attention kernel for packed batches (`data.pack_sequences`). `sdpa` passes a dense block-diagonal mask, so cost grows with the row width. `flex` uses FlexAttention with a block mask built once per forward, skipping the 128×128 blocks between sequences; it needs `train.compile` for speed on GPU (with `train.compile_dynamic: false` it recompiles per new batch shape), has no attention dropout, and has no backward on CPU. `varlen` runs variable-length FlashAttention directly on contiguous `(B, T, H, d)` Q/K/V using precomputed `cu_seqlens` (preferring `flash_attn`'s compile-safe varlen kernel on Ampere+ CUDA GPUs, falling back to PyTorch native `varlen_attn`, and to block-diagonal SDPA on pre-Ampere GPUs such as V100/T4, CPU, or fp32); it has no attention dropout and works with `train.compile_dynamic: false` without per-batch recompiles. Eval (unpacked) batches always use SDPA. |
+| `model.pad_token_id` | `int` | `1` | `<pad>`. |
+| `model.bos_token_id` | `int` | `0` | `<cls>` (prepended to every sequence). |
+| `model.eos_token_id` | `int` | `2` | `<eos>`. |
+| `model.unk_token_id` | `int` | `3` | `<unk>`. |
+| `model.mask_token_id` | `int` | `32` | `<mask>`. |
 
 ### Evolutionary annealing (`OPLM.evo`)
 
@@ -238,12 +244,6 @@ Consumed by `OplmForSequenceClassification` / `OplmForTokenClassification`.
 | `model.evo_prior_sub_rate` | `float` | `0.5` | Initial target substitution rate (via `softplus^-1`) for the rate-head bias (`> 0`, finite). |
 | `model.evo_prior_indel_rate` | `float` | `0.05` | Initial target deletion and insertion rate (via `softplus^-1`) for the rate-head biases (`> 0`, finite). |
 | `model.evo_max_rate` | `float` | `500.0` | Upper clamp on predicted instantaneous CTMC rates in `fp32` (`> 0`, finite). |
-| `model.packed_attention` | `str` | `sdpa` | Attention kernel for packed batches (`data.pack_sequences`). `sdpa` passes a dense block-diagonal mask, so cost grows with the row width. `flex` uses FlexAttention with a block mask built once per forward, skipping the 128×128 blocks between sequences; it needs `train.compile` for speed on GPU (with `train.compile_dynamic: false` it recompiles per new batch shape), has no attention dropout, and has no backward on CPU. `varlen` runs variable-length FlashAttention directly on contiguous `(B, T, H, d)` Q/K/V using precomputed `cu_seqlens` (preferring `flash_attn`'s compile-safe varlen kernel on Ampere+ CUDA GPUs, falling back to PyTorch native `varlen_attn`, and to block-diagonal SDPA on pre-Ampere GPUs such as V100/T4, CPU, or fp32); it has no attention dropout and works with `train.compile_dynamic: false` without per-batch recompiles. Eval (unpacked) batches always use SDPA. |
-| `model.pad_token_id` | `int` | `1` | `<pad>`. |
-| `model.bos_token_id` | `int` | `0` | `<cls>` (prepended to every sequence). |
-| `model.eos_token_id` | `int` | `2` | `<eos>`. |
-| `model.unk_token_id` | `int` | `3` | `<unk>`. |
-| `model.mask_token_id` | `int` | `32` | `<mask>`. |
 
 ### μP (maximal update parametrization)
 
