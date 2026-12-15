@@ -1,0 +1,431 @@
+"""Tests for Tier-2 offline evolutionary evaluation suite (`tools/evo_eval/`)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+import torch
+from tools.evo_eval.cluster_eval import (
+    aggregate_tier2_results,
+    build_tier2_eval_cmds,
+)
+from tools.evo_eval.cluster_eval import main as cluster_main
+from tools.evo_eval.engineering import EngineeringTarget, run_engineering_pareto
+from tools.evo_eval.engineering import main as engineering_main
+from tools.evo_eval.trees import (
+    TreeNode,
+    compute_indel_length_histogram,
+    compute_site_conservation_jsd,
+    evaluate_peint_trees,
+    parse_newick,
+    simulate_tree_leaves,
+)
+from tools.evo_eval.trees import main as trees_main
+
+from oplm.data.tokenizer import get_tokenizer
+from oplm.model import OplmConfig, OplmForMaskedLM
+
+
+def test_parse_newick_valid_variants() -> None:
+    tree = parse_newick("((A:0.1,B:0.2):0.3,C:0.4);")
+    assert isinstance(tree, TreeNode)
+    assert len(tree.children) == 2
+    left, right = tree.children
+    assert left.branch_length == pytest.approx(0.3)
+    assert [c.name for c in left.children] == ["A", "B"]
+    assert left.children[0].branch_length == pytest.approx(0.1)
+    assert left.children[1].branch_length == pytest.approx(0.2)
+    assert right.name == "C"
+    assert right.branch_length == pytest.approx(0.4)
+
+    # Quoted labels (escaped single quotes, colons, spaces), internal labels,
+    # scientific notation, zero/missing branch lengths, and multiline whitespace.
+    complex_newick = """
+    (
+      'seq A:1':1e-4,
+      (
+        'it''s_B':2.5E-2,
+        D
+      )Anc_1:0.0
+    )Root:0;
+    """
+    parsed = parse_newick(complex_newick)
+    assert parsed.name == "Root"
+    assert parsed.branch_length == pytest.approx(0.0)
+    assert parsed.children[0].name == "seq A:1"
+    assert parsed.children[0].branch_length == pytest.approx(1e-4)
+    anc = parsed.children[1]
+    assert anc.name == "Anc_1"
+    assert anc.branch_length == pytest.approx(0.0)
+    assert anc.children[0].name == "it's_B"
+    assert anc.children[0].branch_length == pytest.approx(0.025)
+    assert anc.children[1].name == "D"
+    assert anc.children[1].branch_length == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    "bad_newick",
+    [
+        "",
+        "   ",
+        ";",
+        "(A:0.1,B:0.2)",
+        "((A:0.1,B:0.2);",
+        "(A:0.1,B:0.2));",
+        "();",
+        "(A:0.1,);",
+        "(,B:0.2);",
+        "(A:0.1,,B:0.2);",
+        "(A:0.1,B:0.2); extra",
+        "('A:0.1,B:0.2);",
+        "(A:,B:0.2);",
+        "(A:abc,B:0.2);",
+        "(A:-0.1,B:0.2);",
+        "(A:nan,B:0.2);",
+        "(A:inf,B:0.2);",
+        "(A:0.1:0.2,B:0.3);",
+    ],
+)
+def test_parse_newick_rejects_malformed(bad_newick: str) -> None:
+    with pytest.raises(ValueError):
+        parse_newick(bad_newick)
+
+
+def test_simulate_tree_leaves_top_down_and_zero_branch_skip() -> None:
+    tree = parse_newick("((A:0.1,B:0.0):0.3,C:0.4);")
+    calls: list[tuple[str, float]] = []
+
+    def evolve_fn(seq: str, t: float) -> str:
+        calls.append((seq, t))
+        return f"{seq}->{t:.1f}"
+
+    root_seq = "ACDE"
+    leaves = simulate_tree_leaves(root_seq, tree, evolve_fn)
+    assert set(leaves.keys()) == {"A", "B", "C"}
+    # Internal node evolved once by 0.3, then A by 0.1, B skipped (0.0), C by 0.4 from root.
+    assert leaves["A"] == "ACDE->0.3->0.1"
+    assert leaves["B"] == "ACDE->0.3"
+    assert leaves["C"] == "ACDE->0.4"
+    assert calls == [("ACDE", 0.3), ("ACDE->0.3", 0.1), ("ACDE", 0.4)]
+
+    with pytest.raises(ValueError):
+        simulate_tree_leaves("", tree, evolve_fn)
+    with pytest.raises(ValueError):
+        simulate_tree_leaves("ACDE", parse_newick("(A:0.1,A:0.2);"), evolve_fn)
+
+
+def test_site_conservation_jsd_and_indel_histogram() -> None:
+    assert compute_site_conservation_jsd(["ACDE", "ACDE"], ["ACDE", "ACDE"]) == pytest.approx(
+        0.0, abs=1e-6
+    )
+    assert compute_site_conservation_jsd(["AAAA", "AAAA"], ["CCCC", "CCCC"]) == pytest.approx(
+        1.0, abs=1e-6
+    )
+    # Handles uneven sequence lengths and '.' gaps cleanly within [0, 1].
+    jsd_uneven = compute_site_conservation_jsd(["AC.E", "ACDE"], ["ACDE", "ACD"])
+    assert 0.0 <= jsd_uneven <= 1.0
+
+    with pytest.raises(ValueError):
+        compute_site_conservation_jsd([], ["ACDE"])
+    with pytest.raises(ValueError):
+        compute_site_conservation_jsd(["ACDE"], [])
+
+    root = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV"  # len 40
+    leaf_ins1 = "A" + root  # ins len 1
+    leaf_ins3 = root[:10] + "GGG" + root[10:]  # ins len 3
+    leaf_ins22 = root + ("A" * 22)  # ins len 22 (>20)
+    leaf_del1 = root[1:]  # del len 1
+    leaf_del8 = root[:10] + root[18:]  # del len 8 (6..20)
+    leaf_del21 = root[:19]  # del len 21 (>20)
+    hist = compute_indel_length_histogram(
+        root,
+        {
+            "l1": leaf_ins1,
+            "l2": leaf_ins3,
+            "l3": leaf_ins22,
+            "l4": leaf_del1,
+            "l5": leaf_del8,
+            "l6": leaf_del21,
+        },
+    )
+    assert hist["ins_1"] == 1
+    assert hist["ins_2_5"] == 1
+    assert hist["ins_6_20"] == 0
+    assert hist["ins_gt20"] == 1
+    assert hist["del_1"] == 1
+    assert hist["del_2_5"] == 0
+    assert hist["del_6_20"] == 1
+    assert hist["del_gt20"] == 1
+    assert hist["total_ins"] == 3
+    assert hist["total_del"] == 3
+
+    # Also accepts Sequence[str].
+    hist_seq = compute_indel_length_histogram(root, [leaf_ins1, leaf_del1])
+    assert hist_seq["total_ins"] == 1
+    assert hist_seq["total_del"] == 1
+
+
+def test_evaluate_peint_trees_breakdowns_and_fastas(tmp_path: Path) -> None:
+    short_root = "ACDEFGHIKLMNPQRSTVWY"
+    long_root = "A" * 1025
+    families = [
+        {
+            "family_id": "fam_in_dist",
+            "root_seq": short_root,
+            "newick": "(A:0.1,B:0.2);",
+            "real_msa": [short_root, short_root],
+        },
+        {
+            "family_id": "fam_novel_ood",
+            "root_seq": short_root,
+            "newick": "(C:0.1,D:0.2);",
+            "real_msa": [short_root, short_root],
+        },
+        {
+            "family_id": "fam_long",
+            "root_seq": long_root,
+            "newick": "(E:0.1,F:0.2);",
+            "real_msa": [long_root, long_root],
+        },
+    ]
+
+    def identity_with_one_ins_for_ood(seq: str, t: float) -> str:
+        _ = t
+        if seq == short_root:
+            return seq
+        return seq
+
+    fasta_dir = tmp_path / "fastas"
+    report = evaluate_peint_trees(
+        families,
+        identity_with_one_ins_for_ood,
+        novel_pfam_ids={"fam_novel_ood"},
+        long_threshold=1022,
+        fasta_out_dir=fasta_dir,
+    )
+    assert report["overall"]["n_families"] == 3
+    assert report["overall"]["n_leaves"] == 6
+    assert report["overall"]["mean_conservation_jsd"] == pytest.approx(0.0, abs=1e-6)
+    assert report["novel_pfam_ood"]["n_families"] == 1
+    assert report["novel_pfam_ood"]["n_leaves"] == 2
+    assert report["long_proteins"]["n_families"] == 1
+    assert report["long_proteins"]["n_leaves"] == 2
+
+    fam_fasta = fasta_dir / "fam_in_dist.fasta"
+    assert fam_fasta.exists()
+    fasta_text = fam_fasta.read_text(encoding="utf-8")
+    assert ">A\n" in fasta_text and ">B\n" in fasta_text
+
+
+def test_engineering_pareto_zero_lock_violations_and_sub_only(tmp_path: Path) -> None:
+    model_cfg = OplmConfig(
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        vocab_size=33,
+        max_position_embeddings=128,
+        evo_enabled=True,
+        evo_prior_sub_rate=2.5,
+        evo_prior_indel_rate=1.5,
+    )
+    model = OplmForMaskedLM(model_cfg).eval()
+    tokenizer = get_tokenizer()
+
+    targets = [
+        EngineeringTarget(
+            target_id="enz_1",
+            sequence="MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV",
+            locked_positions=(2, 10, 11, 12, 25),
+            category="enzyme",
+        ),
+        EngineeringTarget(
+            target_id="ab_1",
+            sequence="EVQLVESGGGLVQPGGSLRLSCAASGFTFSSYAMSWVRQA",
+            locked_positions=(0, 1, 15, 16, 17, 30),
+            category="antibody",
+        ),
+    ]
+
+    report = run_engineering_pareto(
+        model,
+        tokenizer,
+        targets,
+        divergences=(0.10, 0.25),
+        samples_per_target=4,
+        out_dir=tmp_path / "eng_out",
+        seed=123,
+        device=torch.device("cpu"),
+    )
+
+    assert set(report["modes"].keys()) == {
+        "mode1b_autonomous",
+        "mode1a_sub_only",
+        "mode1a_locked",
+    }
+    assert report["modes"]["mode1a_locked"]["lock_violation_rate"] == 0.0
+    assert report["modes"]["mode1a_sub_only"]["total_indels"] == 0
+    assert report["modes"]["mode1b_autonomous"]["budget_mae"] >= 0.0
+    assert 0.0 <= report["modes"]["mode1a_sub_only"]["mean_pairwise_diversity"] <= 1.0
+
+    summary_path = tmp_path / "eng_out" / "pareto_summary.json"
+    assert summary_path.exists()
+    loaded = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert loaded["modes"]["mode1a_locked"]["lock_violation_rate"] == 0.0
+    assert loaded["modes"]["mode1a_sub_only"]["total_indels"] == 0
+    fasta_files = list((tmp_path / "eng_out" / "fastas").glob("*.fasta"))
+    assert len(fasta_files) == 6  # 3 modes x 2 divergences
+
+
+def test_build_tier2_eval_cmds_uses_flyloft_and_toolshed_images(tmp_path: Path) -> None:
+    ckpt = Path("/mnt/data/ckpt with spaces/model")
+    out_dir = Path("/mnt/data/eval out")
+    cmds = build_tier2_eval_cmds(ckpt, out_dir, cluster="coreweave-barcelona")
+
+    expected_keys = {
+        "simulate_trees",
+        "engineering_pareto",
+        "fold_esmfold",
+        "fold_boltz2",
+        "score_esmif",
+        "aggregate_summary",
+    }
+    assert set(cmds.keys()) == expected_keys
+    for key, argv in cmds.items():
+        assert argv[:5] == ["flyloft", "job", "submit", "--cluster", "coreweave-barcelona"], key
+        script = argv[-1]
+        assert "set -euo pipefail" in script, key
+        assert "tools/evo_eval" in script, key
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+    assert "esmfold2-fast@1.0.0" in cmds["fold_esmfold"]
+    assert "boltz-2@1.0.2" in cmds["fold_boltz2"]
+    assert "esm-if1@1.0.0" in cmds["score_esmif"]
+    assert "datascience@1.2.0" in cmds["aggregate_summary"]
+
+    cmds_boltz = build_tier2_eval_cmds(ckpt, out_dir, use_boltz2=True)
+    assert "boltz2" in cmds_boltz["score_esmif"][-1]
+    assert "boltz2" in cmds_boltz["aggregate_summary"][-1]
+
+    # Exercise aggregate_tier2_results on synthetic Tier-2 outputs.
+    (tmp_path / "trees_summary.json").write_text(
+        json.dumps({"overall": {"n_families": 2, "mean_conservation_jsd": 0.12}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "pareto_summary.json").write_text(
+        json.dumps({"modes": {"mode1a_locked": {"lock_violation_rate": 0.0}}}),
+        encoding="utf-8",
+    )
+    (tmp_path / "fold_metrics.json").write_text(
+        json.dumps({"mean_plddt": 82.5, "mean_tm_score": 0.84, "foldable_fraction": 0.78}),
+        encoding="utf-8",
+    )
+    (tmp_path / "esmif_metrics.json").write_text(
+        json.dumps({"mean_log_likelihood": -1.45, "recovery": 0.51}),
+        encoding="utf-8",
+    )
+    agg = aggregate_tier2_results(tmp_path)
+    assert agg["trees"]["overall"]["mean_conservation_jsd"] == pytest.approx(0.12)
+    assert agg["foldability"]["mean_plddt"] == pytest.approx(82.5)
+    assert agg["esmif"]["recovery"] == pytest.approx(0.51)
+    assert (tmp_path / "tier2_summary.json").exists()
+
+
+def test_tier2_cli_entrypoints(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    ckpt_dir = tmp_path / "ckpt"
+    model_cfg = OplmConfig(
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        vocab_size=33,
+        max_position_embeddings=128,
+        evo_enabled=True,
+    )
+    OplmForMaskedLM(model_cfg).save_pretrained(ckpt_dir)
+
+    families_path = tmp_path / "families.json"
+    families_path.write_text(
+        json.dumps(
+            [
+                {
+                    "family_id": "fam_cli",
+                    "root_seq": "MKTAYIAKQRQISFVK",
+                    "newick": "(A:0.05,B:0.05);",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    trees_out = tmp_path / "trees_out"
+    assert (
+        trees_main(
+            [
+                "--checkpoint",
+                str(ckpt_dir),
+                "--families-json",
+                str(families_path),
+                "--out-dir",
+                str(trees_out),
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )
+    assert (trees_out / "trees_summary.json").exists()
+
+    targets_path = tmp_path / "targets.json"
+    targets_path.write_text(
+        json.dumps(
+            [
+                {
+                    "target_id": "t1",
+                    "sequence": "MKTAYIAKQRQISFVK",
+                    "locked_positions": [0, 5],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    eng_out = tmp_path / "eng_out"
+    assert (
+        engineering_main(
+            [
+                "--checkpoint",
+                str(ckpt_dir),
+                "--targets-json",
+                str(targets_path),
+                "--out-dir",
+                str(eng_out),
+                "--divergences",
+                "0.05",
+                "--samples-per-target",
+                "2",
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )
+    assert (eng_out / "pareto_summary.json").exists()
+
+    capsys.readouterr()
+    assert (
+        cluster_main(
+            [
+                "plan",
+                "--checkpoint",
+                str(ckpt_dir),
+                "--out-dir",
+                str(tmp_path / "eval_out"),
+            ]
+        )
+        == 0
+    )
+    plan_payload = json.loads(capsys.readouterr().out)
+    assert "fold_esmfold" in plan_payload
+
+    assert cluster_main(["aggregate", "--out-dir", str(tmp_path / "agg_out")]) == 0
+    assert (tmp_path / "agg_out" / "tier2_summary.json").exists()
