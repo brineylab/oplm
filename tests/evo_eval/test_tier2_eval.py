@@ -17,6 +17,7 @@ from tools.evo_eval.engineering import EngineeringTarget, run_engineering_pareto
 from tools.evo_eval.engineering import main as engineering_main
 from tools.evo_eval.trees import (
     TreeNode,
+    _load_novel_pfam_ids,
     compute_indel_length_histogram,
     compute_site_conservation_jsd,
     evaluate_peint_trees,
@@ -304,6 +305,8 @@ def test_build_tier2_eval_cmds_uses_flyloft_and_toolshed_images(tmp_path: Path) 
     assert "boltz-2@1.0.2" in cmds["fold_boltz2"]
     assert "esm-if1@1.0.0" in cmds["score_esmif"]
     assert "datascience@1.2.0" in cmds["aggregate_summary"]
+    assert "--train-families-json" in cmds["simulate_trees"][-1]
+    assert "14k5_fam.json" in cmds["simulate_trees"][-1]
 
     cmds_boltz = build_tier2_eval_cmds(ckpt, out_dir, use_boltz2=True)
     assert "boltz2" in cmds_boltz["score_esmif"][-1]
@@ -425,7 +428,99 @@ def test_tier2_cli_entrypoints(tmp_path: Path, capsys: pytest.CaptureFixture[str
         == 0
     )
     plan_payload = json.loads(capsys.readouterr().out)
-    assert "fold_esmfold" in plan_payload
+    assert plan_payload["execution_order"] == [
+        ["simulate_trees", "engineering_pareto"],
+        ["fold_esmfold"],
+        ["score_esmif"],
+        ["aggregate_summary"],
+    ]
+    assert "fold_esmfold" in plan_payload["commands"]
+
+    assert (
+        cluster_main(
+            [
+                "plan",
+                "--checkpoint",
+                str(ckpt_dir),
+                "--out-dir",
+                str(tmp_path / "eval_out"),
+                "--use-boltz2",
+            ]
+        )
+        == 0
+    )
+    boltz_payload = json.loads(capsys.readouterr().out)
+    assert boltz_payload["execution_order"][1] == ["fold_boltz2"]
+
+    with pytest.raises(SystemExit):
+        cluster_main(
+            [
+                "plan",
+                "--checkpoint",
+                str(ckpt_dir),
+                "--out-dir",
+                str(tmp_path / "eval_out"),
+                "--execute",
+            ]
+        )
 
     assert cluster_main(["aggregate", "--out-dir", str(tmp_path / "agg_out")]) == 0
     assert (tmp_path / "agg_out" / "tier2_summary.json").exists()
+
+
+def test_load_novel_pfam_ids_formats_and_domain_mapping(tmp_path: Path) -> None:
+    assert _load_novel_pfam_ids(None) == set()
+    assert _load_novel_pfam_ids(tmp_path / "missing.json") == set()
+
+    # 1. list[str]
+    list_path = tmp_path / "list.json"
+    list_path.write_text(json.dumps(["fam_a", "fam_b"]), encoding="utf-8")
+    assert _load_novel_pfam_ids(list_path) == {"fam_a", "fam_b"}
+
+    # 2. dict with explicit novel_pfam_ids / ood_families / families list
+    for key in ("novel_pfam_ids", "ood_families", "families"):
+        dict_list_path = tmp_path / f"{key}.json"
+        dict_list_path.write_text(json.dumps({key: ["fam_x", "fam_y"]}), encoding="utf-8")
+        assert _load_novel_pfam_ids(dict_list_path) == {"fam_x", "fam_y"}
+
+    # 3. dict with strictly boolean values
+    bool_path = tmp_path / "bools.json"
+    bool_path.write_text(
+        json.dumps({"fam_1": True, "fam_2": False, "fam_3": True}),
+        encoding="utf-8",
+    )
+    assert _load_novel_pfam_ids(bool_path) == {"fam_1", "fam_3"}
+
+    # 4. dict mapping family_id -> list[str] | str (Pfam domain annotations)
+    domain_map_path = tmp_path / "pfam_domains.json"
+    domain_map_path.write_text(
+        json.dumps(
+            {
+                "train_fam": ["PF00001", "PF00002"],
+                "seen_domain_test_fam": ["PF00002", "PF99999"],
+                "novel_ood_fam_list": ["PF00099"],
+                "novel_ood_fam_str": "PF00100",
+                "empty_domain_fam": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Without train_families_json, domain-mapping JSON must fail loudly.
+    with pytest.raises(ValueError, match="train-families-json"):
+        _load_novel_pfam_ids(domain_map_path)
+
+    # With train_families_json (list or {"families": [...]}), compute disjoint OOD set.
+    train_list_path = tmp_path / "train_list.json"
+    train_list_path.write_text(json.dumps(["train_fam"]), encoding="utf-8")
+    assert _load_novel_pfam_ids(domain_map_path, train_families_json=train_list_path) == {
+        "novel_ood_fam_list",
+        "novel_ood_fam_str",
+    }
+
+    train_dict_path = tmp_path / "train_dict.json"
+    train_dict_path.write_text(json.dumps({"families": ["train_fam"]}), encoding="utf-8")
+    assert _load_novel_pfam_ids(domain_map_path, train_families_json=train_dict_path) == {
+        "novel_ood_fam_list",
+        "novel_ood_fam_str",
+    }
