@@ -845,10 +845,10 @@ def test_compact_pair_id_set_and_spilled_exclusion_strategies(
     pq.write_table(pa.table({"pair_id": excl_ids}), excl_dir / "shard-00000.parquet")
 
     pair_stage = tmp_path / "pair_stage"
-    (pair_stage / "b_000").mkdir(parents=True)
+    pair_stage.mkdir(parents=True)
     pq.write_table(
         pa.table({"pair_id": [excl_ids[5], "aaaaaaaaaaaaaaaa"]}),
-        pair_stage / "b_000" / "part-000000.parquet",
+        pair_stage / "b_00000.parquet",
     )
 
     # Strategy 1 (extracted_total * 4 <= total_exclude_rows): must NOT call from_parquet_dirs
@@ -1139,3 +1139,133 @@ def test_sigterm_cleans_up_screen_and_spilled_scratch_dirs(tmp_path: Path) -> No
             proc_cli.kill()
             proc_cli.wait(timeout=5.0)
     assert list(scratch_root.iterdir()) == []
+
+
+def test_spilled_pipeline_scratch_files_stay_bounded_across_many_flushes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holdout_dir = tmp_path / "holdouts"
+    _make_holdout_bundle(holdout_dir, include_bit3=True)
+    mmseqs_bin = tmp_path / "mmseqs"
+    mmseqs_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    # Build 20 MSAs each with 9 homologs (3 short, 3 medium, 3 deep) -> ~180+ pairs
+    msas: list[tuple[str, str, str]] = []
+    for m_idx in range(20):
+        q = _sample_protein(500 + m_idx, 90)
+        hs = [_mutate_positions(q, list(range(k, 85, 11)), shift=(k % 5) + 1) for k in range(3)]
+        hm = [_mutate_positions(q, list(range(k, 85, 3)), shift=(k % 5) + 1) for k in range(3)]
+        hd = [
+            _mutate_positions(q, [i for i in range(90) if (i + k) % 3 != 0], shift=(k % 5) + 1)
+            for k in range(3)
+        ]
+        a3m = "\n".join(
+            [f">fam_{m_idx}\n{q}"] + [f">h_{i}\n{s}" for i, s in enumerate(hs + hm + hd)]
+        )
+        msas.append((f"fam_{m_idx}", f"C_{m_idx}", a3m))
+
+    import tools.evo_data.pair_extractor as pe_mod
+
+    monkeypatch.setattr(
+        pe_mod,
+        "run_mmseqs_screen",
+        lambda *_args, **_kwargs: set(),
+    )
+    # Force multi-pass shard fan-out (max 3 writers open at once when num_shards > 3)
+    monkeypatch.setattr(pe_mod, "_MAX_OPEN_WRITERS", 3)
+
+    real_parquet_writer = pq.ParquetWriter
+    created_paths: list[Path] = []
+    write_calls_by_stage: dict[str, int] = {
+        "pair_stage": 0,
+        "c30_stage": 0,
+        "ep_stage": 0,
+        "bin_stage": 0,
+        "shard_stage": 0,
+    }
+    open_count = 0
+    peak_open = 0
+
+    class SpyParquetWriter:
+        def __init__(self, where: Any, schema: pa.Schema, **kwargs: Any) -> None:
+            nonlocal open_count, peak_open
+            path = Path(where)
+            created_paths.append(path)
+            self._path = path
+            self._inner = real_parquet_writer(where, schema, **kwargs)
+            self._closed = False
+            open_count += 1
+            peak_open = max(peak_open, open_count)
+
+        def write_table(self, table: pa.Table) -> None:
+            for stage in write_calls_by_stage:
+                if stage in self._path.parts:
+                    write_calls_by_stage[stage] += 1
+                    break
+            self._inner.write_table(table)
+
+        def close(self) -> None:
+            nonlocal open_count
+            if not self._closed:
+                self._closed = True
+                open_count -= 1
+                self._inner.close()
+
+    monkeypatch.setattr(pe_mod.pq, "ParquetWriter", SpyParquetWriter)
+
+    scratch_root = tmp_path / "scratch_tmp"
+    scratch_root.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch_root))
+
+    out_dir = tmp_path / "bounded_out"
+    summary = _run_spilled_pipeline(
+        msas,
+        source="uniref50",
+        holdout_dir=holdout_dir,
+        out_dir=out_dir,
+        exclude_pairs_dirs=[],
+        mmseqs_bin=mmseqs_bin,
+        align_backend="biopython",
+        max_proposals=16,
+        c30_cap=32,
+        pairs_per_shard=6,
+        workers=1,
+        seed=42,
+        screen_bit3=True,
+        spill_buckets=4,
+        spill_flush_rows=4,
+    )
+
+    total_rows = summary["write_summary"]["total_rows"]
+    assert total_rows >= 150
+    assert open_count == 0
+    assert (
+        peak_open <= 4
+    )  # pair_stage/c30_stage use spill_buckets=4; shard_stage <= _MAX_OPEN_WRITERS=3
+    assert list(scratch_root.iterdir()) == []
+
+    # Verify many flush cycles occurred yet scratch file counts stayed O(buckets) / O(shards)
+    by_stage: dict[str, set[Path]] = {k: set() for k in write_calls_by_stage}
+    for p in created_paths:
+        for stage in by_stage:
+            if stage in p.parts:
+                by_stage[stage].add(p)
+                break
+
+    assert write_calls_by_stage["pair_stage"] >= 30
+    assert write_calls_by_stage["c30_stage"] > len(by_stage["c30_stage"])
+    assert write_calls_by_stage["ep_stage"] > len(by_stage["ep_stage"])
+    assert write_calls_by_stage["bin_stage"] > len(by_stage["bin_stage"])
+
+    assert 1 <= len(by_stage["pair_stage"]) <= 4
+    assert 1 <= len(by_stage["c30_stage"]) <= 4
+    assert 1 <= len(by_stage["ep_stage"]) <= 4
+    assert 1 <= len(by_stage["bin_stage"]) <= 3
+    total_output_shards = sum(b["num_shards"] for b in summary["write_summary"]["bins"].values())
+    assert total_output_shards >= 10
+    assert len(by_stage["shard_stage"]) <= 2 * total_output_shards
+    # Ensure shard_stage used multi-pass coarse fan-out under _MAX_OPEN_WRITERS=3
+    assert any(p.name.startswith("g_") for p in by_stage["shard_stage"])
+    assert any(p.name.startswith("s_") for p in by_stage["shard_stage"])
+    for out_pq in sorted(out_dir.rglob("*.parquet")):
+        assert pq.read_table(out_pq).schema.equals(PAIR_SCHEMA)
