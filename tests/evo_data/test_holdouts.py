@@ -617,7 +617,7 @@ def test_cli_freeze_only_and_freeze_and_manifest(
             return {"hit_struct"}
         if tname == "bit2_uniref.fa":
             return {"hit_uniref"}
-        if tname in ("bit3_evo_val.fa", "bit3_evo_test.fa"):
+        if tname == "bit3_evo_all.fa":
             return set()  # verify reserved val/test IDs still get BIT_EVO_VALTEST
         return set()
 
@@ -670,8 +670,7 @@ def test_cli_freeze_only_and_freeze_and_manifest(
         "bit0_leaves95.fa": (0.70, 0.80, 0),
         "bit1_struct.fa": (0.30, 0.50, 1),
         "bit2_uniref.fa": (0.70, 0.80, 0),
-        "bit3_evo_val.fa": (0.30, 0.50, 1),
-        "bit3_evo_test.fa": (0.30, 0.50, 1),
+        "bit3_evo_all.fa": (0.30, 0.50, 1),
     }
     full_summary = json.loads((out_full / "holdouts" / "holdout_summary.json").read_text())
     assert full_summary["bit0_stats"]["linclust_used"] is True
@@ -700,3 +699,36 @@ def test_cli_freeze_only_and_freeze_and_manifest(
         assert flags_by_id[rid] == BIT_EVO_VALTEST
     for cid in set(train_ids) - {"hit_tr", "hit_struct", "hit_uniref"} - reserved:
         assert flags_by_id[cid] == 0
+
+
+def test_extract_structure_and_uniref_fastas_reads_manifest_parquet(tmp_path: Path) -> None:
+    struct_dir = tmp_path / "struct_manifest"
+    struct_dir.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "set": ["casp15_16", "cameo", "pdb40", "pdb40_256"],
+                "name": ["T1104", "7a73_A", "1abc_A", "1abc_A"],
+                "sequence": ["A" * 60, "C" * 60, "D" * 60, "D" * 60],
+            }
+        ),
+        struct_dir / "manifest.parquet",
+    )
+    uniref_root = tmp_path / "uniref"
+    uniref_root.mkdir()
+    pq.write_table(
+        pa.table({"sequence_id": ["e0"], "sequence": ["E" * 60]}),
+        uniref_root / "eval.parquet",
+    )
+    bit1_fa, bit2_fa, counts = extract_structure_and_uniref_fastas(
+        struct_dir, uniref_root, tmp_path / "out"
+    )
+    assert counts["casp15_16"] == 1
+    assert counts["cameo"] == 1
+    assert counts["pdb40"] == 1
+    assert counts["pdb40_256"] == 1
+    # Duplicate sequence from pdb40_256 subset is deduplicated in bit1_struct.fa
+    assert counts["bit1_total"] == 3
+    assert counts["bit2_total"] == 1
+    assert "D" * 60 in bit1_fa.read_text()
+    assert "E" * 60 in bit2_fa.read_text()
