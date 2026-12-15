@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import shlex
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -22,6 +25,7 @@ from tools.evo_data.cluster_jobs import (
     build_step0_cmd,
     build_trrosetta_pairs_cmd,
     find_missing_shards,
+    stage_trrosetta_zenodo,
 )
 from tools.evo_data.cluster_jobs import main as cluster_jobs_main
 
@@ -328,3 +332,150 @@ def test_remote_bash_scripts_pass_bash_syntax_check() -> None:
             check=False,
         )
         assert proc.returncode == 0, f"bash -n failed: {proc.stderr}\nScript:\n{script}"
+
+
+def test_gate1_manifest_10k_atomic_per_job_publish_and_no_overwrite(tmp_path: Path) -> None:
+    script_u30 = _remote_script(build_gate1_cmd(tmp_path, include_envdb=False))
+    script_full = _remote_script(build_gate1_cmd(tmp_path, include_envdb=True))
+    assert ".manifest_10k.u30" in script_u30
+    assert ".manifest_10k.full" in script_full
+    assert '--out-shard "$_tmp_manifest"' in script_u30
+    assert '--out-shard "$_tmp_manifest"' in script_full
+
+    # Extract only the manifest_10k conditional block and execute it with a stub python3.
+    def _manifest_block(script: str) -> str:
+        lines = script.splitlines()
+        start = next(i for i, ln in enumerate(lines) if "if [ ! -s " in ln)
+        end = next(i for i in range(start, len(lines)) if lines[i].strip() == "fi")
+        return "\n".join(lines[start : end + 1])
+
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    stub_py = stub_bin / "python3"
+    stub_py.write_text(
+        "#!/usr/bin/env bash\n"
+        'out=""\n'
+        "while [ $# -gt 0 ]; do\n"
+        '  if [ "$1" = "--out-shard" ]; then out="$2"; shift 2; else shift; fi\n'
+        "done\n"
+        'printf "%s" "${STUB_PAYLOAD:-first}" > "$out"\n',
+        encoding="utf-8",
+    )
+    stub_py.chmod(0o755)
+
+    gate1_dir = tmp_path / ".work" / "gate1"
+    gate1_dir.mkdir(parents=True)
+    manifest_10k = gate1_dir / "manifest_10k.parquet"
+
+    env_base = {"PATH": f"{stub_bin}:/usr/bin:/bin"}
+    proc1 = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _manifest_block(script_u30)],
+        env={**env_base, "STUB_PAYLOAD": "from-u30"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc1.returncode == 0, proc1.stderr
+    assert manifest_10k.read_text(encoding="utf-8") == "from-u30"
+    assert list(gate1_dir.glob(".manifest_10k.*")) == []
+
+    # Simulate concurrent race: remove `-s` guard and force full job to run its publish step
+    # while manifest_10k.parquet already exists; first-writer-wins must preserve "from-u30".
+    forced_full = _manifest_block(script_full).replace(
+        f"if [ ! -s {shlex.quote(str(manifest_10k))} ]; then",
+        "if true; then",
+    )
+    proc2 = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", forced_full],
+        env={**env_base, "STUB_PAYLOAD": "from-full"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    assert manifest_10k.read_text(encoding="utf-8") == "from-u30"
+    assert list(gate1_dir.glob(".manifest_10k.*")) == []
+
+
+def test_stage_trrosetta_zenodo_crash_safe_part_size_md5_and_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    archive_buf = io.BytesIO()
+    with tarfile.open(fileobj=archive_buf, mode="w:gz") as tf:
+        for rel, body in (
+            ("trrosetta/train/fam1.a3m", b">q\n" + b"A" * 60 + b"\n"),
+            ("trrosetta/test/test1.a3m", b">q\n" + b"C" * 60 + b"\n"),
+        ):
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(body)
+            tf.addfile(info, io.BytesIO(body))
+    archive_bytes = archive_buf.getvalue()
+    archive_md5 = hashlib.md5(archive_bytes).hexdigest()
+
+    meta_bytes = json.dumps(
+        {
+            "files": [
+                {
+                    "key": "trrosetta.tar.gz",
+                    "size": len(archive_bytes),
+                    "checksum": f"md5:{archive_md5}",
+                    "links": {"self": "https://zenodo.org/api/files/trrosetta.tar.gz"},
+                }
+            ]
+        }
+    ).encode("utf-8")
+
+    calls: list[tuple[str, float | None]] = []
+    serve_truncated = {"flag": True}
+
+    def _fake_urlopen(url: str, timeout: float | None = None) -> io.BytesIO:
+        calls.append((url, timeout))
+        if url.endswith("/records/23315010"):
+            return io.BytesIO(meta_bytes)
+        if serve_truncated["flag"]:
+            return io.BytesIO(archive_bytes[:10])
+        return io.BytesIO(archive_bytes)
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+
+    tr_dir = tmp_path / "trrosetta"
+    dl_dir = tr_dir / ".zenodo_download"
+    dl_dir.mkdir(parents=True)
+    # Pre-seed a stale non-empty corrupt cached file; must NOT be trusted.
+    stale_dest = dl_dir / "trrosetta.tar.gz"
+    stale_dest.write_bytes(b"corrupt-partial-cache")
+
+    # 1) Truncated download fails validation, leaves no .part files, and keeps stale dest untouched.
+    with pytest.raises(RuntimeError, match="failed size/checksum validation"):
+        stage_trrosetta_zenodo(tr_dir, timeout=45.0)
+    assert all(timeout == 45.0 for _, timeout in calls)
+    assert list(dl_dir.glob("*.part*")) == []
+    assert stale_dest.read_bytes() == b"corrupt-partial-cache"
+
+    # 2) Valid download replaces stale cache atomically and stages train/ + test/.
+    serve_truncated["flag"] = False
+    calls.clear()
+    stage_trrosetta_zenodo(tr_dir, timeout=30.0)
+    assert [url for url, _ in calls] == [
+        "https://zenodo.org/api/records/23315010",
+        "https://zenodo.org/api/files/trrosetta.tar.gz",
+    ]
+    assert all(timeout == 30.0 for _, timeout in calls)
+    assert list(dl_dir.glob("*.part*")) == []
+    assert stale_dest.read_bytes() == archive_bytes
+    assert (tr_dir / "train" / "fam1.a3m").is_file()
+    assert (tr_dir / "test" / "test1.a3m").is_file()
+
+    # 3) If train/test are missing but valid cached archive matches size+MD5, no re-download occurs.
+    (tr_dir / "test" / "test1.a3m").unlink()
+    (tr_dir / "test").rmdir()
+    calls.clear()
+    stage_trrosetta_zenodo(tr_dir, timeout=30.0)
+    assert [url for url, _ in calls] == ["https://zenodo.org/api/records/23315010"]
+    assert (tr_dir / "test" / "test1.a3m").is_file()
+
+    # 4) When train/test are already staged, zero network requests are made.
+    calls.clear()
+    stage_trrosetta_zenodo(tr_dir, timeout=30.0)
+    assert calls == []
