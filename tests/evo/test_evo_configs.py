@@ -166,6 +166,16 @@ def test_c3_batch_ramp_schedule() -> None:
     for stage in cfg.train.batch_schedule:
         assert stage["tokens_per_step"] % cfg.train.batch_tokens == 0
 
+    cooldown_start_step = cfg.train.warmup_steps + cfg.train.stable_steps
+    assert cooldown_start_step == 5_040
+    milestone_1_tokens = cooldown_start_step * cfg.train.tokens_per_step
+    milestone_2_tokens = milestone_1_tokens + 540 * 8_392_704
+    assert cfg.train.batch_schedule[0]["tokens"] == milestone_1_tokens == 21_149_614_080
+    assert cfg.train.batch_schedule[1]["tokens"] == milestone_2_tokens == 25_681_674_240
+    remaining_decay_steps = cfg.train.max_steps - cooldown_start_step - 540
+    assert remaining_decay_steps == 270
+    assert milestone_2_tokens + remaining_decay_steps * 16_785_408 == 30_213_734_400
+
 
 def test_gate2_mix_50b_sources() -> None:
     cfg = load_config(["--config", str(EVO_CONFIG_DIR / "170m_gate2_mix.yaml")])

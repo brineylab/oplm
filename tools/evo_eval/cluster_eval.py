@@ -52,8 +52,9 @@ def _flyloft_submit_cmd(
     return cmd
 
 
-def _wrap_script(*lines: str) -> str:
-    return "\n".join((_STAGING_GUARD, *lines)) + "\n"
+def _wrap_script(*lines: str, require_repo: bool = True) -> str:
+    prefix = _STAGING_GUARD if require_repo else "set -euo pipefail"
+    return "\n".join((prefix, *lines)) + "\n"
 
 
 def build_tier2_eval_cmds(
@@ -64,6 +65,7 @@ def build_tier2_eval_cmds(
     zenodo_dir: Path | None = None,
     targets_json: Path | None = None,
     use_boltz2: bool = False,
+    train_image: str | None = None,
 ) -> dict[str, list[str]]:
     """Build dry-run ``flyloft job submit`` commands for Tier-2 offline evaluation.
 
@@ -78,6 +80,8 @@ def build_tier2_eval_cmds(
         use_boltz2: If ``True``, configure downstream ``score_esmif`` and
             ``aggregate_summary`` steps to consume ``fold_boltz2`` outputs
             instead of ``fold_esmfold``.
+        train_image: Optional container image forwarded to ``simulate_trees`` and
+            ``engineering_pareto``.
 
     Returns:
         Mapping of stage name (``simulate_trees``, ``engineering_pareto``,
@@ -138,17 +142,20 @@ def build_tier2_eval_cmds(
         f"mkdir -p {q_esmfold_dir}",
         f"esmfold2-fast --fasta-dir {q_trees_fastas} --fasta-dir {q_eng_fastas} "
         f"--out-dir {q_esmfold_dir} --metrics-json {q_esmfold_metrics}",
+        require_repo=False,
     )
 
     fold_boltz2_script = _wrap_script(
         f"mkdir -p {q_boltz2_dir}",
         f"boltz-2 --fasta-dir {q_trees_fastas} --fasta-dir {q_eng_fastas} "
         f"--out-dir {q_boltz2_dir} --metrics-json {q_boltz2_metrics}",
+        require_repo=False,
     )
 
     score_esmif_script = _wrap_script(
         f"mkdir -p {q_out}",
         f"esm-if1 --pdb-dir {q_active_fold_dir} --out-json {q_esmif_out}",
+        require_repo=False,
     )
 
     aggregate_summary_script = _wrap_script(
@@ -164,12 +171,14 @@ def build_tier2_eval_cmds(
             cluster=cluster,
             job_name="oplm-evo-simulate-trees",
             script=simulate_trees_script,
+            image=train_image,
             gpus=1,
         ),
         "engineering_pareto": _flyloft_submit_cmd(
             cluster=cluster,
             job_name="oplm-evo-engineering-pareto",
             script=engineering_pareto_script,
+            image=train_image,
             gpus=1,
         ),
         "fold_esmfold": _flyloft_submit_cmd(
@@ -288,6 +297,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument("--zenodo-dir", type=Path, default=None)
     plan_parser.add_argument("--targets-json", type=Path, default=None)
     plan_parser.add_argument("--use-boltz2", action="store_true")
+    plan_parser.add_argument(
+        "--train-image",
+        type=str,
+        default=None,
+        help="Optional container image for simulate_trees and engineering_pareto stages.",
+    )
 
     agg_parser = subparsers.add_parser("aggregate", help="Merge Tier-2 metrics into summary JSON.")
     agg_parser.add_argument("--out-dir", type=Path, required=True)
@@ -319,6 +334,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         zenodo_dir=args.zenodo_dir,
         targets_json=args.targets_json,
         use_boltz2=args.use_boltz2,
+        train_image=args.train_image,
     )
     fold_stage = "fold_boltz2" if args.use_boltz2 else "fold_esmfold"
     plan_output = {

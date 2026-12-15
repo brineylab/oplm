@@ -368,6 +368,49 @@ def compute_indel_length_histogram(
     return hist
 
 
+def _align_leaves_to_root(root_seq: str, leaves: Sequence[str]) -> list[str]:
+    """Project simulated leaves onto ``root_seq``'s exact ungapped residue columns."""
+    aligned: list[str] = []
+    for leaf in leaves:
+        cols = list(root_seq)
+        subs, dels, _ = extract_variant_edits(root_seq, leaf)
+        for pos_wt, _, mut_aa in subs:
+            cols[pos_wt] = mut_aa
+        for pos_wt, deleted_seq in dels:
+            for offset in range(len(deleted_seq)):
+                cols[pos_wt + offset] = "-"
+        aligned.append("".join(cols))
+    return aligned
+
+
+def _project_real_msa_to_root(root_seq: str, real_msa: Sequence[str]) -> list[str]:
+    """Project ``real_msa`` onto ``root_seq``'s ungapped columns when gapped."""
+    root_len = len(root_seq)
+    if all(len(row) == root_len for row in real_msa):
+        return [str(row) for row in real_msa]
+
+    root_upper = root_seq.upper()
+    keep_cols: list[int] | None = None
+    for row in real_msa:
+        if row.replace("-", "").replace(".", "").upper() == root_upper:
+            keep_cols = [idx for idx, ch in enumerate(row) if ch not in ("-", ".")]
+            break
+
+    if keep_cols is None:
+        first_cols = [idx for idx, ch in enumerate(real_msa[0]) if ch not in ("-", ".")]
+        if len(first_cols) == root_len:
+            keep_cols = first_cols
+
+    if keep_cols is not None:
+        return [
+            "".join("-" if idx >= len(row) else row[idx] for idx in keep_cols) for row in real_msa
+        ]
+
+    return _align_leaves_to_root(
+        root_seq, [row.replace("-", "").replace(".", "") for row in real_msa]
+    )
+
+
 def _summarize_family_slice(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
     hist = _empty_indel_histogram()
     total_leaves = 0
@@ -430,7 +473,12 @@ def evaluate_peint_trees(
         tree = parse_newick(newick_str)
         leaves = simulate_tree_leaves(root_seq, tree, evolve_fn)
         indel_hist = compute_indel_length_histogram(root_seq, leaves)
-        jsd = compute_site_conservation_jsd(real_msa, list(leaves.values())) if real_msa else None
+        if real_msa:
+            aligned_real = _project_real_msa_to_root(root_seq, real_msa)
+            aligned_sim = _align_leaves_to_root(root_seq, list(leaves.values()))
+            jsd = compute_site_conservation_jsd(aligned_real, aligned_sim)
+        else:
+            jsd = None
 
         fasta_path: Path | None = None
         if fasta_out_dir is not None:

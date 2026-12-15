@@ -44,8 +44,8 @@ train:
   tokens_per_step: 4196352
   batch_tokens: 65568
   batch_schedule:
-    - {tokens: 21000000000, tokens_per_step: 8392704}
-    - {tokens: 25500000000, tokens_per_step: 16785408}
+    - {tokens: 21149614080, tokens_per_step: 8392704}
+    - {tokens: 25681674240, tokens_per_step: 16785408}
   scheduler: wsd_linear
   max_steps: 5850
   warmup_steps: 360

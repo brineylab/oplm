@@ -228,18 +228,7 @@ class OplmPreTrainedModel(PreTrainedModel):
             ):
                 nn.init.zeros_(module.evo_lock_embed)
         elif isinstance(module, EvoCTMCHead):
-            if not module._aa_token_ids.is_meta:
-                with torch.no_grad():
-                    device = module._aa_token_ids.device
-                    module._aa_token_ids.copy_(
-                        torch.tensor(module.aa_token_ids, dtype=torch.long, device=device)
-                    )
-                    token_to_aa = torch.full(
-                        (module._token_to_aa_idx.numel(),), -1, dtype=torch.long, device=device
-                    )
-                    for idx, tid in enumerate(module.aa_token_ids):
-                        token_to_aa[tid] = idx
-                    module._token_to_aa_idx.copy_(token_to_aa)
+            module._ensure_tables(module._aa_token_ids.device)
         elif isinstance(module, nn.ParameterList):
             init_const = getattr(module, "_init_const", None)
             if init_const is not None:

@@ -168,6 +168,7 @@ def test_evolve_config_validation_and_zero_time_noop() -> None:
         n_del=0,
         n_steps=0,
         locked_positions=(2, 5),
+        sub_aa_counts=(0,) * len(EVO_AA_ORDER),
     )
     assert len(stub.history) == 0
 
@@ -588,3 +589,47 @@ def test_score_variants_ctmc_batching_caching_and_validation() -> None:
 
     # Verify EVO_AA_TO_INDEX sanity
     assert len(EVO_AA_TO_INDEX) == 20
+
+
+def test_evolve_result_sub_aa_counts_matches_sampled_substitutions() -> None:
+    class _FixedTargetSubStub(_StubEvoModel):
+        def __init__(self, target_aa: str) -> None:
+            super().__init__(sub_rate=2.0, del_rate=0.0, ins_rate=0.0)
+            self._target_idx = EVO_AA_TO_INDEX[target_aa]
+
+        def __call__(self, input_ids: torch.Tensor, attention_mask=None, **kwargs: Any) -> Any:
+            out = super().__call__(input_ids, attention_mask, **kwargs)
+            assert out.evo_rates is not None
+            bsz, seq_len, n_aa = out.evo_rates.sub_log_probs.shape
+            lp = torch.full((bsz, seq_len, n_aa), float("-inf"))
+            lp[..., self._target_idx] = 0.0
+            out.evo_rates.sub_log_probs = lp
+            return out
+
+    tok = get_tokenizer()
+    target_aa = "W"
+    stub = _FixedTargetSubStub(target_aa)
+    res = evolve_sequence(
+        stub,  # type: ignore[arg-type]
+        tok,
+        "AAAAAAAAAAAA",  # no 'W' initially, so every sub writes 'W'
+        EvolveConfig(target_t=0.5, dt_max=0.05, seed=7),
+    )
+    assert len(res.sub_aa_counts) == len(EVO_AA_ORDER)
+    assert sum(res.sub_aa_counts) == res.n_sub
+    assert res.n_sub > 0
+    w_idx = EVO_AA_TO_INDEX[target_aa]
+    assert res.sub_aa_counts[w_idx] == res.n_sub
+    assert all(cnt == 0 for idx, cnt in enumerate(res.sub_aa_counts) if idx != w_idx)
+
+    # Also check general model evolution keeps sum(sub_aa_counts) == n_sub across indels.
+    general_stub = _StubEvoModel(sub_rate=1.5, del_rate=0.3, ins_rate=0.3)
+    res_gen = evolve_sequence(
+        general_stub,  # type: ignore[arg-type]
+        tok,
+        "MKTAYIAKQRQISFVKSHFSRQ",
+        EvolveConfig(target_t=0.4, dt_max=0.05, seed=19),
+    )
+    assert len(res_gen.sub_aa_counts) == len(EVO_AA_ORDER)
+    assert sum(res_gen.sub_aa_counts) == res_gen.n_sub
+    assert all(isinstance(c, int) and c >= 0 for c in res_gen.sub_aa_counts)

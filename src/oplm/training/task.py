@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
     from oplm.config import DistillConfig, OplmConfig
     from oplm.training.contact_distill import AuxContactManager
+    from oplm.training.optim import PowerScheduleState
 
 __all__ = ["DistillMLMTask", "MLMTask", "StepResult", "TrainTask"]
 
@@ -222,6 +223,7 @@ class DistillMLMTask(MLMTask):
         accelerator: Accelerator,
         cfg: OplmConfig,
         total_steps: int,
+        power_state: PowerScheduleState | None = None,
     ) -> None:
         """Instantiate and broadcast the discarded 2D contact head when ``contact_weight > 0``."""
         if not self.has_contact_distill:
@@ -238,7 +240,13 @@ class DistillMLMTask(MLMTask):
             self._hidden_layers = tuple(range(effective_depth - k, effective_depth))
         else:
             self._hidden_layers = None
-        self._aux = AuxContactManager(head, self._distill, cfg.train, total_steps)
+        self._aux = AuxContactManager(
+            head,
+            self._distill,
+            cfg.train,
+            total_steps,
+            power_state=power_state,
+        )
         self._aux.broadcast_weights()
 
     def sync_aux_schedule(self, global_step: int, *, fresh_start: bool) -> None:

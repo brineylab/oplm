@@ -1057,3 +1057,120 @@ def test_proteingym_indels_edge_cases_sharding_and_evaluator_wiring(
     assert "eval/bridge/ck_consistency_jsd" in ev_out
     assert "eval/indels/spearman" in ev_out and math.isfinite(ev_out["eval/indels/spearman"])
     assert "eval/subs/spearman" in ev_out and math.isfinite(ev_out["eval/subs/spearman"])
+
+
+def test_evo_bridge_load_pair_rows_filters_invalid_distance_t_and_ck_skips_gotoh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _load_pair_rows skips null/NaN/inf/negative distance_t and CK skips Gotoh."""
+    from accelerate import Accelerator
+
+    import oplm.evo.vep as vep_mod
+    from oplm.eval.tasks.evo_bridge import _load_pair_rows
+
+    shard = tmp_path / "mixed_pairs.parquet"
+    _write_pair_shard(
+        shard,
+        [
+            {
+                "pair_id": "ok_zero",
+                "seq_a": "LAGVSERTID",
+                "seq_b": "LAGWSERTID",
+                "cigar": "3=1X6=",
+                "distance_t": 0.0,
+                "source": "trrosetta",
+                "family_id": "f0",
+                "c30_cluster_id": "c0",
+                "db_source": "trrosetta",
+            },
+            {
+                "pair_id": "bad_none",
+                "seq_a": "LAGVSERTID",
+                "seq_b": "LAGWSERTID",
+                "cigar": "3=1X6=",
+                "distance_t": None,
+                "source": "trrosetta",
+                "family_id": "f1",
+                "c30_cluster_id": "c1",
+                "db_source": "trrosetta",
+            },
+            {
+                "pair_id": "bad_nan",
+                "seq_a": "LAGVSERTID",
+                "seq_b": "LAGWSERTID",
+                "cigar": "3=1X6=",
+                "distance_t": float("nan"),
+                "source": "trrosetta",
+                "family_id": "f2",
+                "c30_cluster_id": "c2",
+                "db_source": "trrosetta",
+            },
+            {
+                "pair_id": "bad_pos_inf",
+                "seq_a": "LAGVSERTID",
+                "seq_b": "LAGWSERTID",
+                "cigar": "3=1X6=",
+                "distance_t": float("inf"),
+                "source": "trrosetta",
+                "family_id": "f3",
+                "c30_cluster_id": "c3",
+                "db_source": "trrosetta",
+            },
+            {
+                "pair_id": "bad_neg_inf",
+                "seq_a": "LAGVSERTID",
+                "seq_b": "LAGWSERTID",
+                "cigar": "3=1X6=",
+                "distance_t": float("-inf"),
+                "source": "trrosetta",
+                "family_id": "f4",
+                "c30_cluster_id": "c4",
+                "db_source": "trrosetta",
+            },
+            {
+                "pair_id": "bad_neg",
+                "seq_a": "LAGVSERTID",
+                "seq_b": "LAGWSERTID",
+                "cigar": "3=1X6=",
+                "distance_t": -0.25,
+                "source": "trrosetta",
+                "family_id": "f5",
+                "c30_cluster_id": "c5",
+                "db_source": "trrosetta",
+            },
+            {
+                "pair_id": "ok_pos",
+                "seq_a": "PKQNFYMHWC",
+                "seq_b": "PKQNFYAHWC",
+                "cigar": "6=1X3=",
+                "distance_t": 0.5,
+                "source": "trrosetta",
+                "family_id": "f6",
+                "c30_cluster_id": "c6",
+                "db_source": "trrosetta",
+            },
+        ],
+    )
+    loaded = _load_pair_rows(shard, max_pairs=None, seed=42)
+    assert len(loaded) == 2
+    assert loaded[0][3] == pytest.approx(0.0)
+    assert loaded[1][3] == pytest.approx(0.5)
+
+    def _forbid_gotoh(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("extract_variant_edits must not run during evo_bridge CK rollout")
+
+    monkeypatch.setattr(vep_mod, "extract_variant_edits", _forbid_gotoh)
+
+    task_cls = get_eval_task_class("evo_bridge")
+    cfg = _make_run_cfg(max_position_embeddings=64)
+    model = _make_evo_model(evo_enabled=True, max_position_embeddings=64)
+    entry = EvalDatasetEntry(
+        name="evo_no_gotoh",
+        path=str(shard),
+        type="evo_bridge",
+        schedule=ScheduleSpec("steps", 1),
+        extra={"seed": 42, "batch_size": 2, "ck_num_sequences": 2},
+    )
+    res = task_cls(entry, cfg).evaluate(model, Accelerator(cpu=True))
+    assert math.isfinite(res["ck_consistency_jsd"])
+    assert math.isfinite(res["ck_rate_error"])

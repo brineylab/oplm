@@ -12,7 +12,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from oplm.training.optim import get_schedule_fn
+from oplm.training.optim import PowerScheduleState, get_schedule_fn
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -713,6 +713,8 @@ class AuxContactManager:
         distill_cfg: DistillConfig,
         train_cfg: TrainConfig,
         total_steps: int,
+        *,
+        power_state: PowerScheduleState | None = None,
     ) -> None:
         self.head = head
         self.head_type = distill_cfg.contact_head
@@ -726,6 +728,9 @@ class AuxContactManager:
             total_steps=total_steps,
             min_ratio=min_ratio,
             stable_steps=train_cfg.stable_steps,
+            wsd_power_alpha=train_cfg.wsd_power_alpha,
+            wsd_power_tokens=train_cfg.wsd_power_tokens,
+            power_state=power_state,
         )
         self.aux_start_step: int = 0
         self.optimizer = torch.optim.AdamW(

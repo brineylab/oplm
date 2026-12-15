@@ -6,8 +6,8 @@ under `src/oplm/eval/`. For every `data.eval` key and default, see
 [config.md](config.md), *Eval datasets*. For how the eval data was built, see
 [data.md](data.md), *Evaluation data*.
 
-Evaluation is training-integrated only. There is no standalone `oplm eval` command (see
-`oplm --help`).
+Evaluations run in-loop during training and offline on saved checkpoints via
+[`oplm eval`](#offline-evaluation) (`oplm eval --help`).
 
 ## Tasks and metrics
 

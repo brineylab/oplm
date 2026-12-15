@@ -155,7 +155,6 @@ def compute_evo_bregman_loss(
         pos_del_seq = del_rate.new_zeros((num_seqs,))
         shift_del_seq = del_rate.new_zeros((num_seqs,))
 
-    obs_ins_count = 0
     if ins_idx.numel() > 0:
         ins_seqs = flat_seq_idx[ins_idx]
         ins_counts = batch["ins_counts"].to(device=device, dtype=torch.float32).reshape(-1)
@@ -166,10 +165,11 @@ def compute_evo_bregman_loss(
         pos_ins_seq = ins_rate.new_zeros((num_seqs,)).index_add(0, ins_seqs, term_ins)
         shift_ins = ins_counts * (torch.log(ins_counts.clamp(min=1.0)) - 1.0)
         shift_ins_seq = ins_rate.new_zeros((num_seqs,)).index_add(0, ins_seqs, shift_ins)
-        obs_ins_count = int(ins_counts.sum().detach().item())
+        obs_ins_count_t = ins_counts.sum().detach()
     else:
         pos_ins_seq = ins_rate.new_zeros((num_seqs,))
         shift_ins_seq = ins_rate.new_zeros((num_seqs,))
+        obs_ins_count_t = ins_rate.new_zeros(())
 
     inv_len = 1.0 / seq_lengths
     loss_sub_seq = (int_sub_seq + pos_sub_seq) * inv_len
@@ -184,37 +184,75 @@ def compute_evo_bregman_loss(
     loss = loss_seq.mean() + zero_sub_lp + zero_ins_lp + zero_rates
 
     loss_seq_det = loss_seq.detach()
-    metrics: dict[str, float] = {
-        "loss_sub": float(loss_sub_seq.detach().mean().item()),
-        "loss_del": float(loss_del_seq.detach().mean().item()),
-        "loss_ins": float(loss_ins_seq.detach().mean().item()),
-    }
-    if seq_distance_t is not None and seq_distance_t.numel() == num_seqs:
+    shift_seq = (shift_sub_seq + shift_del_seq + shift_ins_seq).detach() * inv_len
+    total_del_rate_t = torch.where(res_pos, flat_del_rate, 0.0).sum().detach()
+    total_ins_rate_t = torch.where(slot_pos, flat_ins_rate, 0.0).sum().detach()
+    pred_events_t = (int_sub_seq.sum() + int_del_seq.sum() + int_ins_seq.sum()).detach()
+
+    # Pack all detached diagnostic scalars (plus loss) into one host transfer per micro-batch.
+    scalars: list[torch.Tensor] = [
+        loss.detach(),
+        loss_sub_seq.detach().mean(),
+        loss_del_seq.detach().mean(),
+        loss_ins_seq.detach().mean(),
+        (loss_seq_det + shift_seq).mean(),
+        total_del_rate_t,
+        total_ins_rate_t,
+        pred_events_t,
+        obs_ins_count_t,
+    ]
+    has_dist = seq_distance_t is not None and seq_distance_t.numel() == num_seqs
+    if has_dist:
+        assert seq_distance_t is not None
         short_mask = seq_distance_t <= _SHORT_MAX_T
         medium_mask = (seq_distance_t > _SHORT_MAX_T) & (seq_distance_t <= _MEDIUM_MAX_T)
         deep_mask = seq_distance_t > _MEDIUM_MAX_T
-        if bool(short_mask.any()):
-            metrics["loss_short"] = float(loss_seq_det[short_mask].mean().item())
-        if bool(medium_mask.any()):
-            metrics["loss_medium"] = float(loss_seq_det[medium_mask].mean().item())
-        if bool(deep_mask.any()):
-            metrics["loss_deep"] = float(loss_seq_det[deep_mask].mean().item())
+        scalars.extend(
+            (
+                torch.where(short_mask, loss_seq_det, 0.0).sum(),
+                short_mask.to(dtype=torch.float32).sum(),
+                torch.where(medium_mask, loss_seq_det, 0.0).sum(),
+                medium_mask.to(dtype=torch.float32).sum(),
+                torch.where(deep_mask, loss_seq_det, 0.0).sum(),
+                deep_mask.to(dtype=torch.float32).sum(),
+            )
+        )
 
-    total_del_rate = (
-        float(flat_del_rate[res_pos].sum().detach().item()) if bool(res_pos.any()) else 0.0
-    )
-    total_ins_rate = (
-        float(flat_ins_rate[slot_pos].sum().detach().item()) if bool(slot_pos.any()) else 0.0
-    )
+    values = [float(v) for v in torch.stack(scalars).tolist()]
+    (
+        loss_val,
+        loss_sub_val,
+        loss_del_val,
+        loss_ins_val,
+        bregman_shifted_val,
+        total_del_rate,
+        total_ins_rate,
+        pred_events,
+        obs_ins_count,
+    ) = values[:9]
+
+    metrics: dict[str, float] = {
+        "loss": loss_val,
+        "loss_sub": loss_sub_val,
+        "loss_del": loss_del_val,
+        "loss_ins": loss_ins_val,
+    }
+    if has_dist:
+        short_sum, short_count, medium_sum, medium_count, deep_sum, deep_count = values[9:]
+        if short_count > 0.0:
+            metrics["loss_short"] = short_sum / short_count
+        if medium_count > 0.0:
+            metrics["loss_medium"] = medium_sum / medium_count
+        if deep_count > 0.0:
+            metrics["loss_deep"] = deep_sum / deep_count
+
     if total_del_rate > 0.0:
         metrics["ins_del_ratio"] = total_ins_rate / total_del_rate
 
-    pred_events = float((int_sub_seq.sum() + int_del_seq.sum() + int_ins_seq.sum()).detach().item())
-    obs_events = float(sub_idx.numel() + del_idx.numel() + obs_ins_count)
+    obs_events = float(sub_idx.numel() + del_idx.numel() + int(obs_ins_count))
     if obs_events > 0.0:
         metrics["rate_calibration_ratio"] = pred_events / obs_events
 
-    shift_seq = (shift_sub_seq + shift_del_seq + shift_ins_seq).detach() * inv_len
-    metrics["bregman_shifted"] = float((loss_seq_det + shift_seq).mean().item())
+    metrics["bregman_shifted"] = bregman_shifted_val
 
     return EvoLossBreakdown(loss=loss, metrics=metrics)
