@@ -55,11 +55,18 @@ __all__ = [
 ]
 
 # Parameter-name suffixes that identify μP readouts (width-independent LR, ×1):
-# the untied LM decoder and the fine-tuning classifier heads. Their `.bias`
-# counterparts are 1-D and already covered by the ndim guard in
+# the untied LM decoder, fine-tuning classifier heads, and EvoCTMCHead readouts.
+# Their `.bias` counterparts are 1-D and already covered by the ndim guard in
 # `mup_lr_multiplier`. Mirrors the `_is_readout` flags consumed by width-aware
 # init (Phase 2), which dispatch by module flag since init gets no name.
-_READOUT_WEIGHT_SUFFIXES = ("lm_head.decoder.weight", "classifier.weight")
+_READOUT_WEIGHT_SUFFIXES = (
+    "lm_head.decoder.weight",
+    "classifier.weight",
+    "evo_head.ins_decoder.weight",
+    "evo_head.sub_rate_proj.weight",
+    "evo_head.del_rate_proj.weight",
+    "evo_head.ins_rate_proj.weight",
+)
 
 
 # ----------------------------------------------------------------------------
