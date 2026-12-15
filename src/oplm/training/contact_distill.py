@@ -763,10 +763,14 @@ class AuxContactManager:
     def current_lr(self) -> float:
         return float(self.optimizer.param_groups[0]["lr"])
 
-    def _apply_lr(self, step: int) -> None:
+    def apply_lr_for_step(self, step: int) -> None:
+        """Set each auxiliary optimizer parameter group's LR for ``step``."""
         lr = self.lr_for_step(step)
         for group in self.optimizer.param_groups:
             group["lr"] = lr
+
+    def _apply_lr(self, step: int) -> None:
+        self.apply_lr_for_step(step)
 
     def sync_schedule(self, global_step: int, *, fresh_start: bool) -> None:
         """Align the auxiliary LR schedule after init, resume, or branch_from."""
