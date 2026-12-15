@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import shlex
+import shutil
+import tarfile
+import urllib.request
+import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -101,6 +107,148 @@ def _validate_shard_ids(shard_ids: Sequence[int], *, require_ordered: bool) -> l
     return validated
 
 
+def _is_valid_cached_file(
+    path: Path,
+    *,
+    expected_size: int | None = None,
+    checksum: str | None = None,
+) -> bool:
+    """Return True if ``path`` exists, is non-empty, and matches ``expected_size``/``checksum``."""
+    if not path.is_file():
+        return False
+    actual_size = path.stat().st_size
+    if actual_size == 0:
+        return False
+    if expected_size is not None and actual_size != int(expected_size):
+        return False
+    if checksum is not None and ":" in checksum:
+        alg, expected_digest = checksum.split(":", 1)
+        alg_norm = alg.strip().lower()
+        expected_norm = expected_digest.strip().lower()
+        hasher = hashlib.new(alg_norm)
+        with path.open("rb") as fh:
+            while chunk := fh.read(1024 * 1024):
+                hasher.update(chunk)
+        if hasher.hexdigest().lower() != expected_norm:
+            return False
+    return True
+
+
+def _has_staged_a3ms(directory: Path) -> bool:
+    """Return True if ``directory`` exists and contains at least one ``.a3m`` or ``.a3m.gz``."""
+    if not directory.is_dir():
+        return False
+    return any(directory.rglob("*.a3m")) or any(directory.rglob("*.a3m.gz"))
+
+
+def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> None:
+    """Safely extract a ``.tar*`` or ``.zip`` archive into ``dest_dir``."""
+    name = archive_path.name
+    if name.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")):
+        with tarfile.open(archive_path, "r:*") as tf:
+            try:
+                tf.extractall(dest_dir, filter="data")
+            except TypeError:
+                tf.extractall(dest_dir)
+    elif name.endswith(".zip"):
+        with zipfile.ZipFile(archive_path) as zf:
+            dest_resolved = dest_dir.resolve()
+            for member in zf.infolist():
+                member_path = Path(member.filename)
+                if member_path.is_absolute() or ".." in member_path.parts:
+                    raise ValueError(f"Unsafe zip member path: {member.filename!r}")
+                target = (dest_dir / member_path).resolve()
+                if target != dest_resolved and dest_resolved not in target.parents:
+                    raise ValueError(f"Zip path traversal detected: {member.filename!r}")
+            zf.extractall(dest_dir)
+
+
+def stage_trrosetta_zenodo(
+    trrosetta_dir: Path,
+    *,
+    record_id: str = TRROSETTA_ZENODO_RECORD,
+    timeout: float = 60.0,
+) -> None:
+    """Download and stage TrRosetta Zenodo ``train/`` and ``test/`` A3Ms crash-safely.
+
+    Downloads into per-PID ``.part`` temporary files with explicit socket timeouts,
+    verifies ``size`` and ``checksum`` (when provided by Zenodo) before atomically
+    renaming into ``.zenodo_download/``, extracts archives safely, and ensures both
+    ``trrosetta_dir/train`` and ``trrosetta_dir/test`` contain A3M files.
+
+    Args:
+        trrosetta_dir: Target root directory for TrRosetta ``train/`` and ``test/``.
+        record_id: Zenodo record identifier (default ``23315010``).
+        timeout: Per-request socket timeout in seconds for ``urllib.request.urlopen``.
+
+    Raises:
+        RuntimeError: If a downloaded file fails size/checksum validation or required
+            ``train/`` / ``test/`` A3M trees are missing after extraction.
+    """
+    if timeout <= 0:
+        raise ValueError(f"timeout must be > 0, got {timeout!r}")
+
+    if _has_staged_a3ms(trrosetta_dir / "test") and _has_staged_a3ms(trrosetta_dir / "train"):
+        return
+
+    trrosetta_dir.mkdir(parents=True, exist_ok=True)
+    dl_dir = trrosetta_dir / ".zenodo_download"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+
+    record_url = f"https://zenodo.org/api/records/{record_id}"
+    with urllib.request.urlopen(record_url, timeout=timeout) as resp:
+        meta = json.loads(resp.read().decode("utf-8"))
+
+    for entry in meta.get("files", []):
+        key = str(entry["key"])
+        if Path(key).name != key or key in {".", ".."}:
+            raise ValueError(f"Unsafe Zenodo filename: {key!r}")
+        url = str(entry["links"]["self"])
+        raw_size = entry.get("size")
+        expected_size = int(raw_size) if raw_size is not None else None
+        raw_checksum = entry.get("checksum")
+        checksum = str(raw_checksum) if raw_checksum is not None else None
+
+        dest = dl_dir / key
+        if not _is_valid_cached_file(dest, expected_size=expected_size, checksum=checksum):
+            part_path = dest.with_name(f"{dest.name}.part.{os.getpid()}")
+            try:
+                with (
+                    urllib.request.urlopen(url, timeout=timeout) as src,
+                    part_path.open("wb") as dst,
+                ):
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+                if not _is_valid_cached_file(
+                    part_path,
+                    expected_size=expected_size,
+                    checksum=checksum,
+                ):
+                    raise RuntimeError(
+                        f"Downloaded Zenodo file {key!r} failed size/checksum validation "
+                        f"(expected size={expected_size!r}, checksum={checksum!r})"
+                    )
+                part_path.replace(dest)
+            except BaseException:
+                part_path.unlink(missing_ok=True)
+                raise
+
+        _safe_extract_archive(dest, trrosetta_dir)
+
+    if not (trrosetta_dir / "test").is_dir() or not (trrosetta_dir / "train").is_dir():
+        for sub in sorted(trrosetta_dir.iterdir()):
+            if sub.is_dir() and (sub / "test").is_dir() and (sub / "train").is_dir():
+                for part in ("train", "test"):
+                    target = trrosetta_dir / part
+                    if not target.exists():
+                        shutil.move(str(sub / part), str(target))
+                break
+
+    if not _has_staged_a3ms(trrosetta_dir / "test"):
+        raise RuntimeError(f"Missing TrRosetta test A3Ms under {trrosetta_dir / 'test'}")
+    if not _has_staged_a3ms(trrosetta_dir / "train"):
+        raise RuntimeError(f"Missing TrRosetta train A3Ms under {trrosetta_dir / 'train'}")
+
+
 def build_step0_cmd(
     corpus_dir: Path,
     trrosetta_dir: Path,
@@ -140,42 +288,13 @@ def build_step0_cmd(
             f"[ -z \"$(find {q_tr_test} -maxdepth 3 \\( -name '*.a3m' -o -name '*.a3m.gz' \\) "
             '-print -quit)" ]; then'
         ),
-        f"  TRROSETTA_DIR={q_tr_dir} ZENODO_RECORD={q_record} python3 - <<'PY'",
-        "import json, os, shutil, tarfile, urllib.request, zipfile",
-        "from pathlib import Path",
-        'tr_dir = Path(os.environ["TRROSETTA_DIR"])',
-        'rec = os.environ["ZENODO_RECORD"]',
-        'dl_dir = tr_dir / ".zenodo_download"',
-        "dl_dir.mkdir(parents=True, exist_ok=True)",
-        'with urllib.request.urlopen(f"https://zenodo.org/api/records/{rec}") as resp:',
-        '    meta = json.loads(resp.read().decode("utf-8"))',
-        'for entry in meta.get("files", []):',
-        '    key = entry["key"]',
-        '    url = entry["links"]["self"]',
-        "    dest = dl_dir / key",
-        "    if not dest.is_file() or dest.stat().st_size == 0:",
-        "        with urllib.request.urlopen(url) as src, dest.open('wb') as dst:",
-        "            shutil.copyfileobj(src, dst)",
-        '    if key.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")):',
-        '        with tarfile.open(dest, "r:*") as tf:',
-        "            try:",
-        '                tf.extractall(tr_dir, filter="data")',
-        "            except TypeError:",
-        "                tf.extractall(tr_dir)",
-        '    elif key.endswith(".zip"):',
-        "        with zipfile.ZipFile(dest) as zf:",
-        "            zf.extractall(tr_dir)",
-        'if not (tr_dir / "test").is_dir() or not (tr_dir / "train").is_dir():',
-        "    for sub in sorted(tr_dir.iterdir()):",
-        '        if sub.is_dir() and (sub / "test").is_dir() and (sub / "train").is_dir():',
-        '            for part in ("train", "test"):',
-        "                target = tr_dir / part",
-        "                if not target.exists():",
-        "                    shutil.move(str(sub / part), str(target))",
-        "            break",
-        'assert (tr_dir / "test").is_dir(), f"Missing TrRosetta test dir under {tr_dir}"',
-        'assert (tr_dir / "train").is_dir(), f"Missing TrRosetta train dir under {tr_dir}"',
-        "PY",
+        (
+            f"  TRROSETTA_DIR={q_tr_dir} ZENODO_RECORD={q_record} python3 -c "
+            '"import os; from pathlib import Path; '
+            "from tools.evo_data.cluster_jobs import stage_trrosetta_zenodo; "
+            "stage_trrosetta_zenodo(Path(os.environ['TRROSETTA_DIR']), "
+            "record_id=os.environ['ZENODO_RECORD'])\""
+        ),
         "fi",
         " ".join(
             [
@@ -317,6 +436,7 @@ def build_gate1_cmd(corpus_dir: Path, *, include_envdb: bool) -> list[str]:
     q_gate1_dir = shlex.quote(str(gate1_dir))
     q_manifest_dir = shlex.quote(str(manifest_dir))
     q_manifest_10k = shlex.quote(str(manifest_10k))
+    q_tmp_manifest_prefix = shlex.quote(str(gate1_dir / f".manifest_10k.{tag}"))
     q_uniref_train = shlex.quote(str(UNIREF_TRAIN_DIR))
     q_msa_dir = shlex.quote(str(msa_dir))
     q_msa_pq = shlex.quote(str(msa_pq))
@@ -343,18 +463,27 @@ def build_gate1_cmd(corpus_dir: Path, *, include_envdb: bool) -> list[str]:
     body_lines = [
         f"mkdir -p {q_gate1_dir} {q_msa_dir}",
         f"if [ ! -s {q_manifest_10k} ]; then",
+        "  _host=$(hostname -s 2>/dev/null || echo host)",
+        f'  _tmp_manifest={q_tmp_manifest_prefix}."$$.${{_host}}.tmp.parquet"',
+        "  trap 'rm -f \"$_tmp_manifest\"' EXIT",
         "  "
         + " ".join(
             [
                 "python3 -m tools.evo_data.gate1_probe",
                 "--mode sample",
                 f"--manifest-dir {q_manifest_dir}",
-                f"--out-shard {q_manifest_10k}",
+                '--out-shard "$_tmp_manifest"',
                 "--n-queries 10000",
                 "--seed 42",
                 f"--uniref-train-dir {q_uniref_train}",
             ]
         ),
+        (
+            f'  ln "$_tmp_manifest" {q_manifest_10k} 2>/dev/null || '
+            f'mv -n "$_tmp_manifest" {q_manifest_10k} 2>/dev/null || true'
+        ),
+        '  rm -f "$_tmp_manifest"',
+        "  trap - EXIT",
         "fi",
         "GATE1_T0=$(python3 -c \"import time; print(f'{time.monotonic():.6f}')\")",
         " ".join(msa_args),
