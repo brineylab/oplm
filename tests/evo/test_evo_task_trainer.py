@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import math
 from typing import TYPE_CHECKING, Any
 
@@ -789,3 +790,247 @@ def test_evo_mixed_epoch_rollovers_and_canon_self_check(
         )
         trainer._canon_self_check(raw_batch)
         trainer._canon_self_check(paired_batch)
+
+
+def test_evo_distill_warmup_steps_applies_live_lr_on_first_distill_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configure_accelerator_device("cpu", monkeypatch)
+    base_export = _save_base_hf_export(tmp_path / "base_hf")
+    pair_shard = _write_pair_shard(tmp_path / "pairs.parquet", n_rows=16)
+    distill_shard = _write_distill_shard(tmp_path / "distill.parquet", n_rows=16)
+
+    cfg = _evo_tiny_cfg(
+        tmp_path / "warmup_distill",
+        pair_shard,
+        init_from=base_export,
+        anchor_train=str(distill_shard),
+        evo=EvoRunConfig(anchor_mode="distill", anchor_fraction=0.5),
+        distill=DistillConfig(
+            alpha=0.5,
+            temperature=1.5,
+            contact_weight=0.25,
+            contact_head="attention",
+            contact_layers=2,
+            contact_min_sep=6,
+            contact_head_warmup_steps=4,
+            contact_head_lr=1e-2,
+            min_neff_sqrt_l=2.0,
+        ),
+        max_steps=4,
+        gradient_accumulation_steps=1,
+    )
+    cfg.train.warmup_steps = 4
+    cfg.train.__post_init__()
+
+    recorded: list[tuple[int, float, float, float]] = []
+    orig_step = AuxContactManager.step
+
+    def _spy_step(
+        self: AuxContactManager,
+        accelerator: Any,
+        max_grad_norm: float,
+        global_step: int,
+    ) -> None:
+        lr_before_opt = self.current_lr
+        expected_lr = self.lr_for_step(global_step)
+        before_weights = {k: v.detach().clone() for k, v in self.head.state_dict().items()}
+        orig_step(self, accelerator, max_grad_norm, global_step)
+        after_weights = self.head.state_dict()
+        max_delta = max(
+            float((after_weights[k] - before_weights[k]).abs().max().item()) for k in before_weights
+        )
+        recorded.append((global_step, lr_before_opt, expected_lr, max_delta))
+
+    monkeypatch.setattr(AuxContactManager, "step", _spy_step)
+
+    trainer = Trainer(cfg)
+    assert isinstance(trainer.task, EvoTask)
+    assert trainer.task._anchor_task is not None
+    aux = getattr(trainer.task._anchor_task, "_aux", None)
+    assert aux is not None
+    # Initial sync_schedule(0) sets lr == 0.0 when train.warmup_steps > 0.
+    assert aux.current_lr == 0.0
+
+    trainer.train()
+
+    # Step 0 & step 2 were Evo-only; steps 1 & 3 ran distill at live step LR (> 0).
+    assert [step for step, _, _, _ in recorded] == [1, 3]
+    for step, lr_used, expected_lr, max_delta in recorded:
+        assert lr_used > 0.0, f"step {step} stepped aux head with zero LR"
+        assert lr_used == pytest.approx(expected_lr), f"step {step} LR lagged"
+        assert max_delta > 0.0, f"step {step} did not update contact head weights"
+
+
+def test_evo_mixed_resume_preserves_credit_across_batch_schedule_and_anchor_position(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configure_accelerator_device("cpu", monkeypatch)
+    base_export = _save_base_hf_export(tmp_path / "base_hf")
+    pair_shard = _write_pair_shard(tmp_path / "pairs.parquet", n_rows=24)
+
+    # Distinct-length sequences let us verify exact anchor row positions after resume.
+    alphabet = "ACDEFGHIKLMNPQRSTVWY"
+    seq_rows_a = [
+        {"sequence_id": f"a_{i}", "sequence": alphabet[:12] + (alphabet[i % 20] * (i % 10))}
+        for i in range(16)
+    ]
+    seq_rows_b = [
+        {"sequence_id": f"b_{i}", "sequence": alphabet[4:16] + (alphabet[(i + 5) % 20] * (i % 8))}
+        for i in range(16)
+    ]
+    anchor_a = tmp_path / "anchor_a.parquet"
+    anchor_b = tmp_path / "anchor_b.parquet"
+    pq.write_table(pa.Table.from_pylist(seq_rows_a), anchor_a)
+    pq.write_table(pa.Table.from_pylist(seq_rows_b), anchor_b)
+    anchor_mix = [
+        {"name": "anchor_a", "path": str(anchor_a), "fraction": 0.6},
+        {"name": "anchor_b", "path": str(anchor_b), "fraction": 0.4},
+    ]
+
+    # (A) Token mode + batch_schedule ramp (ga 1 -> 2 after step 0) + 2-source anchor mix.
+    # Step 0 (ga=1): credit=0.25 -> evo (~50 tokens >= 30 triggers ga 1 -> 2)
+    # Step 1 (ga=2): credit=0.75 -> (evo, evo)
+    # Step 2 (ga=2): credit=1.25 -> (anchor, evo), leftover credit=0.25
+    # A naive sync_step(3) with ga=2 would wrongly recompute credit=0.50 -> anchor at step 3!
+    unint_dir = tmp_path / "unint_tok"
+    unint_anchor_steps: list[int] = []
+    seen_tok_batches: list[tuple[list[Any], list[Any]]] = []
+    from oplm.evo.training import EvoMixedDataLoader
+
+    orig_next_anchor = EvoMixedDataLoader._next_anchor_batch
+
+    def _capture_tok_anchor(loader: EvoMixedDataLoader) -> dict[str, Any]:
+        batch = orig_next_anchor(loader)
+        seen_tok_batches.append((batch["segment_ids"].tolist(), batch["attention_mask"].tolist()))
+        return batch
+
+    def _make_tok_cfg(out_dir: Path, max_steps: int, *, auto_resume: bool = False) -> OplmConfig:
+        c = _evo_tiny_cfg(
+            out_dir,
+            pair_shard,
+            init_from=base_export,
+            anchor_train=anchor_mix,
+            evo=EvoRunConfig(anchor_mode="mlm", anchor_fraction=0.25),
+            max_steps=max_steps,
+            tokens_per_step=64,
+            batch_tokens=64,
+            pack_sequences=True,
+            auto_resume=auto_resume,
+        )
+        c.train.batch_schedule = [{"tokens": 30, "tokens_per_step": 128}]
+        c.train.__post_init__()
+        return c
+
+    cb_unint = FullRecordingCallback()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(EvoMixedDataLoader, "_next_anchor_batch", _capture_tok_anchor)
+        Trainer(_make_tok_cfg(unint_dir, 5), callbacks=[cb_unint]).train()
+    for step, m in cb_unint.train_logs:
+        if "train/anchor/loss" in m:
+            unint_anchor_steps.append(step)
+    assert unint_anchor_steps == [3, 5]
+    unint_tok_batches = list(seen_tok_batches)
+    assert len(unint_tok_batches) == 2
+
+    split_dir = tmp_path / "split_tok"
+    seen_tok_batches.clear()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(EvoMixedDataLoader, "_next_anchor_batch", _capture_tok_anchor)
+        Trainer(_make_tok_cfg(split_dir, 3)).train()
+    split_tok_part1 = list(seen_tok_batches)
+    assert split_tok_part1 == [unint_tok_batches[0]]
+
+    saved_state = json.loads((split_dir / "checkpoint-3" / "trainer_state.json").read_text())
+    task_state = saved_state["task_state"]
+    assert task_state["credit"] == pytest.approx(0.25)
+    assert task_state["ranks"][0]["anchor_worker_rows"][0] > 0
+    assert task_state["ranks"][0]["anchor_worker_sources"][0] is not None
+
+    cb_res = FullRecordingCallback()
+    seen_tok_batches.clear()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(EvoMixedDataLoader, "_next_anchor_batch", _capture_tok_anchor)
+        resumed_trainer = Trainer(_make_tok_cfg(split_dir, 5, auto_resume=True), callbacks=[cb_res])
+        assert isinstance(resumed_trainer.dataloader.dataset._owner, EvoMixedDataLoader)
+        assert resumed_trainer.dataloader.dataset._owner._credit == pytest.approx(0.25)
+        resumed_trainer.train()
+
+    res_anchor_steps = [s for s, m in cb_res.train_logs if "train/anchor/loss" in m]
+    assert res_anchor_steps == [5]
+    assert seen_tok_batches == [unint_tok_batches[1]]
+    assert seen_tok_batches[0] != unint_tok_batches[0]
+
+    # (B) Sequence mode resume preserves exact anchor stream skip rather than restarting at row 0.
+    seq_lens_shard = tmp_path / "seq_distinct_lens.parquet"
+    distinct_rows = [{"sequence_id": f"len_{i}", "sequence": alphabet[: 8 + i]} for i in range(12)]
+    pq.write_table(pa.Table.from_pylist(distinct_rows), seq_lens_shard)
+
+    seen_anchor_lengths: list[list[int]] = []
+
+    def _capture_anchor(loader: EvoMixedDataLoader) -> dict[str, Any]:
+        batch = orig_next_anchor(loader)
+        lengths = [int(x) for x in batch["attention_mask"].sum(dim=1).tolist()]
+        seen_anchor_lengths.append(lengths)
+        return batch
+
+    seq_unint_dir = tmp_path / "seq_unint"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(EvoMixedDataLoader, "_next_anchor_batch", _capture_anchor)
+        Trainer(
+            _evo_tiny_cfg(
+                seq_unint_dir,
+                pair_shard,
+                init_from=base_export,
+                anchor_train=str(seq_lens_shard),
+                evo=EvoRunConfig(anchor_mode="mlm", anchor_fraction=0.5),
+                max_steps=4,
+                batch_size=2,
+                gradient_accumulation_steps=1,
+                pack_sequences=False,
+            )
+        ).train()
+    unint_seq_batches = list(seen_anchor_lengths)
+    assert len(unint_seq_batches) == 2
+
+    seen_anchor_lengths.clear()
+    seq_split_dir = tmp_path / "seq_split"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(EvoMixedDataLoader, "_next_anchor_batch", _capture_anchor)
+        Trainer(
+            _evo_tiny_cfg(
+                seq_split_dir,
+                pair_shard,
+                init_from=base_export,
+                anchor_train=str(seq_lens_shard),
+                evo=EvoRunConfig(anchor_mode="mlm", anchor_fraction=0.5),
+                max_steps=2,
+                batch_size=2,
+                gradient_accumulation_steps=1,
+                pack_sequences=False,
+            )
+        ).train()
+        assert len(seen_anchor_lengths) == 1
+        assert seen_anchor_lengths[0] == unint_seq_batches[0]
+
+        seq_state = json.loads((seq_split_dir / "checkpoint-2" / "trainer_state.json").read_text())
+        assert seq_state["task_state"]["evo_batches_in_epoch"] == 2
+        assert seq_state["task_state"]["ranks"][0]["anchor_batches_in_epoch"] == 1
+
+        seen_anchor_lengths.clear()
+        Trainer(
+            _evo_tiny_cfg(
+                seq_split_dir,
+                pair_shard,
+                init_from=base_export,
+                anchor_train=str(seq_lens_shard),
+                evo=EvoRunConfig(anchor_mode="mlm", anchor_fraction=0.5),
+                max_steps=4,
+                batch_size=2,
+                gradient_accumulation_steps=1,
+                pack_sequences=False,
+                auto_resume=True,
+            )
+        ).train()
+        assert seen_anchor_lengths == [unint_seq_batches[1]]
+        assert seen_anchor_lengths[0] != unint_seq_batches[0]

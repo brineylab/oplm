@@ -2049,6 +2049,15 @@ class Trainer:
                 "warmup_end_tokens": self._power_schedule_state.warmup_end_tokens,
                 "decay_start_mult": self._power_schedule_state.decay_start_mult,
             }
+        task_state_fn = getattr(self.task, "checkpoint_state", None)
+        if callable(task_state_fn):
+            task_state = task_state_fn(
+                self.accelerator,
+                token_mode=self._token_mode,
+                per_rank_batch=0 if self._token_mode else self.cfg.train.batch_size,
+            )
+            if task_state is not None:
+                extra_state["task_state"] = task_state
         return extra_state
 
     def _restore_power_schedule_state(
@@ -2102,6 +2111,9 @@ class Trainer:
         self.epoch = state["epoch"]
         self.tokens_seen = state["tokens_seen"]
         self._sync_batch_schedule()
+        restore_cadence = getattr(self.task, "restore_checkpoint_cadence", None)
+        if callable(restore_cadence):
+            restore_cadence(state.get("task_state"))
         sync_aux = getattr(self.task, "sync_aux_schedule", None)
         if callable(sync_aux):
             sync_aux(self.global_step, fresh_start=not state.get("distill_aux_restored", False))
@@ -2185,6 +2197,9 @@ class Trainer:
         self.epoch = state["epoch"]
         self.tokens_seen = state["tokens_seen"]
         self._sync_batch_schedule()
+        restore_cadence = getattr(self.task, "restore_checkpoint_cadence", None)
+        if callable(restore_cadence):
+            restore_cadence(state.get("task_state"))
         sync_aux = getattr(self.task, "sync_aux_schedule", None)
         if callable(sync_aux):
             sync_aux(self.global_step, fresh_start=not state.get("distill_aux_restored", False))
@@ -2197,12 +2212,13 @@ class Trainer:
         self._step_local_samples = 0
 
         config_path = checkpoint_dir / "config.yaml"
+        ckpt_cfg = load_config(["--config", str(config_path)]) if config_path.is_file() else None
         saved = state.get("cursor")
         saved_fp = saved.get("data_fingerprint") if isinstance(saved, dict) else None
         if saved_fp is not None:
             differs = saved_fp != self._data_fingerprint
-        elif config_path.is_file():
-            differs = load_config(["--config", str(config_path)]).data.train != self.cfg.data.train
+        elif ckpt_cfg is not None:
+            differs = ckpt_cfg.data.train != self.cfg.data.train
         else:
             differs = False
         if differs:
@@ -2212,7 +2228,10 @@ class Trainer:
                 self.epoch,
             )
             state.pop("cursor", None)
-        self._resume_data_cursor(state, str(checkpoint_dir))
+        restore_anchor = (
+            ckpt_cfg is None or ckpt_cfg.data.anchor_train == self.cfg.data.anchor_train
+        )
+        self._resume_data_cursor(state, str(checkpoint_dir), restore_anchor=restore_anchor)
 
         logger.info(
             "Branched from checkpoint %s (step=%d, epoch=%d, tokens=%d); lr=%s "
@@ -2228,7 +2247,13 @@ class Trainer:
             self.cfg.train.max_steps,
         )
 
-    def _resume_data_cursor(self, state: dict[str, Any], checkpoint_dir: str) -> None:
+    def _resume_data_cursor(
+        self,
+        state: dict[str, Any],
+        checkpoint_dir: str,
+        *,
+        restore_anchor: bool = True,
+    ) -> None:
         """Restore ``self._batches_in_epoch`` and arm the dataset's resume skip, or bypass.
 
         Three cases (Task 3.3):
@@ -2337,6 +2362,19 @@ class Trainer:
                 f"or coverage. Mismatched field(s): {'; '.join(mismatches)}. To resume "
                 "anyway (restarting the epoch's data position from row 0 instead of "
                 "resuming it), set train.resume_data_position=false."
+            )
+
+        restore_task_cursor = getattr(self.task, "restore_checkpoint_cursor", None)
+        if callable(restore_task_cursor) and state.get("task_state") is not None:
+            restore_task_cursor(
+                state["task_state"],
+                rank=self.accelerator.process_index,
+                world_size=world_size,
+                num_workers=num_workers,
+                per_rank_batch=0 if self._token_mode else self.cfg.train.batch_size,
+                token_mode=self._token_mode,
+                restore_evo=True,
+                restore_anchor=restore_anchor,
             )
 
         if self._token_mode:
