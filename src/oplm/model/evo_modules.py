@@ -102,6 +102,9 @@ class EvoConditioner(nn.Module):
         in_dim = self._FOURIER_DIM + 2 * (self._BUDGET_DIM + 1)
         self.fc1 = nn.Linear(in_dim, self.cond_dim, bias=True)
         self.fc2 = nn.Linear(self.cond_dim, self.cond_dim, bias=True)
+        for linear in (self.sub_proj, self.indel_proj, self.fc1, self.fc2):
+            # Fixed-width conditioning linears do not scale with hidden_size under μP.
+            linear._mup_fixed_width = True  # ty: ignore[unresolved-attribute]  # _init_weights
         self.norm: nn.Module = make_norm(norm_type, self.cond_dim, eps=norm_eps)
 
     @staticmethod
@@ -162,8 +165,10 @@ class EvoBlockModulator(nn.Module):
             )
         inner_dim = min(int(rank), int(cond_dim))
         self.down = nn.Linear(cond_dim, inner_dim, bias=False)
+        self.down._mup_fixed_width = True  # ty: ignore[unresolved-attribute]  # _init_weights
         self.proj = nn.Linear(inner_dim, 4 * hidden_size, bias=True)
         self.proj._init_zero = True  # ty: ignore[unresolved-attribute]  # read by _init_weights
+        self.proj._mup_fixed_width = True  # ty: ignore[unresolved-attribute]  # _init_weights
         nn.init.zeros_(self.proj.weight)
         nn.init.zeros_(self.proj.bias)
 
