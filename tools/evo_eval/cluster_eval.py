@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
-import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -94,6 +93,7 @@ def build_tier2_eval_cmds(
     q_eng_out = shlex.quote(str(out_dir / "engineering"))
     q_families = shlex.quote(str(resolved_zenodo / "peint_families.json"))
     q_novel_pfam = shlex.quote(str(resolved_zenodo / "aux/annotations/pfam_domains_seq1.json"))
+    q_train_families = shlex.quote(str(resolved_zenodo / "aux/splits/14k5_fam.json"))
     q_targets = shlex.quote(str(resolved_targets))
     q_zenodo = shlex.quote(str(resolved_zenodo))
 
@@ -119,6 +119,7 @@ def build_tier2_eval_cmds(
         f"--checkpoint {q_ckpt} "
         f"--families-json {q_families} "
         f"--novel-pfam-json {q_novel_pfam} "
+        f"--train-families-json {q_train_families} "
         f"--out-dir {q_trees_out}",
     )
 
@@ -273,18 +274,20 @@ def aggregate_tier2_results(
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m tools.evo_eval.cluster_eval",
-        description="Plan, submit, or aggregate Tier-2 OPLM.evo cluster evaluations.",
+        description="Plan or aggregate Tier-2 OPLM.evo cluster evaluations.",
     )
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
-    plan_parser = subparsers.add_parser("plan", help="Emit (or submit) flyloft Tier-2 commands.")
+    plan_parser = subparsers.add_parser(
+        "plan",
+        help="Emit dry-run flyloft Tier-2 commands and staged execution order.",
+    )
     plan_parser.add_argument("--checkpoint", type=Path, required=True)
     plan_parser.add_argument("--out-dir", type=Path, required=True)
     plan_parser.add_argument("--cluster", type=str, default="coreweave-barcelona")
     plan_parser.add_argument("--zenodo-dir", type=Path, default=None)
     plan_parser.add_argument("--targets-json", type=Path, default=None)
     plan_parser.add_argument("--use-boltz2", action="store_true")
-    plan_parser.add_argument("--execute", action="store_true")
 
     agg_parser = subparsers.add_parser("aggregate", help="Merge Tier-2 metrics into summary JSON.")
     agg_parser.add_argument("--out-dir", type=Path, required=True)
@@ -298,7 +301,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for planning, submitting, or aggregating Tier-2 evals."""
+    """CLI entrypoint for dry-run planning or aggregating Tier-2 evals."""
     args = _build_arg_parser().parse_args(argv)
     if args.subcommand == "aggregate":
         summary = aggregate_tier2_results(
@@ -317,12 +320,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         targets_json=args.targets_json,
         use_boltz2=args.use_boltz2,
     )
-    if args.execute:
-        for name, argv_cmd in cmds.items():
-            print(f"Submitting {name}...")
-            subprocess.run(argv_cmd, check=True)
-    else:
-        print(json.dumps(cmds, indent=2))
+    fold_stage = "fold_boltz2" if args.use_boltz2 else "fold_esmfold"
+    plan_output = {
+        "execution_order": [
+            ["simulate_trees", "engineering_pareto"],
+            [fold_stage],
+            ["score_esmif"],
+            ["aggregate_summary"],
+        ],
+        "commands": cmds,
+    }
+    print(json.dumps(plan_output, indent=2))
     return 0
 
 

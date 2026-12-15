@@ -521,16 +521,76 @@ def _load_families_json(path: Path) -> list[dict[str, Any]]:
     return [dict(item) for item in raw_items]
 
 
-def _load_novel_pfam_ids(path: Path | None) -> set[str]:
+def _extract_domain_set(value: Any, *, source: Path, family_id: str) -> set[str]:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return {stripped} if stripped else set()
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return {item.strip() for item in value if item.strip()}
+    raise ValueError(
+        f"Unsupported Pfam annotation value for {family_id!r} in {source}: "
+        f"expected bool, str, or list[str]."
+    )
+
+
+def _load_train_family_ids(path: Path) -> set[str]:
+    if not path.is_file():
+        raise FileNotFoundError(f"Training families file not found: {path}")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    raw_items: Any = (
+        payload["families"] if isinstance(payload, dict) and "families" in payload else payload
+    )
+    if not isinstance(raw_items, list):
+        raise ValueError(f"Expected list or {{'families': [...]}} in {path}.")
+    train_ids: set[str] = set()
+    for item in raw_items:
+        if isinstance(item, dict) and "family_id" in item:
+            train_ids.add(str(item["family_id"]))
+        else:
+            train_ids.add(str(item))
+    return train_ids
+
+
+def _load_novel_pfam_ids(
+    path: Path | None,
+    *,
+    train_families_json: Path | None = None,
+) -> set[str]:
     if path is None or not path.exists():
         return set()
     payload = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(payload, list):
         return {str(item) for item in payload}
     if isinstance(payload, dict):
-        if "novel_pfam_ids" in payload:
-            return {str(item) for item in payload["novel_pfam_ids"]}
-        return {str(key) for key, val in payload.items() if val}
+        for key in ("novel_pfam_ids", "ood_families", "families"):
+            if key in payload:
+                items = payload[key]
+                if not isinstance(items, list):
+                    raise ValueError(f"Expected list for {key!r} in {path}.")
+                return {str(item) for item in items}
+        if not payload:
+            return set()
+        if all(isinstance(val, bool) for val in payload.values()):
+            return {str(key) for key, val in payload.items() if val}
+
+        domain_map = {
+            str(key): _extract_domain_set(val, source=path, family_id=str(key))
+            for key, val in payload.items()
+        }
+        if train_families_json is None:
+            raise ValueError(
+                f"{path} maps families to Pfam domains; --train-families-json is required "
+                "to identify out-of-distribution novel-Pfam families."
+            )
+        train_ids = _load_train_family_ids(train_families_json)
+        train_domains: set[str] = set()
+        for train_id in train_ids:
+            train_domains.update(domain_map.get(train_id, ()))
+        return {
+            fam_id
+            for fam_id, doms in domain_map.items()
+            if fam_id not in train_ids and doms and doms.isdisjoint(train_domains)
+        }
     raise ValueError(f"Unsupported novel-Pfam annotation format in {path}.")
 
 
@@ -551,7 +611,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--novel-pfam-json",
         type=Path,
         default=None,
-        help="Optional JSON listing novel-Pfam OOD family IDs.",
+        help="Optional JSON listing novel-Pfam OOD IDs or family-to-Pfam domain annotations.",
+    )
+    parser.add_argument(
+        "--train-families-json",
+        type=Path,
+        default=None,
+        help=(
+            "Optional training-family split JSON (e.g. aux/splits/14k5_fam.json) used to "
+            "derive novel-Pfam OOD families when --novel-pfam-json is a domain map."
+        ),
     )
     parser.add_argument("--long-threshold", type=int, default=1022)
     parser.add_argument("--dt-max", type=float, default=0.05)
@@ -575,7 +644,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     families = _load_families_json(args.families_json)
     if args.max_families is not None:
         families = families[: args.max_families]
-    novel_ids = _load_novel_pfam_ids(args.novel_pfam_json)
+    novel_ids = _load_novel_pfam_ids(
+        args.novel_pfam_json,
+        train_families_json=args.train_families_json,
+    )
 
     max_len = min(2046, int(getattr(model.config, "max_position_embeddings", 2048)) - 2)
     evolve_fn = make_model_evolve_fn(
