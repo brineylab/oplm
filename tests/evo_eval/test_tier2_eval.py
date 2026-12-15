@@ -17,6 +17,7 @@ from tools.evo_eval.engineering import EngineeringTarget, run_engineering_pareto
 from tools.evo_eval.engineering import main as engineering_main
 from tools.evo_eval.trees import (
     TreeNode,
+    _align_leaves_to_root,
     _load_novel_pfam_ids,
     compute_indel_length_histogram,
     compute_site_conservation_jsd,
@@ -27,6 +28,7 @@ from tools.evo_eval.trees import (
 from tools.evo_eval.trees import main as trees_main
 
 from oplm.data.tokenizer import get_tokenizer
+from oplm.evo.sampler import EvolveResult
 from oplm.model import OplmConfig, OplmForMaskedLM
 
 
@@ -196,7 +198,7 @@ def test_evaluate_peint_trees_breakdowns_and_fastas(tmp_path: Path) -> None:
     def identity_with_one_ins_for_ood(seq: str, t: float) -> str:
         _ = t
         if seq == short_root:
-            return seq
+            return "W" + seq
         return seq
 
     fasta_dir = tmp_path / "fastas"
@@ -210,8 +212,10 @@ def test_evaluate_peint_trees_breakdowns_and_fastas(tmp_path: Path) -> None:
     assert report["overall"]["n_families"] == 3
     assert report["overall"]["n_leaves"] == 6
     assert report["overall"]["mean_conservation_jsd"] == pytest.approx(0.0, abs=1e-6)
+    assert report["overall"]["indel_histogram"]["total_ins"] == 4
     assert report["novel_pfam_ood"]["n_families"] == 1
     assert report["novel_pfam_ood"]["n_leaves"] == 2
+    assert report["novel_pfam_ood"]["mean_conservation_jsd"] == pytest.approx(0.0, abs=1e-6)
     assert report["long_proteins"]["n_families"] == 1
     assert report["long_proteins"]["n_leaves"] == 2
 
@@ -274,10 +278,99 @@ def test_engineering_pareto_zero_lock_violations_and_sub_only(tmp_path: Path) ->
     summary_path = tmp_path / "eng_out" / "pareto_summary.json"
     assert summary_path.exists()
     loaded = json.loads(summary_path.read_text(encoding="utf-8"))
-    assert loaded["modes"]["mode1a_locked"]["lock_violation_rate"] == 0.0
+    assert "modes" in loaded and loaded["modes"]["mode1a_locked"]["lock_violation_rate"] == 0.0
     assert loaded["modes"]["mode1a_sub_only"]["total_indels"] == 0
     fasta_files = list((tmp_path / "eng_out" / "fastas").glob("*.fasta"))
     assert len(fasta_files) == 6  # 3 modes x 2 divergences
+
+
+def test_evaluate_peint_trees_aligns_indels_and_gapped_real_msa() -> None:
+    root_seq = "MKTAYIAKQRQISFVK"
+    # N-term insertion + internal insertion + deletion + sub must keep root columns aligned.
+    leaf_ins = "GG" + root_seq[:6] + "WWW" + root_seq[6:]
+    leaf_del = root_seq[:4] + root_seq[6:]
+    leaf_sub = root_seq[:2] + "E" + root_seq[3:]
+    aligned = _align_leaves_to_root(root_seq, [leaf_ins, leaf_del, leaf_sub])
+    assert aligned == [
+        root_seq,
+        root_seq[:4] + "--" + root_seq[6:],
+        root_seq[:2] + "E" + root_seq[3:],
+    ]
+
+    # Gapped real_msa with insertion columns relative to root_seq aligns onto root columns too.
+    families = [
+        {
+            "family_id": "fam_gapped",
+            "root_seq": root_seq,
+            "newick": "(L1:0.1,L2:0.1);",
+            "real_msa": [
+                "--" + root_seq[:6] + "---" + root_seq[6:],
+                "WW" + root_seq[:6] + "AAA" + root_seq[6:],
+            ],
+        }
+    ]
+    report = evaluate_peint_trees(
+        families,
+        lambda seq, _t: "ZZ" + seq[:6] + "PPP" + seq[6:],
+    )
+    assert report["overall"]["mean_conservation_jsd"] == pytest.approx(0.0, abs=1e-6)
+    assert report["overall"]["indel_histogram"]["total_ins"] == 4
+
+
+def test_engineering_pareto_mode1a_locked_ignores_autonomous_indels_in_budget_mae(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tools.evo_eval.engineering as eng_mod
+
+    model_cfg = OplmConfig(
+        hidden_size=32, num_hidden_layers=2, num_attention_heads=4, evo_enabled=True
+    )
+    model = OplmForMaskedLM(model_cfg).eval()
+    tokenizer = get_tokenizer()
+    wt = "MKTAYIAKQR"  # len 10
+    target = EngineeringTarget(target_id="t1", sequence=wt, locked_positions=(0, 1))
+
+    def _fake_evolve_batch(
+        _model: object,
+        _tok: object,
+        seqs: list[str],
+        cfg: object,
+        **_kwargs: object,
+    ) -> list[EvolveResult]:
+        _ = cfg
+        # 1 sub (1/10 = 0.10 == div) + 2 ins + 1 del => total_div = 0.40, sub_frac = 0.10
+        mut = "MKAAYIAKGGQR"[:-1]  # keep locked 0,1 ('M','K') valid and distinct length
+        return [
+            EvolveResult(
+                sequence=mut,
+                n_sub=1,
+                n_ins=2,
+                n_del=1,
+                n_steps=4,
+                locked_positions=(0, 1),
+            )
+            for _ in seqs
+        ]
+
+    monkeypatch.setattr(eng_mod, "evolve_batch", _fake_evolve_batch)
+    report = run_engineering_pareto(
+        model,
+        tokenizer,
+        [target],
+        divergences=(0.10,),
+        samples_per_target=2,
+        device=torch.device("cpu"),
+    )
+    locked_mode = report["modes"]["mode1a_locked"]
+    assert locked_mode["lock_violation_rate"] == 0.0
+    assert locked_mode["total_indels"] == 6
+    assert locked_mode["budget_mae"] == pytest.approx(0.0, abs=1e-12)
+    assert locked_mode["mean_total_divergence"] == pytest.approx(0.40, abs=1e-12)
+    # mode1b_autonomous still includes indels in achieved divergence (|0.40 - 0.10| = 0.30).
+    assert report["modes"]["mode1b_autonomous"]["budget_mae"] == pytest.approx(0.30, abs=1e-12)
+    assert report["modes"]["mode1b_autonomous"]["mean_total_divergence"] == pytest.approx(
+        0.40, abs=1e-12
+    )
 
 
 def test_build_tier2_eval_cmds_uses_flyloft_and_toolshed_images(tmp_path: Path) -> None:
@@ -294,12 +387,28 @@ def test_build_tier2_eval_cmds_uses_flyloft_and_toolshed_images(tmp_path: Path) 
         "aggregate_summary",
     }
     assert set(cmds.keys()) == expected_keys
+    repo_stages = {"simulate_trees", "engineering_pareto", "aggregate_summary"}
+    binary_stages = {"fold_esmfold", "fold_boltz2", "score_esmif"}
     for key, argv in cmds.items():
         assert argv[:5] == ["flyloft", "job", "submit", "--cluster", "coreweave-barcelona"], key
         script = argv[-1]
         assert "set -euo pipefail" in script, key
-        assert "tools/evo_eval" in script, key
+        if key in repo_stages:
+            assert "tools/evo_eval" in script, key
+        else:
+            assert key in binary_stages
+            assert "tools/evo_eval" not in script, key
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+    assert "--image" not in cmds["simulate_trees"]
+    assert "--image" not in cmds["engineering_pareto"]
+    cmds_with_img = build_tier2_eval_cmds(
+        ckpt, out_dir, cluster="coreweave-barcelona", train_image="oplm-train:2026.12"
+    )
+    assert "--image" in cmds_with_img["simulate_trees"]
+    assert "oplm-train:2026.12" in cmds_with_img["simulate_trees"]
+    assert "--image" in cmds_with_img["engineering_pareto"]
+    assert "oplm-train:2026.12" in cmds_with_img["engineering_pareto"]
 
     assert "esmfold2-fast@1.0.0" in cmds["fold_esmfold"]
     assert "boltz-2@1.0.2" in cmds["fold_boltz2"]
@@ -445,12 +554,16 @@ def test_tier2_cli_entrypoints(tmp_path: Path, capsys: pytest.CaptureFixture[str
                 "--out-dir",
                 str(tmp_path / "eval_out"),
                 "--use-boltz2",
+                "--train-image",
+                "oplm-train:test",
             ]
         )
         == 0
     )
     boltz_payload = json.loads(capsys.readouterr().out)
     assert boltz_payload["execution_order"][1] == ["fold_boltz2"]
+    assert "oplm-train:test" in boltz_payload["commands"]["simulate_trees"]
+    assert "oplm-train:test" in boltz_payload["commands"]["engineering_pareto"]
 
     with pytest.raises(SystemExit):
         cluster_main(

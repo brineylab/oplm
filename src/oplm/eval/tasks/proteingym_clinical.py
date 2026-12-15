@@ -89,7 +89,7 @@ class ProteinGymClinicalEvalTask(EvalTask["OplmForMaskedLM"]):
     Evaluation protocol, per assay:
         1. Score each variant by the summed per-position log-likelihood ratio
            ``LLR = log P(mut_aa | context) - log P(wt_aa | context)``, using
-           ``masked_marginals`` or ``wt_marginals``.
+           ``masked_marginals``, ``wt_marginals``, or ``ctmc``.
         2. A higher LLR means the substitution is more tolerated (Benign-like).
            Pathogenic is the positive class, so the **pathogenicity score is
            ``-LLR``**: a good model ranks Pathogenic variants higher and yields
@@ -99,9 +99,10 @@ class ProteinGymClinicalEvalTask(EvalTask["OplmForMaskedLM"]):
     Report the mean AUROC across all scorable assays.
 
     Task-specific config (extra keys on the eval dataset entry):
-        scoring (str): ``masked_marginals`` (default) or ``wt_marginals``.
+        scoring (str): ``masked_marginals`` (default), ``wt_marginals``, or ``ctmc``.
         max_assays (int | None): Cap on assays loaded. Default None (all).
         mask_batch_size (int): Masked sequences per forward pass. Default 64.
+        t_vep (float): Probe evolutionary time when ``scoring == "ctmc"``. Default 0.05.
     """
 
     default_metrics: ClassVar[list[str]] = ["auroc"]

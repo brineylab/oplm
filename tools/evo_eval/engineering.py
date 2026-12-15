@@ -176,8 +176,8 @@ def run_engineering_pareto(
     Returns:
         Structured report containing ``modes`` (``mode1b_autonomous``,
         ``mode1a_sub_only``, ``mode1a_locked``) with ``lock_violation_rate``,
-        ``total_indels``, ``budget_mae``, ``mean_pairwise_diversity``, and
-        per-divergence breakdowns.
+        ``total_indels``, ``budget_mae``, ``mean_total_divergence``,
+        ``mean_pairwise_diversity``, and per-divergence breakdowns.
 
     Raises:
         ValueError: If ``targets`` or ``divergences`` is empty, or
@@ -214,6 +214,7 @@ def run_engineering_pareto(
         mode_lock_checks = 0
         mode_total_indels = 0
         mode_abs_budget_errors: list[float] = []
+        mode_total_divs: list[float] = []
         mode_diversities: list[float] = []
         by_div: dict[str, Any] = {}
 
@@ -244,6 +245,7 @@ def run_engineering_pareto(
             div_indels = 0
             div_abs_errors: list[float] = []
             div_achieved_fracs: list[float] = []
+            div_total_divs: list[float] = []
             div_diversities: list[float] = []
             fasta_lines: list[str] = []
 
@@ -257,8 +259,13 @@ def run_engineering_pareto(
                 for sample_idx, res in enumerate(target_results):
                     target_seqs.append(res.sequence)
                     div_indels += res.n_ins + res.n_del
-                    achieved = (res.n_sub + res.n_ins + res.n_del) / wt_len
+                    total_div = (res.n_sub + res.n_ins + res.n_del) / wt_len
+                    if cfg.sub_budget is not None and cfg.indel_budget is None:
+                        achieved = res.n_sub / wt_len
+                    else:
+                        achieved = total_div
                     div_achieved_fracs.append(achieved)
+                    div_total_divs.append(total_div)
                     div_abs_errors.append(abs(achieved - div))
 
                     if mode == "mode1a_locked":
@@ -288,6 +295,7 @@ def run_engineering_pareto(
             mode_lock_checks += div_lock_checks
             mode_total_indels += div_indels
             mode_abs_budget_errors.extend(div_abs_errors)
+            mode_total_divs.extend(div_total_divs)
             mode_diversities.extend(div_diversities)
 
             div_key = f"{div:g}"
@@ -305,6 +313,9 @@ def run_engineering_pareto(
                     if div_achieved_fracs
                     else 0.0
                 ),
+                "mean_total_divergence": (
+                    float(sum(div_total_divs) / len(div_total_divs)) if div_total_divs else 0.0
+                ),
                 "mean_pairwise_diversity": (
                     float(sum(div_diversities) / len(div_diversities)) if div_diversities else 0.0
                 ),
@@ -320,6 +331,9 @@ def run_engineering_pareto(
                 float(sum(mode_abs_budget_errors) / len(mode_abs_budget_errors))
                 if mode_abs_budget_errors
                 else 0.0
+            ),
+            "mean_total_divergence": (
+                float(sum(mode_total_divs) / len(mode_total_divs)) if mode_total_divs else 0.0
             ),
             "mean_pairwise_diversity": (
                 float(sum(mode_diversities) / len(mode_diversities)) if mode_diversities else 0.0

@@ -219,6 +219,7 @@ def partition_optimizer_params(
         elif (
             cfg.optimizer == "muon"
             and param.ndim == 2
+            and min(param.shape) > 1  # keep degenerate rank-1 2D weights (e.g. (16, 1)) on AdamW
             and not name.startswith(("lm_head.", "evo_head."))
         ):
             num_heads = _muon_num_heads(name, param, model_config, cfg)

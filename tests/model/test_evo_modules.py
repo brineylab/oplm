@@ -292,3 +292,64 @@ def test_evo_ctmc_head_rejects_invalid_aa_token_ids() -> None:
         EvoCTMCHead(cfg, aa_token_ids=(4,) * 20)
     with pytest.raises(ValueError):
         EvoCTMCHead(cfg, aa_token_ids=tuple(range(20, 40)))
+
+
+def test_evo_ctmc_head_meta_to_empty_rebuilds_lookup_tables() -> None:
+    cfg = OplmConfig(hidden_size=32, num_attention_heads=4, vocab_size=33, evo_enabled=True)
+    ref = EvoCTMCHead(cfg)
+    assert ref._tables_initialized is True
+    assert ref.state_dict()["_aa_token_ids"].dtype == torch.long
+    assert ref.state_dict()["_token_to_aa_idx"].dtype == torch.long
+
+    with torch.device("meta"):
+        meta_head = EvoCTMCHead(cfg)
+    assert meta_head._aa_token_ids.is_meta
+    assert meta_head._tables_initialized is False
+
+    meta_head.to_empty(device="cpu")
+    assert meta_head._tables_initialized is False
+    # Simulate uninitialized memory left by to_empty() on both buffers.
+    with torch.no_grad():
+        meta_head._aa_token_ids.fill_(999999)
+        meta_head._token_to_aa_idx.fill_(999999)
+        for name, param in meta_head.named_parameters():
+            if "weight" in name:
+                param.fill_(1.0 if "norm" in name else 0.0)
+            else:
+                param.zero_()
+    meta_head.reset_rate_biases()
+
+    h = torch.randn(2, 5, 32)
+    lm_logits = torch.randn(2, 5, 33)
+    ids = torch.tensor([[0, 4, 5, 24, 2], [0, 10, 11, 12, 2]])
+
+    with torch.no_grad():
+        for name, param in ref.named_parameters():
+            if "weight" in name:
+                param.fill_(1.0 if "norm" in name else 0.0)
+            else:
+                param.zero_()
+        ref.reset_rate_biases()
+
+        got = meta_head(h, lm_logits, ids)
+        expected = ref(h, lm_logits, ids)
+
+    assert meta_head._tables_initialized is True
+    assert torch.equal(meta_head._aa_token_ids, ref._aa_token_ids)
+    assert torch.equal(meta_head._token_to_aa_idx, ref._token_to_aa_idx)
+    torch.testing.assert_close(got.sub_rate, expected.sub_rate)
+    torch.testing.assert_close(got.sub_log_probs, expected.sub_log_probs)
+    torch.testing.assert_close(got.ins_log_probs, expected.ins_log_probs)
+
+    # warm_start_from_mlm_head on a freshly to_empty() module also rebuilds lookup tables safely.
+    with torch.device("meta"):
+        warm_head = EvoCTMCHead(cfg)
+    warm_head.to_empty(device="cpu")
+    with torch.no_grad():
+        warm_head._aa_token_ids.fill_(999999)
+        warm_head._token_to_aa_idx.fill_(999999)
+    lm_head = OplmMLMHead(cfg)
+    warm_head.warm_start_from_mlm_head(lm_head)
+    assert warm_head._tables_initialized is True
+    assert torch.equal(warm_head._aa_token_ids, ref._aa_token_ids)
+    assert torch.equal(warm_head.ins_decoder.weight, lm_head.decoder.weight[ref._aa_token_ids])

@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
     from oplm.config import DistillConfig, EvoRunConfig, OplmConfig
     from oplm.data.sequence.dataset import Reshard
+    from oplm.training.optim import PowerScheduleState
 
 __all__ = ["EvoMixedDataLoader", "EvoTask"]
 
@@ -546,12 +547,19 @@ class EvoTask:
         accelerator: Accelerator,
         cfg: OplmConfig,
         total_steps: int,
+        power_state: PowerScheduleState | None = None,
     ) -> None:
         """Prepare optional 2D contact distillation head and apply optional warm-start weights."""
         self._aux_ran_in_window = False
         if not isinstance(self._anchor_task, DistillMLMTask):
             return
-        self._anchor_task.prepare_aux(model, accelerator, cfg, total_steps)
+        self._anchor_task.prepare_aux(
+            model,
+            accelerator,
+            cfg,
+            total_steps,
+            power_state=power_state,
+        )
         if self._evo.distill_aux_init_from is not None and self._anchor_task._aux is not None:
             src = Path(self._evo.distill_aux_init_from).expanduser().resolve()
             sidecar = src / DISTILL_AUX_SIDECAR_NAME if src.is_dir() else src
@@ -667,9 +675,11 @@ class EvoTask:
             else int(batch["attention_mask"].sum().item())
         )
         samples = int(batch.get("num_sequences", len(batch["input_ids"])))
-        metrics: dict[str, float] = {"evo/loss": float(breakdown.loss.detach().item())}
-        for key, value in breakdown.metrics.items():
-            metrics[f"evo/{key}"] = value
+        metrics: dict[str, float] = {
+            f"evo/{key}": value for key, value in breakdown.metrics.items()
+        }
+        if "evo/loss" not in metrics:
+            metrics["evo/loss"] = float(breakdown.loss.detach().item())
         return StepResult(loss=breakdown.loss, tokens=tokens, samples=samples, metrics=metrics)
 
     def _step_anchor(self, model: nn.Module, batch: Mapping[str, Any]) -> StepResult:
@@ -678,9 +688,9 @@ class EvoTask:
         res = self._anchor_task.step(model, batch)
         if isinstance(self._anchor_task, DistillMLMTask) and self._anchor_task.has_contact_distill:
             self._aux_ran_in_window = True
-        metrics: dict[str, float] = {"anchor/loss": float(res.loss.detach().item())}
-        for key, value in res.metrics.items():
-            metrics[f"anchor/{key}"] = value
+        metrics: dict[str, float] = {f"anchor/{key}": value for key, value in res.metrics.items()}
+        if "anchor/loss" not in metrics:
+            metrics["anchor/loss"] = float(res.loss.detach().item())
         return StepResult(loss=res.loss, tokens=res.tokens, samples=res.samples, metrics=metrics)
 
     def step(self, model: nn.Module, batch: Any) -> StepResult:

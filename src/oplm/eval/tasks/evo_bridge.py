@@ -26,8 +26,7 @@ from oplm.eval.tasks.variant_scoring import gather_objects, resolved_max_positio
 from oplm.evo.bridge import BridgeSample, sample_evo_bridge
 from oplm.evo.data import collate_evo_batch
 from oplm.evo.sampler import EvolveConfig, evolve_batch
-from oplm.evo.vep import extract_variant_edits
-from oplm.model.evo_modules import EVO_AA_ORDER, EVO_AA_TO_INDEX, EvoRateOutputs
+from oplm.model.evo_modules import EVO_AA_ORDER, EvoRateOutputs
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -170,11 +169,16 @@ def _load_pair_rows(
                 seq_b = seq_b_list[i]
                 cigar = cigar_list[i]
                 dist_t = dist_list[i]
-                if seq_a is None or seq_b is None or cigar is None or dist_t is None:
+                if seq_a is None or seq_b is None or cigar is None:
                     raise ValueError(
                         f"{shard} row {rg_offset + i}: null value in required pair column"
                     )
-                rows.append((str(seq_a), str(seq_b), str(cigar), float(dist_t)))
+                if dist_t is None:
+                    continue
+                dist_val = float(dist_t)
+                if not math.isfinite(dist_val) or dist_val < 0.0:
+                    continue
+                rows.append((str(seq_a), str(seq_b), str(cigar), dist_val))
             rg_offset += rg_rows
         global_offset += n_rows
     return rows
@@ -525,11 +529,13 @@ class EvoBridgeEvalTask(EvalTask["OplmForMaskedLM"]):
                 l_0 = len(seq_0)
                 l_1 = len(res.sequence)
                 step1_edits = float(res.n_sub + res.n_ins + res.n_del)
-                subs, _, _ = extract_variant_edits(seq_0, res.sequence)
-                for _, _, mut_aa in subs:
-                    aa_idx = EVO_AA_TO_INDEX.get(mut_aa)
-                    if aa_idx is not None:
-                        mass_rollout[aa_idx] += 1.0
+                if res.sub_aa_counts:
+                    if len(res.sub_aa_counts) != n_aa:
+                        raise ValueError(
+                            f"Expected length-{n_aa} EvolveResult.sub_aa_counts; "
+                            f"got {len(res.sub_aa_counts)}."
+                        )
+                    mass_rollout += np.asarray(res.sub_aa_counts, dtype=np.float64)
 
                 sub_r2 = rates_03.sub_rate[row_idx, 1 : l_1 + 1].float()
                 del_r2 = rates_03.del_rate[row_idx, 1 : l_1 + 1].float()

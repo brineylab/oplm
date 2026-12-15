@@ -97,8 +97,9 @@ class ProteinGymEvalTask(EvalTask["OplmForMaskedLM"]):
     Evaluation protocol, per assay:
         1. Score each variant by the summed per-position log-likelihood ratio
            ``LLR = log P(mut_aa | context) - log P(wt_aa | context)``, using
-           ``masked_marginals`` or ``wt_marginals``. A higher LLR predicts higher
-           fitness, so scores align with ``DMS_score`` directly (no sign flip).
+           ``masked_marginals``, ``wt_marginals``, or ``ctmc``. A higher LLR
+           predicts higher fitness, so scores align with ``DMS_score`` directly
+           (no sign flip).
         2. Compute ``spearman`` (vs ``DMS_score``), ``auroc`` (vs ``DMS_score_bin``,
            when present), and ``top_k_precision`` (overlap of the top
            ``top_k_fraction`` of variants by ``DMS_score`` and by model score).
@@ -107,10 +108,11 @@ class ProteinGymEvalTask(EvalTask["OplmForMaskedLM"]):
     or a missing/single-class ``DMS_score_bin``).
 
     Task-specific config (extra keys on the eval dataset entry):
-        scoring (str): ``masked_marginals`` (default) or ``wt_marginals``.
+        scoring (str): ``masked_marginals`` (default), ``wt_marginals``, or ``ctmc``.
         max_assays (int | None): Cap on assays loaded. Default None (all).
         mask_batch_size (int): Masked sequences per forward pass. Default 64.
         top_k_fraction (float): Top fraction for ``top_k_precision``. Default 0.1.
+        t_vep (float): Probe evolutionary time when ``scoring == "ctmc"``. Default 0.05.
     """
 
     default_metrics: ClassVar[list[str]] = ["spearman", "auroc", "top_k_precision"]

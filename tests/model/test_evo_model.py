@@ -19,7 +19,11 @@ from oplm.model import OplmConfig, OplmForMaskedLM
 from oplm.model.evo_modules import EVO_AA_TOKEN_IDS, EvoRateOutputs, inverse_softplus
 from oplm.model.modeling_oplm import OplmEvoOutput, OplmMaskedLMOutput
 from oplm.model.tokenization_oplm import OplmTokenizerFast
-from oplm.training.initialization import load_initial_model, validate_initialization_config
+from oplm.training.initialization import (
+    _allowed_new_evo_keys,
+    load_initial_model,
+    validate_initialization_config,
+)
 from oplm.training.mup import mup_lr_multiplier
 from oplm.training.optim import build_optimizers, partition_optimizer_params
 
@@ -380,8 +384,25 @@ def test_evo_save_pretrained_roundtrip_and_optimizer_routing(tmp_path: Path) -> 
         "evo_head.ins_dense.weight", params["evo_head.ins_dense.weight"], cfg
     ) == pytest.approx(1.0 / m)
 
-    # Optimizer routing: all evo_head.* on AdamW, rate biases decay toward _init_bias,
-    # and evo_head_lr_mult scales all evo_* groups.
+    # Lookup buffers are persistent so checkpoints carry them and init_from allows them.
+    sd_keys = set(model.state_dict().keys())
+    assert "evo_head._aa_token_ids" in sd_keys
+    assert "evo_head._token_to_aa_idx" in sd_keys
+    non_evo_cfg = OplmConfig(
+        hidden_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        vocab_size=33,
+        evo_enabled=False,
+        mup_enable=True,
+        mup_base_width=512,
+    )
+    allowed_keys = _allowed_new_evo_keys(non_evo_cfg, cfg, model)
+    assert "evo_head._aa_token_ids" in allowed_keys
+    assert "evo_head._token_to_aa_idx" in allowed_keys
+
+    # Optimizer routing: all evo_head.* and rank-1 (16, 1) budget projections stay on AdamW,
+    # rate biases decay toward _init_bias, and evo_head_lr_mult scales all evo_* groups.
     train_cfg = TrainConfig(
         optimizer="muon",
         muon_adjust_lr_fn="original",
@@ -394,9 +415,22 @@ def test_evo_save_pretrained_roundtrip_and_optimizer_routing(tmp_path: Path) -> 
     muon_ids = {id(p) for g in groups.muon_groups for p in g.params}
     for p in model.evo_head.parameters():
         assert id(p) not in muon_ids
+    for proj_name in (
+        "oplm.backbone.evo_conditioner.sub_proj.weight",
+        "oplm.backbone.evo_conditioner.indel_proj.weight",
+    ):
+        assert id(params[proj_name]) not in muon_ids, proj_name
 
     adamw_by_id = {id(p): g for g in groups.adamw_groups for p in g.params}
     muon_by_id = {id(p): g for g in groups.muon_groups for p in g.params}
+
+    for proj_name in (
+        "oplm.backbone.evo_conditioner.sub_proj.weight",
+        "oplm.backbone.evo_conditioner.indel_proj.weight",
+    ):
+        grp = adamw_by_id[id(params[proj_name])]
+        assert grp.weight_decay == pytest.approx(train_cfg.weight_decay), proj_name
+        assert grp.lr_mult == pytest.approx(1.0 * evo_mult), proj_name
 
     assert adamw_by_id[id(params["evo_head.sub_rate_proj.bias"])].decay_target == pytest.approx(
         inverse_softplus(cfg.evo_prior_sub_rate)
@@ -443,6 +477,12 @@ def test_evo_save_pretrained_roundtrip_and_optimizer_routing(tmp_path: Path) -> 
     assert _opt_lr(params["evo_head.ins_decoder.weight"]) == pytest.approx(train_cfg.lr * evo_mult)
     assert _opt_lr(params["evo_head.ins_dense.weight"]) == pytest.approx(
         train_cfg.lr * evo_mult / m
+    )
+    assert _opt_lr(params["oplm.backbone.evo_conditioner.sub_proj.weight"]) == pytest.approx(
+        train_cfg.lr * evo_mult
+    )
+    assert _opt_lr(params["oplm.backbone.evo_conditioner.indel_proj.weight"]) == pytest.approx(
+        train_cfg.lr * evo_mult
     )
     assert _opt_lr(params["oplm.backbone.layers.0.evo_film.proj.weight"]) == pytest.approx(
         train_cfg.lr * evo_mult

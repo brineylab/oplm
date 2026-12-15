@@ -682,3 +682,75 @@ def test_packed_collator_segment_boundaries_and_dataset_roundtrip(
             assert out.evo_rates is not None
             loss_out = compute_evo_bregman_loss(out.evo_rates, b_mw)
             assert torch.isfinite(loss_out.loss)
+
+
+def test_bregman_loss_and_evo_step_single_host_transfer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify compute_evo_bregman_loss and EvoTask._step_evo issue zero .item() calls."""
+    from oplm.config import EvoRunConfig
+    from oplm.evo.training import EvoTask
+    from oplm.model.modeling_oplm import OplmEvoOutput
+
+    tok = get_tokenizer()
+    sample = BridgeSample(
+        seq_u="LAGVSERTID",
+        t_rem=0.25,
+        distance_t=0.40,
+        sub_budget=0.1,
+        has_sub_budget=True,
+        indel_budget=0.2,
+        has_indel_budget=True,
+        locked_mask=[0] * 12,
+        slot_locked=[0] * 11,
+        sub_edits=[(2, EVO_AA_TO_INDEX["W"])],
+        del_indices=[5],
+        ins_edits=[(3, 2, EVO_AA_TO_INDEX["G"])],
+    )
+    batch = collate_evo_batch([sample], tok, max_len=32, pack=True)
+    b, t = batch["input_ids"].shape
+    rates = EvoRateOutputs(
+        sub_rate=torch.full((b, t), 0.5, dtype=torch.float32),
+        sub_log_probs=torch.full((b, t, 20), -math.log(19.0), dtype=torch.float32),
+        del_rate=torch.full((b, t), 0.1, dtype=torch.float32),
+        ins_rate=torch.full((b, t), 0.1, dtype=torch.float32),
+        ins_log_probs=torch.full((b, t, 20), -math.log(20.0), dtype=torch.float32),
+    )
+
+    class _StubModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = OplmConfig(hidden_size=32, num_hidden_layers=1, num_attention_heads=4)
+
+        def forward(self, **kwargs: Any) -> OplmEvoOutput:
+            _ = kwargs
+            return OplmEvoOutput(logits=torch.zeros((b, t, 33)), evo_rates=rates)
+
+    item_calls = 0
+    tolist_calls = 0
+    orig_item = torch.Tensor.item
+    orig_tolist = torch.Tensor.tolist
+
+    def _counting_item(self: torch.Tensor) -> Any:
+        nonlocal item_calls
+        item_calls += 1
+        return orig_item(self)
+
+    def _counting_tolist(self: torch.Tensor) -> Any:
+        nonlocal tolist_calls
+        tolist_calls += 1
+        return orig_tolist(self)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.Tensor, "item", _counting_item)
+        mp.setattr(torch.Tensor, "tolist", _counting_tolist)
+        breakdown = compute_evo_bregman_loss(rates, batch)
+        assert item_calls == 0
+        assert tolist_calls == 1
+        assert "loss" in breakdown.metrics
+
+        item_calls = 0
+        tolist_calls = 0
+        task = EvoTask(EvoRunConfig())
+        step_res = task.step(_StubModel(), batch)
+        assert item_calls == 0
+        assert tolist_calls == 1
+        assert step_res.metrics["evo/loss"] == pytest.approx(breakdown.metrics["loss"], abs=1e-7)

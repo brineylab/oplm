@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -100,6 +100,7 @@ class EvolveResult:
     n_del: int
     n_steps: int
     locked_positions: tuple[int, ...]
+    sub_aa_counts: tuple[int, ...] = ()
 
 
 @dataclass
@@ -116,6 +117,7 @@ class _TrajectoryState:
     n_ins: int = 0
     n_del: int = 0
     n_steps: int = 0
+    sub_aa_counts: list[int] = field(default_factory=lambda: [0] * len(EVO_AA_ORDER))
 
     def is_done(self, max_total_steps: int) -> bool:
         return self.t_rem <= 0.0 or self.n_steps >= max_total_steps
@@ -128,6 +130,7 @@ class _TrajectoryState:
             n_del=self.n_del,
             n_steps=self.n_steps,
             locked_positions=tuple(idx for idx, flag in enumerate(self.locked) if flag),
+            sub_aa_counts=tuple(self.sub_aa_counts),
         )
 
 
@@ -309,6 +312,7 @@ def _step_trajectory(
             else:
                 aa_idx = int(_draw_aa_indices(sub_probs[pos_idx], rng, size=1)[0])
                 sub_actions[pos_idx] = EVO_AA_ORDER[aa_idx]
+                state.sub_aa_counts[aa_idx] += 1
 
     lam_dt = np.maximum(ins_r * dt, 0.0)
     ins_counts = np.where(lam_dt > 0.0, rng.poisson(lam_dt), 0)

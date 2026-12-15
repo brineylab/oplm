@@ -227,20 +227,18 @@ class EvoCTMCHead(nn.Module):
             )
 
         self.aa_token_ids: tuple[int, ...] = tuple(aa_token_ids)
+        self.vocab_size: int = int(config.vocab_size)
         self.min_rate = _MIN_RATE
         self.max_rate = float(config.evo_max_rate)
         self.width_mult = config.mup_width_mult()
         self.output_mult = config.mup_output_mult / self.width_mult
 
-        self.register_buffer(
-            "_aa_token_ids",
-            torch.tensor(self.aa_token_ids, dtype=torch.long),
-            persistent=False,
-        )
-        token_to_aa = torch.full((config.vocab_size,), -1, dtype=torch.long)
-        for idx, tid in enumerate(self.aa_token_ids):
-            token_to_aa[tid] = idx
-        self.register_buffer("_token_to_aa_idx", token_to_aa, persistent=False)
+        aa_ids_t, token_to_aa_t = self._build_lookup_tables(device=None)
+        self.register_buffer("_aa_token_ids", aa_ids_t, persistent=True)
+        self.register_buffer("_token_to_aa_idx", token_to_aa_t, persistent=True)
+        # Under HF/accelerate meta-device init, buffers materialize later via to_empty()
+        # with uninitialized memory; rebuild deterministically before first use.
+        self._tables_initialized: bool = not self._aa_token_ids.is_meta
 
         self.sub_rate_proj = _make_rate_proj(config.hidden_size, config.evo_prior_sub_rate)
         self.del_rate_proj = _make_rate_proj(config.hidden_size, config.evo_prior_indel_rate)
@@ -263,11 +261,44 @@ class EvoCTMCHead(nn.Module):
                 if proj.bias is not None:
                     nn.init.constant_(proj.bias, init_bias)
 
+    def _build_lookup_tables(
+        self, device: torch.device | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        aa_ids = torch.tensor(self.aa_token_ids, dtype=torch.long, device=device)
+        token_to_aa = torch.full((self.vocab_size,), -1, dtype=torch.long, device=device)
+        for idx, tid in enumerate(self.aa_token_ids):
+            token_to_aa[tid] = idx
+        return aa_ids, token_to_aa
+
+    def _ensure_tables(self, device: torch.device) -> None:
+        if device.type == "meta":
+            return
+        if (
+            self._tables_initialized
+            and not self._aa_token_ids.is_meta
+            and not self._token_to_aa_idx.is_meta
+            and self._aa_token_ids.device == device
+            and self._token_to_aa_idx.device == device
+        ):
+            return
+        aa_ids, token_to_aa = self._build_lookup_tables(device=device)
+        with torch.no_grad():
+            if self._aa_token_ids.is_meta or self._aa_token_ids.device != device:
+                self._aa_token_ids = aa_ids
+            else:
+                self._aa_token_ids.copy_(aa_ids)
+            if self._token_to_aa_idx.is_meta or self._token_to_aa_idx.device != device:
+                self._token_to_aa_idx = token_to_aa
+            else:
+                self._token_to_aa_idx.copy_(token_to_aa)
+        self._tables_initialized = True
+
     def warm_start_from_mlm_head(self, lm_head: nn.Module) -> None:
         """Copy ``lm_head`` dense, norm, and AA-restricted decoder into the insertion head."""
         dense: nn.Linear = lm_head.dense  # ty: ignore[invalid-assignment]  # OplmMLMHead attr
         norm: nn.Module = lm_head.norm  # ty: ignore[invalid-assignment]  # OplmMLMHead attr
         decoder: nn.Linear = lm_head.decoder  # ty: ignore[invalid-assignment]  # OplmMLMHead attr
+        self._ensure_tables(self.ins_decoder.weight.device)
         aa_ids = self._aa_token_ids.to(device=decoder.weight.device)
         with torch.no_grad():
             self.ins_dense.weight.copy_(dense.weight)
@@ -303,6 +334,7 @@ class EvoCTMCHead(nn.Module):
             min=self.min_rate, max=self.max_rate
         )
 
+        self._ensure_tables(lm_logits.device)
         sub_logits = lm_logits.index_select(-1, self._aa_token_ids).float()
         vocab_size = self._token_to_aa_idx.numel()
         in_bounds = (input_ids >= 0) & (input_ids < vocab_size)
