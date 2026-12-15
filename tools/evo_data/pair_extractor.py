@@ -75,6 +75,7 @@ SOURCE_PRESETS: dict[str, SourceBudget] = {
 _CANONICAL_SOURCES: frozenset[str] = frozenset({"trrosetta", "openproteinset", "uniref50"})
 _EVAL_SOURCES: frozenset[str] = frozenset({"uniref50_val", "uniref50_test"})
 _SHARD_FILE_RE = re.compile(r"^shard-(\d+)\.parquet$")
+_MAX_OPEN_WRITERS: int = 64
 _ENDPOINT_STAGE_SCHEMA: pa.Schema = pa.schema(
     [
         pa.field("ep_id", pa.string(), nullable=False),
@@ -1273,41 +1274,121 @@ def _sigterm_as_system_exit() -> Iterator[None]:
         signal.signal(signal.SIGTERM, previous)
 
 
-def _flush_bucket_rows(
-    bucket_dir: Path,
-    rows: list[dict[str, Any]],
-    part_seq: int,
-) -> int:
-    """Write ``rows`` as a scratch ``PAIR_SCHEMA`` Parquet file and clear ``rows``."""
-    if not rows:
-        return part_seq
-    table = _pairs_to_arrow_table(rows)
-    rows.clear()
-    _atomic_write_parquet(
-        table,
-        bucket_dir / f"part-{part_seq:06d}.parquet",
-        compression_level=1,
-        row_group_size=50_000,
-    )
-    del table
-    return part_seq + 1
+class _ArrowBucketWriters:
+    """Bounded-memory persistent ``ParquetWriter`` pool creating <= 1 file per bucket."""
 
+    def __init__(
+        self,
+        out_dir: Path,
+        schema: pa.Schema,
+        *,
+        prefix: str,
+        num_buckets: int,
+        flush_rows: int,
+        compression_level: int = 1,
+    ) -> None:
+        if num_buckets < 1:
+            raise ValueError(f"num_buckets must be >= 1, got {num_buckets}")
+        if flush_rows < 1:
+            raise ValueError(f"flush_rows must be >= 1, got {flush_rows}")
+        self._out_dir = out_dir
+        self._schema = schema
+        self._prefix = prefix
+        self._num_buckets = num_buckets
+        self._flush_rows = flush_rows
+        self._compression_level = compression_level
+        self._bufs: list[list[pa.Table]] = [[] for _ in range(num_buckets)]
+        self._buf_counts: list[int] = [0] * num_buckets
+        self._total_buffered = 0
+        self._writers: list[pq.ParquetWriter | None] = [None] * num_buckets
+        self.paths: dict[int, Path] = {}
+        self._closed = False
 
-def _flush_arrow_bucket_table(
-    bucket_dir: Path,
-    table: pa.Table,
-    part_seq: int,
-) -> int:
-    """Write an Arrow table chunk into a bucket scratch directory."""
-    if table.num_rows == 0:
-        return part_seq
-    _atomic_write_parquet(
-        table,
-        bucket_dir / f"part-{part_seq:06d}.parquet",
-        compression_level=1,
-        row_group_size=50_000,
-    )
-    return part_seq + 1
+    def __enter__(self) -> _ArrowBucketWriters:
+        return self
+
+    def __exit__(self, exc_type: Any, _exc: Any, _tb: Any) -> None:
+        if self._closed:
+            return
+        try:
+            if exc_type is None:
+                for b in range(self._num_buckets):
+                    self._flush_bucket(b)
+        finally:
+            self._close_writers()
+
+    def _open_writer(self, bucket_idx: int) -> pq.ParquetWriter:
+        writer = self._writers[bucket_idx]
+        if writer is None:
+            self._out_dir.mkdir(parents=True, exist_ok=True)
+            path = self._out_dir / f"{self._prefix}_{bucket_idx:05d}.parquet"
+            writer = pq.ParquetWriter(
+                path,
+                self._schema,
+                compression="zstd",
+                compression_level=self._compression_level,
+            )
+            self._writers[bucket_idx] = writer
+            self.paths[bucket_idx] = path
+        return writer
+
+    def write_table_now(self, bucket_idx: int, table: pa.Table) -> None:
+        """Write ``table`` immediately to ``bucket_idx``'s persistent Parquet writer."""
+        if table.num_rows == 0:
+            return
+        self._open_writer(bucket_idx).write_table(table)
+
+    def append_table(self, bucket_idx: int, table: pa.Table) -> None:
+        """Buffer ``table`` for ``bucket_idx`` and drain down to half watermark when full."""
+        if table.num_rows == 0:
+            return
+        self._bufs[bucket_idx].append(table)
+        self._buf_counts[bucket_idx] += table.num_rows
+        self._total_buffered += table.num_rows
+        if self._total_buffered >= self._flush_rows:
+            target = self._flush_rows // 2
+            while self._total_buffered > target:
+                largest = max(range(self._num_buckets), key=lambda idx: self._buf_counts[idx])
+                if self._buf_counts[largest] == 0:
+                    break
+                self._flush_bucket(largest)
+
+    def _flush_bucket(self, bucket_idx: int) -> None:
+        tbls = self._bufs[bucket_idx]
+        if not tbls:
+            return
+        combined = tbls[0] if len(tbls) == 1 else pa.concat_tables(tbls)
+        tbls.clear()
+        self._total_buffered -= self._buf_counts[bucket_idx]
+        self._buf_counts[bucket_idx] = 0
+        self.write_table_now(bucket_idx, combined)
+
+    def _close_writers(self) -> None:
+        self._closed = True
+        first_err: BaseException | None = None
+        for idx, writer in enumerate(self._writers):
+            if writer is not None:
+                self._writers[idx] = None
+                try:
+                    writer.close()
+                except BaseException as exc:
+                    if first_err is None:
+                        first_err = exc
+        for buf in self._bufs:
+            buf.clear()
+        self._total_buffered = 0
+        if first_err is not None:
+            raise first_err
+
+    def close(self) -> dict[int, Path]:
+        """Flush any buffered chunks, close all writers, and return written bucket paths."""
+        if not self._closed:
+            try:
+                for b in range(self._num_buckets):
+                    self._flush_bucket(b)
+            finally:
+                self._close_writers()
+        return dict(self.paths)
 
 
 def _extract_msas_to_pair_buckets(
@@ -1323,94 +1404,94 @@ def _extract_msas_to_pair_buckets(
     num_buckets: int,
     flush_rows: int,
 ) -> tuple[int, int]:
-    """Extract MSAs and spill rows partitioned by ``pair_id`` bucket in bounded memory."""
+    """Extract MSAs and spill rows into <= ``num_buckets`` persistent Parquet files."""
     pair_stage_dir.mkdir(parents=True, exist_ok=True)
     bucket_bufs: list[list[dict[str, Any]]] = [[] for _ in range(num_buckets)]
-    bucket_seqs = [0] * num_buckets
     buffered_rows = 0
     extracted_total = 0
     n_msas = 0
-    per_bucket_cap = max(1, flush_rows // max(1, min(num_buckets, 8)))
 
-    def _record_pairs(pairs: list[dict[str, Any]]) -> None:
-        nonlocal buffered_rows, extracted_total
-        for rec in pairs:
-            bucket_idx, _ = shard_bucket(str(rec["pair_id"]), num_buckets, seed=seed)
-            bucket_bufs[bucket_idx].append(rec)
-            buffered_rows += 1
-            extracted_total += 1
-            if len(bucket_bufs[bucket_idx]) >= per_bucket_cap:
-                n_flushed = len(bucket_bufs[bucket_idx])
-                bucket_seqs[bucket_idx] = _flush_bucket_rows(
-                    pair_stage_dir / f"b_{bucket_idx:03d}",
-                    bucket_bufs[bucket_idx],
-                    bucket_seqs[bucket_idx],
-                )
-                buffered_rows -= n_flushed
-        while buffered_rows >= flush_rows:
-            largest_idx = max(range(num_buckets), key=lambda idx: len(bucket_bufs[idx]))
-            n_flushed = len(bucket_bufs[largest_idx])
-            if n_flushed == 0:
-                break
-            bucket_seqs[largest_idx] = _flush_bucket_rows(
-                pair_stage_dir / f"b_{largest_idx:03d}",
-                bucket_bufs[largest_idx],
-                bucket_seqs[largest_idx],
-            )
-            buffered_rows -= n_flushed
+    with _ArrowBucketWriters(
+        pair_stage_dir,
+        PAIR_SCHEMA,
+        prefix="b",
+        num_buckets=num_buckets,
+        flush_rows=flush_rows,
+    ) as pair_writers:
 
-    if workers == 1:
-        for family_id, c30_cluster_id, a3m_text in msa_iter:
-            n_msas += 1
-            _record_pairs(
-                extract_pairs_from_msa(
-                    family_id,
-                    c30_cluster_id,
-                    source,
-                    a3m_text,
-                    max_proposals=max_proposals,
-                    max_retained=max_retained,
-                    seed=seed,
-                    align_backend=align_backend,
-                )
-            )
-    else:
-        ctx = mp.get_context("spawn")
-        batch_size = max(64, workers * 16)
-        pool = ctx.Pool(processes=workers)
-        try:
-            for batch in _iter_batches(msa_iter, batch_size):
-                n_msas += len(batch)
-                tasks = [
-                    (
+        def _flush_dict_bucket(bucket_idx: int) -> None:
+            nonlocal buffered_rows
+            rows = bucket_bufs[bucket_idx]
+            if not rows:
+                return
+            tbl = _pairs_to_arrow_table(rows)
+            buffered_rows -= len(rows)
+            rows.clear()
+            pair_writers.write_table_now(bucket_idx, tbl)
+
+        def _record_pairs(pairs: list[dict[str, Any]]) -> None:
+            nonlocal buffered_rows, extracted_total
+            for rec in pairs:
+                bucket_idx, _ = shard_bucket(str(rec["pair_id"]), num_buckets, seed=seed)
+                bucket_bufs[bucket_idx].append(rec)
+                buffered_rows += 1
+                extracted_total += 1
+            if buffered_rows >= flush_rows:
+                target = flush_rows // 2
+                while buffered_rows > target:
+                    largest_idx = max(range(num_buckets), key=lambda idx: len(bucket_bufs[idx]))
+                    if not bucket_bufs[largest_idx]:
+                        break
+                    _flush_dict_bucket(largest_idx)
+
+        if workers == 1:
+            for family_id, c30_cluster_id, a3m_text in msa_iter:
+                n_msas += 1
+                _record_pairs(
+                    extract_pairs_from_msa(
                         family_id,
                         c30_cluster_id,
                         source,
                         a3m_text,
-                        max_proposals,
-                        max_retained,
-                        seed,
-                        align_backend,
+                        max_proposals=max_proposals,
+                        max_retained=max_retained,
+                        seed=seed,
+                        align_backend=align_backend,
                     )
-                    for family_id, c30_cluster_id, a3m_text in batch
-                ]
-                chunksize = max(1, len(tasks) // (workers * 4))
-                for result_pairs in pool.map(_extract_msa_worker, tasks, chunksize=chunksize):
-                    _record_pairs(result_pairs)
-            pool.close()
-        except BaseException:
-            pool.terminate()
-            raise
-        finally:
-            pool.join()
+                )
+        else:
+            ctx = mp.get_context("spawn")
+            batch_size = max(64, workers * 16)
+            pool = ctx.Pool(processes=workers)
+            try:
+                for batch in _iter_batches(msa_iter, batch_size):
+                    n_msas += len(batch)
+                    tasks = [
+                        (
+                            family_id,
+                            c30_cluster_id,
+                            source,
+                            a3m_text,
+                            max_proposals,
+                            max_retained,
+                            seed,
+                            align_backend,
+                        )
+                        for family_id, c30_cluster_id, a3m_text in batch
+                    ]
+                    chunksize = max(1, len(tasks) // (workers * 4))
+                    for result_pairs in pool.map(_extract_msa_worker, tasks, chunksize=chunksize):
+                        _record_pairs(result_pairs)
+                pool.close()
+            except BaseException:
+                pool.terminate()
+                raise
+            finally:
+                pool.join()
 
-    for bucket_idx in range(num_buckets):
-        if bucket_bufs[bucket_idx]:
-            bucket_seqs[bucket_idx] = _flush_bucket_rows(
-                pair_stage_dir / f"b_{bucket_idx:03d}",
-                bucket_bufs[bucket_idx],
-                bucket_seqs[bucket_idx],
-            )
+        for bucket_idx in range(num_buckets):
+            _flush_dict_bucket(bucket_idx)
+
     return extracted_total, n_msas
 
 
@@ -1431,11 +1512,12 @@ def _select_spilled_exclusions(
 
     if extracted_total <= 5_000_000 and extracted_total * 4 <= total_exclude_rows:
         candidate_ids: list[str] = []
-        for pq_path in sorted(pair_stage_dir.rglob("part-*.parquet")):
-            tbl = pq.read_table(pq_path, columns=["pair_id"])
-            candidate_ids.extend(
-                str(pid) for pid in tbl.column("pair_id").to_pylist() if pid is not None
-            )
+        for pq_path in sorted(pair_stage_dir.rglob("*.parquet")):
+            pf = pq.ParquetFile(pq_path)
+            for batch in pf.iter_batches(batch_size=250_000, columns=["pair_id"]):
+                candidate_ids.extend(
+                    str(pid) for pid in batch.column("pair_id").to_pylist() if pid is not None
+                )
         candidate_set = _CompactPairIdSet.from_ids(candidate_ids)
         del candidate_ids
 
@@ -1467,49 +1549,46 @@ def _dedup_and_repartition_to_c30(
     exclude_set: _CompactPairIdSet,
     num_buckets: int,
     seed: int,
+    flush_rows: int,
 ) -> int:
-    """Subtract exclusions, deduplicate ``pair_id`` per bucket, and route by ``c30_cluster_id``."""
+    """Subtract exclusions, deduplicate ``pair_id``, and route to ``num_buckets`` c30 files."""
     c30_stage_dir.mkdir(parents=True, exist_ok=True)
-    c30_seqs = [0] * num_buckets
     deduped_total = 0
 
-    for bucket_idx in range(num_buckets):
-        b_dir = pair_stage_dir / f"b_{bucket_idx:03d}"
-        if not b_dir.is_dir():
-            continue
-        part_files = sorted(b_dir.glob("part-*.parquet"))
-        if not part_files:
-            shutil.rmtree(b_dir, ignore_errors=True)
-            continue
-
-        seen_pids: set[str] = set()
-        for pq_path in part_files:
-            tbl = pq.read_table(pq_path)
-            if tbl.num_rows == 0:
-                continue
-            pids = [str(x) for x in tbl.column("pair_id").to_pylist()]
-            c30s = [str(x) for x in tbl.column("c30_cluster_id").to_pylist()]
-            excl_mask = exclude_set.contains_mask(pids)
-
-            c30_groups: dict[int, list[int]] = defaultdict(list)
-            for row_idx, (pid, c30_id, is_excl) in enumerate(
-                zip(pids, c30s, excl_mask, strict=True)
-            ):
-                if bool(is_excl) or pid in seen_pids:
+    with _ArrowBucketWriters(
+        c30_stage_dir,
+        PAIR_SCHEMA,
+        prefix="c",
+        num_buckets=num_buckets,
+        flush_rows=flush_rows,
+    ) as c30_writers:
+        for pq_path in sorted(pair_stage_dir.glob("b_*.parquet")):
+            seen_pids: set[str] = set()
+            pf = pq.ParquetFile(pq_path)
+            for batch in pf.iter_batches(batch_size=100_000):
+                tbl = pa.Table.from_batches([batch], schema=PAIR_SCHEMA)
+                if tbl.num_rows == 0:
                     continue
-                seen_pids.add(pid)
-                c_bucket, _ = shard_bucket(c30_id, num_buckets, seed=seed)
-                c30_groups[c_bucket].append(row_idx)
-                deduped_total += 1
+                pids = [str(x) for x in tbl.column("pair_id").to_pylist()]
+                c30s = [str(x) for x in tbl.column("c30_cluster_id").to_pylist()]
+                excl_mask = exclude_set.contains_mask(pids)
 
-            for c_bucket, row_indices in c30_groups.items():
-                sub_tbl = tbl.take(row_indices)
-                c30_seqs[c_bucket] = _flush_arrow_bucket_table(
-                    c30_stage_dir / f"c_{c_bucket:03d}",
-                    sub_tbl,
-                    c30_seqs[c_bucket],
-                )
-        shutil.rmtree(b_dir, ignore_errors=True)
+                c30_groups: dict[int, list[int]] = defaultdict(list)
+                for row_idx, (pid, c30_id, is_excl) in enumerate(
+                    zip(pids, c30s, excl_mask, strict=True)
+                ):
+                    if bool(is_excl) or pid in seen_pids:
+                        continue
+                    seen_pids.add(pid)
+                    c_bucket, _ = shard_bucket(c30_id, num_buckets, seed=seed)
+                    c30_groups[c_bucket].append(row_idx)
+                    deduped_total += 1
+
+                for c_bucket, row_indices in c30_groups.items():
+                    c30_writers.append_table(c_bucket, tbl.take(row_indices))
+            seen_pids.clear()
+            del pf
+            pq_path.unlink(missing_ok=True)
     return deduped_total
 
 
@@ -1518,27 +1597,16 @@ def _cap_c30_buckets(
     capped_dir: Path,
     *,
     c30_cap: int,
-    num_buckets: int,
     seed: int,
 ) -> int:
-    """Apply deterministic bin-balanced ``c30_cap`` per ``c30_cluster_id`` bucket."""
+    """Apply deterministic bin-balanced ``c30_cap`` per ``c30_cluster_id`` bucket file."""
     capped_dir.mkdir(parents=True, exist_ok=True)
     capped_total = 0
 
-    for c_bucket in range(num_buckets):
-        c_dir = c30_stage_dir / f"c_{c_bucket:03d}"
-        if not c_dir.is_dir():
-            continue
-        part_files = sorted(c_dir.glob("part-*.parquet"))
-        if not part_files:
-            shutil.rmtree(c_dir, ignore_errors=True)
-            continue
-
-        tables = [pq.read_table(p) for p in part_files]
-        full_tbl = tables[0] if len(tables) == 1 else pa.concat_tables(tables)
-        tables.clear()
+    for c_path in sorted(c30_stage_dir.glob("c_*.parquet")):
+        full_tbl = pq.read_table(c_path)
+        c_path.unlink(missing_ok=True)
         if full_tbl.num_rows == 0:
-            shutil.rmtree(c_dir, ignore_errors=True)
             continue
 
         pids = [str(x) for x in full_tbl.column("pair_id").to_pylist()]
@@ -1570,13 +1638,12 @@ def _cap_c30_buckets(
             capped_total += capped_tbl.num_rows
             _atomic_write_parquet(
                 capped_tbl,
-                capped_dir / f"capped_{c_bucket:03d}.parquet",
+                capped_dir / f"capped_{c_path.stem}.parquet",
                 compression_level=1,
                 row_group_size=50_000,
             )
             del capped_tbl
         del full_tbl
-        shutil.rmtree(c_dir, ignore_errors=True)
     return capped_total
 
 
@@ -1592,7 +1659,7 @@ def _screen_spilled_endpoints(
     num_ep_buckets: int,
     flush_rows: int,
 ) -> tuple[set[str], dict[str, int]]:
-    """Deduplicate endpoints across hash buckets, write FASTA, and run MMseqs2 screens."""
+    """Deduplicate endpoints across <= ``num_ep_buckets`` Parquet files, write FASTA, and screen."""
     screens = _validate_holdout_screens(holdout_dir, screen_bit3=screen_bit3)
     if capped_total == 0:
         return set(), _build_screen_stats(
@@ -1608,67 +1675,45 @@ def _screen_spilled_endpoints(
     ep_stage_dir.mkdir(parents=True, exist_ok=True)
     screen_dir.mkdir(parents=True, exist_ok=True)
     try:
-        ep_buf_ids: list[list[str]] = [[] for _ in range(num_ep_buckets)]
-        ep_buf_seqs: list[list[str]] = [[] for _ in range(num_ep_buckets)]
-        ep_seqs = [0] * num_ep_buckets
-        buffered = 0
-        per_ep_cap = max(1, flush_rows // max(1, min(num_ep_buckets, 8)))
-
-        def _flush_ep_bucket(bucket_idx: int) -> None:
-            nonlocal buffered
-            if not ep_buf_ids[bucket_idx]:
-                return
-            tbl = pa.table(
-                {
-                    "ep_id": pa.array(ep_buf_ids[bucket_idx], type=pa.string()),
-                    "seq": pa.array(ep_buf_seqs[bucket_idx], type=pa.string()),
-                },
-                schema=_ENDPOINT_STAGE_SCHEMA,
-            )
-            buffered -= len(ep_buf_ids[bucket_idx])
-            ep_buf_ids[bucket_idx].clear()
-            ep_buf_seqs[bucket_idx].clear()
-            ep_seqs[bucket_idx] = _flush_arrow_bucket_table(
-                ep_stage_dir / f"ep_{bucket_idx:03d}",
-                tbl,
-                ep_seqs[bucket_idx],
-            )
-
-        for capped_path in sorted(capped_dir.glob("capped_*.parquet")):
-            pf = pq.ParquetFile(capped_path)
-            for batch in pf.iter_batches(batch_size=100_000, columns=["seq_a", "seq_b"]):
-                for col_name in ("seq_a", "seq_b"):
-                    for raw_seq in batch.column(col_name).to_pylist():
-                        seq = str(raw_seq)
-                        digest = _endpoint_digest(seq)
-                        ep_bucket = digest[0] % num_ep_buckets
-                        ep_buf_ids[ep_bucket].append(f"ep_{digest.hex()}")
-                        ep_buf_seqs[ep_bucket].append(seq)
-                        buffered += 1
-                        if len(ep_buf_ids[ep_bucket]) >= per_ep_cap:
-                            _flush_ep_bucket(ep_bucket)
-                while buffered >= flush_rows:
-                    largest = max(range(num_ep_buckets), key=lambda idx: len(ep_buf_ids[idx]))
-                    if not ep_buf_ids[largest]:
-                        break
-                    _flush_ep_bucket(largest)
-
-        for bucket_idx in range(num_ep_buckets):
-            _flush_ep_bucket(bucket_idx)
+        with _ArrowBucketWriters(
+            ep_stage_dir,
+            _ENDPOINT_STAGE_SCHEMA,
+            prefix="ep",
+            num_buckets=num_ep_buckets,
+            flush_rows=flush_rows,
+        ) as ep_writers:
+            for capped_path in sorted(capped_dir.glob("capped_*.parquet")):
+                pf = pq.ParquetFile(capped_path)
+                for batch in pf.iter_batches(batch_size=100_000, columns=["seq_a", "seq_b"]):
+                    per_bucket_ids: dict[int, list[str]] = defaultdict(list)
+                    per_bucket_seqs: dict[int, list[str]] = defaultdict(list)
+                    for col_name in ("seq_a", "seq_b"):
+                        for raw_seq in batch.column(col_name).to_pylist():
+                            seq = str(raw_seq)
+                            digest = _endpoint_digest(seq)
+                            ep_bucket = digest[0] % num_ep_buckets
+                            per_bucket_ids[ep_bucket].append(f"ep_{digest.hex()}")
+                            per_bucket_seqs[ep_bucket].append(seq)
+                    for ep_bucket, ids in per_bucket_ids.items():
+                        tbl = pa.table(
+                            {
+                                "ep_id": pa.array(ids, type=pa.string()),
+                                "seq": pa.array(per_bucket_seqs[ep_bucket], type=pa.string()),
+                            },
+                            schema=_ENDPOINT_STAGE_SCHEMA,
+                        )
+                        ep_writers.append_table(ep_bucket, tbl)
 
         query_fa = screen_dir / "endpoints.fa"
         unique_endpoints = 0
         with query_fa.open("w", encoding="utf-8") as fh:
-            for bucket_idx in range(num_ep_buckets):
-                ep_dir = ep_stage_dir / f"ep_{bucket_idx:03d}"
-                if not ep_dir.is_dir():
-                    continue
+            for ep_path in sorted(ep_stage_dir.glob("ep_*.parquet")):
                 seen_ep: set[str] = set()
-                for part_path in sorted(ep_dir.glob("part-*.parquet")):
-                    tbl = pq.read_table(part_path)
+                pf = pq.ParquetFile(ep_path)
+                for batch in pf.iter_batches(batch_size=100_000):
                     for ep_id, seq in zip(
-                        tbl.column("ep_id").to_pylist(),
-                        tbl.column("seq").to_pylist(),
+                        batch.column("ep_id").to_pylist(),
+                        batch.column("seq").to_pylist(),
                         strict=True,
                     ):
                         ep_s = str(ep_id)
@@ -1677,7 +1722,8 @@ def _screen_spilled_endpoints(
                             unique_endpoints += 1
                             fh.write(f">{ep_s}\n{seq}\n")
                 seen_ep.clear()
-                shutil.rmtree(ep_dir, ignore_errors=True)
+                del pf
+                ep_path.unlink(missing_ok=True)
         shutil.rmtree(ep_stage_dir, ignore_errors=True)
 
         hits_by_file, all_hits = _run_holdout_screens(
@@ -1709,51 +1755,55 @@ def _filter_and_route_to_bins(
     bin_stage_dir: Path,
     *,
     hit_ep_ids: set[str],
+    flush_rows: int,
 ) -> tuple[dict[str, int], int]:
-    """Drop endpoint-hit pairs and spill surviving rows into divergence-bin staging dirs."""
+    """Drop endpoint-hit pairs and spill surviving rows into <= 3 bin Parquet files."""
     bin_stage_dir.mkdir(parents=True, exist_ok=True)
+    bin_to_idx = {name: idx for idx, name in enumerate(DIVERGENCE_BINS)}
     bin_counts: dict[str, int] = {b: 0 for b in DIVERGENCE_BINS}
-    bin_seqs: dict[str, int] = {b: 0 for b in DIVERGENCE_BINS}
     kept_total = 0
 
-    for capped_path in sorted(capped_dir.glob("capped_*.parquet")):
-        tbl = pq.read_table(capped_path)
-        if tbl.num_rows == 0:
+    with _ArrowBucketWriters(
+        bin_stage_dir,
+        PAIR_SCHEMA,
+        prefix="bin",
+        num_buckets=len(DIVERGENCE_BINS),
+        flush_rows=flush_rows,
+    ) as bin_writers:
+        for capped_path in sorted(capped_dir.glob("capped_*.parquet")):
+            pf = pq.ParquetFile(capped_path)
+            for batch in pf.iter_batches(batch_size=100_000):
+                tbl = pa.Table.from_batches([batch], schema=PAIR_SCHEMA)
+                if tbl.num_rows == 0:
+                    continue
+
+                dists = [float(x) for x in tbl.column("distance_t").to_pylist()]
+                if hit_ep_ids:
+                    seq_as = tbl.column("seq_a").to_pylist()
+                    seq_bs = tbl.column("seq_b").to_pylist()
+                    keep_mask = [
+                        _endpoint_id(str(sa)) not in hit_ep_ids
+                        and _endpoint_id(str(sb)) not in hit_ep_ids
+                        for sa, sb in zip(seq_as, seq_bs, strict=True)
+                    ]
+                else:
+                    keep_mask = [True] * tbl.num_rows
+
+                by_bin: dict[str, list[int]] = {b: [] for b in DIVERGENCE_BINS}
+                for row_idx, (keep, t_val) in enumerate(zip(keep_mask, dists, strict=True)):
+                    if keep:
+                        by_bin[_route_distance_bin(t_val)].append(row_idx)
+
+                for bin_name in DIVERGENCE_BINS:
+                    indices = by_bin[bin_name]
+                    if not indices:
+                        continue
+                    sub_tbl = tbl.take(indices)
+                    bin_counts[bin_name] += sub_tbl.num_rows
+                    kept_total += sub_tbl.num_rows
+                    bin_writers.append_table(bin_to_idx[bin_name], sub_tbl)
+            del pf
             capped_path.unlink(missing_ok=True)
-            continue
-
-        dists = [float(x) for x in tbl.column("distance_t").to_pylist()]
-        if hit_ep_ids:
-            seq_as = tbl.column("seq_a").to_pylist()
-            seq_bs = tbl.column("seq_b").to_pylist()
-            keep_mask = [
-                _endpoint_id(str(sa)) not in hit_ep_ids and _endpoint_id(str(sb)) not in hit_ep_ids
-                for sa, sb in zip(seq_as, seq_bs, strict=True)
-            ]
-        else:
-            keep_mask = [True] * tbl.num_rows
-
-        by_bin: dict[str, list[int]] = {b: [] for b in DIVERGENCE_BINS}
-        for row_idx, (keep, t_val) in enumerate(zip(keep_mask, dists, strict=True)):
-            if keep:
-                by_bin[_route_distance_bin(t_val)].append(row_idx)
-
-        for bin_name in DIVERGENCE_BINS:
-            indices = by_bin[bin_name]
-            if not indices:
-                continue
-            sub_tbl = tbl.take(indices)
-            bin_counts[bin_name] += sub_tbl.num_rows
-            kept_total += sub_tbl.num_rows
-            bin_seqs[bin_name] = _flush_arrow_bucket_table(
-                bin_stage_dir / bin_name,
-                sub_tbl,
-                bin_seqs[bin_name],
-            )
-            del sub_tbl
-
-        del tbl
-        capped_path.unlink(missing_ok=True)
 
     return bin_counts, kept_total
 
@@ -1779,88 +1829,123 @@ def _write_sorted_shard(
     return int(sorted_tbl.num_rows)
 
 
-def _shuffle_one_bin_multi_shard(
-    bin_src_dir: Path,
-    bin_shard_stage: Path,
+def _split_and_write_shards(
+    src_path: Path,
+    stage_dir: Path,
     bin_out_dir: Path,
     *,
-    num_shards: int,
+    start_shard: int,
+    end_shard: int,
+    total_num_shards: int,
     seed: int,
     flush_rows: int,
-) -> list[int]:
-    """Partition, sort, and atomically write a multi-shard divergence bin out-of-core."""
-    bin_shard_stage.mkdir(parents=True, exist_ok=True)
-    part_files = sorted(bin_src_dir.glob("part-*.parquet"))
-    shard_seqs: dict[int, int] = defaultdict(int)
-    pending_tables: dict[int, list[pa.Table]] = defaultdict(list)
-    pending_rows: dict[int, int] = defaultdict(int)
-    total_pending = 0
-    per_shard_flush = max(1, flush_rows // max(1, min(num_shards, 16)))
+    max_open_writers: int,
+    shard_counts_out: list[int],
+    pass_id: int = 0,
+) -> None:
+    """Fan out ``src_path`` into ``[start_shard, end_shard)`` using <= ``max_open_writers`` FDs."""
+    span = end_shard - start_shard
+    if span <= 0:
+        src_path.unlink(missing_ok=True)
+        return
 
-    def _flush_shard_buf(shard_idx: int) -> None:
-        nonlocal total_pending
-        tbls = pending_tables.get(shard_idx)
-        if not tbls:
-            return
-        combined = tbls[0] if len(tbls) == 1 else pa.concat_tables(tbls)
-        tbls.clear()
-        total_pending -= pending_rows[shard_idx]
-        pending_rows[shard_idx] = 0
-        shard_seqs[shard_idx] = _flush_arrow_bucket_table(
-            bin_shard_stage / f"s_{shard_idx:05d}",
-            combined,
-            shard_seqs[shard_idx],
-        )
+    if span <= max_open_writers:
+        leaf_dir = stage_dir / f"leaf_{pass_id}_{start_shard}"
+        with _ArrowBucketWriters(
+            leaf_dir,
+            PAIR_SCHEMA,
+            prefix="s",
+            num_buckets=span,
+            flush_rows=flush_rows,
+        ) as shard_writers:
+            pf = pq.ParquetFile(src_path)
+            for batch in pf.iter_batches(batch_size=100_000):
+                tbl = pa.Table.from_batches([batch], schema=PAIR_SCHEMA)
+                if tbl.num_rows == 0:
+                    continue
+                pids = [str(x) for x in tbl.column("pair_id").to_pylist()]
+                groups: dict[int, list[int]] = defaultdict(list)
+                for row_idx, pid in enumerate(pids):
+                    shard_idx, _ = shard_bucket(pid, total_num_shards, seed=seed)
+                    groups[shard_idx - start_shard].append(row_idx)
+                for local_idx, indices in groups.items():
+                    shard_writers.append_table(local_idx, tbl.take(indices))
+            del pf
+        src_path.unlink(missing_ok=True)
 
-    for part_path in part_files:
-        tbl = pq.read_table(part_path)
-        if tbl.num_rows == 0:
-            continue
-        pids = [str(x) for x in tbl.column("pair_id").to_pylist()]
-        groups: dict[int, list[int]] = defaultdict(list)
-        for row_idx, pid in enumerate(pids):
-            shard_idx, _ = shard_bucket(pid, num_shards, seed=seed)
-            groups[shard_idx].append(row_idx)
-        for shard_idx, indices in groups.items():
-            sub_tbl = tbl.take(indices)
-            pending_tables[shard_idx].append(sub_tbl)
-            pending_rows[shard_idx] += sub_tbl.num_rows
-            total_pending += sub_tbl.num_rows
-            if pending_rows[shard_idx] >= per_shard_flush:
-                _flush_shard_buf(shard_idx)
-            while total_pending >= flush_rows:
-                largest_s = max(pending_rows, key=lambda idx: pending_rows[idx])
-                if pending_rows[largest_s] == 0:
-                    break
-                _flush_shard_buf(largest_s)
-        del tbl
+        written_paths = shard_writers.paths
+        for local_idx in range(span):
+            global_idx = start_shard + local_idx
+            s_path = written_paths.get(local_idx)
+            if s_path is not None and s_path.is_file():
+                shard_tbl = pq.read_table(s_path)
+                s_path.unlink(missing_ok=True)
+            else:
+                shard_tbl = pa.Table.from_pylist([], schema=PAIR_SCHEMA)
+            shard_counts_out[global_idx] = _write_sorted_shard(
+                shard_tbl,
+                bin_out_dir / f"shard-{global_idx:05d}.parquet",
+                num_shards=total_num_shards,
+                seed=seed,
+            )
+            del shard_tbl
+        shutil.rmtree(leaf_dir, ignore_errors=True)
+        return
 
-    for shard_idx in list(pending_tables):
-        _flush_shard_buf(shard_idx)
-    shutil.rmtree(bin_src_dir, ignore_errors=True)
+    group_size = math.ceil(span / max_open_writers)
+    num_groups = math.ceil(span / group_size)
+    coarse_dir = stage_dir / f"coarse_{pass_id}_{start_shard}"
+    with _ArrowBucketWriters(
+        coarse_dir,
+        PAIR_SCHEMA,
+        prefix="g",
+        num_buckets=num_groups,
+        flush_rows=flush_rows,
+    ) as coarse_writers:
+        pf = pq.ParquetFile(src_path)
+        for batch in pf.iter_batches(batch_size=100_000):
+            tbl = pa.Table.from_batches([batch], schema=PAIR_SCHEMA)
+            if tbl.num_rows == 0:
+                continue
+            pids = [str(x) for x in tbl.column("pair_id").to_pylist()]
+            groups_map: dict[int, list[int]] = defaultdict(list)
+            for row_idx, pid in enumerate(pids):
+                shard_idx, _ = shard_bucket(pid, total_num_shards, seed=seed)
+                groups_map[(shard_idx - start_shard) // group_size].append(row_idx)
+            for group_idx, indices in groups_map.items():
+                coarse_writers.append_table(group_idx, tbl.take(indices))
+        del pf
+    src_path.unlink(missing_ok=True)
 
-    shard_counts: list[int] = []
-    for shard_idx in range(num_shards):
-        s_dir = bin_shard_stage / f"s_{shard_idx:05d}"
-        s_parts = sorted(s_dir.glob("part-*.parquet")) if s_dir.is_dir() else []
-        if s_parts:
-            s_tables = [pq.read_table(p) for p in s_parts]
-            shard_tbl = s_tables[0] if len(s_tables) == 1 else pa.concat_tables(s_tables)
-            s_tables.clear()
+    coarse_paths = coarse_writers.paths
+    for group_idx in range(num_groups):
+        g_start = start_shard + group_idx * group_size
+        g_end = min(end_shard, g_start + group_size)
+        g_path = coarse_paths.get(group_idx)
+        if g_path is not None and g_path.is_file():
+            _split_and_write_shards(
+                g_path,
+                stage_dir,
+                bin_out_dir,
+                start_shard=g_start,
+                end_shard=g_end,
+                total_num_shards=total_num_shards,
+                seed=seed,
+                flush_rows=flush_rows,
+                max_open_writers=max_open_writers,
+                shard_counts_out=shard_counts_out,
+                pass_id=pass_id + 1,
+            )
         else:
-            shard_tbl = pa.Table.from_pylist([], schema=PAIR_SCHEMA)
-        rows_written = _write_sorted_shard(
-            shard_tbl,
-            bin_out_dir / f"shard-{shard_idx:05d}.parquet",
-            num_shards=num_shards,
-            seed=seed,
-        )
-        del shard_tbl
-        shutil.rmtree(s_dir, ignore_errors=True)
-        shard_counts.append(rows_written)
-
-    shutil.rmtree(bin_shard_stage, ignore_errors=True)
-    return shard_counts
+            empty_tbl = pa.Table.from_pylist([], schema=PAIR_SCHEMA)
+            for global_idx in range(g_start, g_end):
+                shard_counts_out[global_idx] = _write_sorted_shard(
+                    empty_tbl,
+                    bin_out_dir / f"shard-{global_idx:05d}.parquet",
+                    num_shards=total_num_shards,
+                    seed=seed,
+                )
+    shutil.rmtree(coarse_dir, ignore_errors=True)
 
 
 def _shuffle_bin_stage_to_shards(
@@ -1878,14 +1963,14 @@ def _shuffle_bin_stage_to_shards(
     bin_summaries: dict[str, dict[str, Any]] = {}
     total_rows = 0
 
-    for bin_name in DIVERGENCE_BINS:
+    for bin_idx, bin_name in enumerate(DIVERGENCE_BINS):
         total_bin_rows = int(bin_counts.get(bin_name, 0))
         bin_out_dir = out_dir / bin_name
-        bin_src_dir = bin_stage_dir / bin_name
+        bin_src_path = bin_stage_dir / f"bin_{bin_idx:05d}.parquet"
 
         if total_bin_rows == 0:
             _cleanup_stale_shards(bin_out_dir, num_shards=0)
-            shutil.rmtree(bin_src_dir, ignore_errors=True)
+            bin_src_path.unlink(missing_ok=True)
             bin_summaries[bin_name] = {
                 "rows": 0,
                 "num_shards": 0,
@@ -1898,10 +1983,8 @@ def _shuffle_bin_stage_to_shards(
         num_shards = max(1, math.ceil(total_bin_rows / pairs_per_shard))
 
         if num_shards == 1:
-            part_files = sorted(bin_src_dir.glob("part-*.parquet"))
-            tables = [pq.read_table(p) for p in part_files]
-            full_tbl = tables[0] if len(tables) == 1 else pa.concat_tables(tables)
-            tables.clear()
+            full_tbl = pq.read_table(bin_src_path)
+            bin_src_path.unlink(missing_ok=True)
             rows_written = _write_sorted_shard(
                 full_tbl,
                 bin_out_dir / "shard-00000.parquet",
@@ -1909,7 +1992,6 @@ def _shuffle_bin_stage_to_shards(
                 seed=seed,
             )
             del full_tbl
-            shutil.rmtree(bin_src_dir, ignore_errors=True)
             _cleanup_stale_shards(bin_out_dir, num_shards=1)
             bin_summaries[bin_name] = {
                 "rows": rows_written,
@@ -1918,13 +2000,18 @@ def _shuffle_bin_stage_to_shards(
             }
             continue
 
-        shard_counts = _shuffle_one_bin_multi_shard(
-            bin_src_dir,
+        shard_counts = [0] * num_shards
+        _split_and_write_shards(
+            bin_src_path,
             shard_stage_dir / bin_name,
             bin_out_dir,
-            num_shards=num_shards,
+            start_shard=0,
+            end_shard=num_shards,
+            total_num_shards=num_shards,
             seed=seed,
             flush_rows=flush_rows,
+            max_open_writers=_MAX_OPEN_WRITERS,
+            shard_counts_out=shard_counts,
         )
         _cleanup_stale_shards(bin_out_dir, num_shards=num_shards)
         bin_summaries[bin_name] = {
@@ -2001,6 +2088,7 @@ def _run_spilled_pipeline(
                 exclude_set=exclude_set,
                 num_buckets=spill_buckets,
                 seed=seed,
+                flush_rows=spill_flush_rows,
             )
             excluded_matches = len(exclude_set)
             del exclude_set
@@ -2010,7 +2098,6 @@ def _run_spilled_pipeline(
                 c30_stage_dir,
                 capped_dir,
                 c30_cap=c30_cap,
-                num_buckets=spill_buckets,
                 seed=seed,
             )
             shutil.rmtree(c30_stage_dir, ignore_errors=True)
@@ -2036,6 +2123,7 @@ def _run_spilled_pipeline(
                 capped_dir,
                 bin_stage_dir,
                 hit_ep_ids=hit_ep_ids,
+                flush_rows=spill_flush_rows,
             )
             shutil.rmtree(capped_dir, ignore_errors=True)
             screen_stats = {
