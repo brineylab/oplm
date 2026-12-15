@@ -18,6 +18,8 @@ from tools.evo_data.holdouts import (
     extract_structure_and_uniref_fastas,
     extract_trrosetta_test_fastas,
     main,
+    parse_mmcif_chains,
+    parse_pdb_seqres_chains,
     run_mmseqs_screen,
     select_bit3_valtest,
     write_shuffled_manifest,
@@ -167,22 +169,92 @@ def test_extract_trrosetta_test_fastas_gz_dedup_and_mmseqs(
     assert f">rep0\n{seq1}\n" == lf_clustered.read_text()
 
 
+def test_parse_pdb_seqres_chains_multichain_and_atom_fallback() -> None:
+    pdb_text = (
+        "SEQRES   1 A    4  ALA CYS ASP GLU\n"
+        "SEQRES   1 B    3  MET PHE GLY\n"
+        "SEQRES   1 C    4  DA DC DG DT\n"
+    )
+    chains = parse_pdb_seqres_chains(pdb_text)
+    assert chains == [("A", "ACDE"), ("B", "MFG")]
+
+    atom_only = (
+        "ATOM      1  CA  ALA A   1       0.0   0.0   0.0  1.00  0.00           C\n"
+        "ATOM      2  CB  ALA A   1       0.0   0.0   0.0  1.00  0.00           C\n"
+        "ATOM      3  CA  CYS A   2       0.0   0.0   0.0  1.00  0.00           C\n"
+        "ATOM      4  CA  MET B   1       0.0   0.0   0.0  1.00  0.00           C\n"
+        "ATOM      5  CA  VAL B   2       0.0   0.0   0.0  1.00  0.00           C\n"
+    )
+    assert parse_pdb_seqres_chains(atom_only) == [("A", "AC"), ("B", "MV")]
+
+
+def test_parse_mmcif_chains_loop_multi_entity_and_fallback() -> None:
+    loop_cif = (
+        "data_8ABC\n"
+        "loop_\n"
+        "_entity_poly.entity_id\n"
+        "_entity_poly.type\n"
+        "_entity_poly.pdbx_seq_one_letter_code\n"
+        "_entity_poly.pdbx_seq_one_letter_code_can\n"
+        "_entity_poly.pdbx_strand_id\n"
+        "1 'polypeptide(L)'\n"
+        ";ACDEF\n"
+        "GHIKL\n"
+        ";\n"
+        ";ACDEF\n"
+        "GHIKL\n"
+        ";\n"
+        "A,B\n"
+        "2 'polyribonucleotide' AUGC AUGC C\n"
+        "3 'polypeptide(L)' '(MSE)NPQ' MNPQ D\n"
+        "#\n"
+    )
+    chains = parse_mmcif_chains(loop_cif)
+    assert chains == [("1", "ACDEFGHIKL"), ("3", "MNPQ")]
+    assert all("ENTITYPOLY" not in seq for _, seq in chains)
+
+    poly_seq_cif = (
+        "data_9XYZ\n"
+        "loop_\n"
+        "_entity_poly_seq.entity_id\n"
+        "_entity_poly_seq.num\n"
+        "_entity_poly_seq.mon_id\n"
+        "1 1 ALA\n"
+        "1 2 GLY\n"
+        "1 2 SER\n"
+        "2 1 DA\n"
+        "2 2 DT\n"
+        "3 1 TRP\n"
+        "3 2 TYR\n"
+    )
+    assert parse_mmcif_chains(poly_seq_cif) == [("1", "AG"), ("3", "WY")]
+
+
 def test_extract_structure_and_uniref_fastas_pdb_targz_mmcif_and_parquet(tmp_path: Path) -> None:
     struct_dir = tmp_path / "struct"
     (struct_dir / "casp15_16").mkdir(parents=True)
     (struct_dir / "cameo").mkdir(parents=True)
 
-    # CASP PDB with SEQRES
+    # CASP multi-chain PDB with SEQRES (chains must stay separate)
     (struct_dir / "casp15_16" / "T1100.pdb").write_text(
-        "SEQRES   1 A    4  ALA CYS ASP GLU\nSEQRES   2 A    4  PHE GLY HIS ILE\n"
+        "SEQRES   1 A    4  ALA CYS ASP GLU\n"
+        "SEQRES   2 A    4  PHE GLY HIS ILE\n"
+        "SEQRES   1 B    3  VAL TRP TYR\n"
     )
-    # CAMEO mmCIF fallback with pdbx_seq_one_letter_code_can
-    (struct_dir / "cameo" / "8abc_A.cif").write_text(
-        "_entity_poly.entity_id 1\n"
+    # CAMEO multi-entity loop_ mmCIF
+    (struct_dir / "cameo" / "8abc.cif").write_text(
+        "loop_\n"
+        "_entity_poly.entity_id\n"
+        "_entity_poly.type\n"
         "_entity_poly.pdbx_seq_one_letter_code_can\n"
+        "_entity_poly.pdbx_strand_id\n"
+        "1 'polypeptide(L)'\n"
         ";MKTAYIAKQRQISFVKSHFSRQ\n"
         "LEERLGLIEVQAPILSRV\n"
         ";\n"
+        "A\n"
+        "2 'polyribonucleotide' AUGCAUGC B\n"
+        "3 'polypeptide(L)' PPPQQQRRR C\n"
     )
     # pdb40.tar.gz archive
     with tarfile.open(struct_dir / "pdb40.tar.gz", "w:gz") as tf:
@@ -217,24 +289,27 @@ def test_extract_structure_and_uniref_fastas_pdb_targz_mmcif_and_parquet(tmp_pat
     bit1_fa, bit2_fa, counts = extract_structure_and_uniref_fastas(struct_dir, uniref_dir, out_dir)
     assert bit1_fa.name == "bit1_struct.fa"
     assert bit2_fa.name == "bit2_uniref.fa"
-    bit1_text = bit1_fa.read_text()
+    bit1_lines = bit1_fa.read_text().splitlines()
     bit2_text = bit2_fa.read_text()
 
-    assert "ACDEFGHI" in bit1_text
-    assert "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV" in bit1_text
-    assert "KLM" in bit1_text
-    assert "ACDEFGHIKLMNPQRSTVWY" not in bit1_text
+    assert "ACDEFGHI" in bit1_lines
+    assert "VWY" in bit1_lines
+    assert "ACDEFGHIVWY" not in bit1_lines
+    assert "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV" in bit1_lines
+    assert "PPPQQQRRR" in bit1_lines
+    assert "KLM" in bit1_lines
+    assert "ACDEFGHIKLMNPQRSTVWY" not in bit1_lines
     assert "ACDEFGHIKLMNPQRSTVWY" in bit2_text
     assert "MKTAYIAKQRQ" in bit2_text
-    assert counts["casp15_16"] == 1
-    assert counts["cameo"] == 1
+    assert counts["casp15_16"] == 2
+    assert counts["cameo"] == 2
     assert counts["pdb40"] == 1
     assert counts["uniref_eval"] == 1
     assert counts["uniref_test"] == 1
 
-    # Also verify extracted pdb40/*.pdb directory takes precedence when present
-    (struct_dir / "pdb40").mkdir()
-    (struct_dir / "pdb40" / "2abcA.pdb").write_text("SEQRES   1 A    3  TRP TYR VAL\n")
+    # Also verify nested extracted pdb40 subdirectory traversal via rglob("*")
+    (struct_dir / "pdb40" / "nested").mkdir(parents=True)
+    (struct_dir / "pdb40" / "nested" / "2abcA.pdb").write_text("SEQRES   1 A    3  TRP TYR VAL\n")
     (struct_dir / "pdb40.tar.gz").unlink()
     bit1_dir, _, counts2 = extract_structure_and_uniref_fastas(struct_dir, uniref_dir, out_dir)
     assert "WYV" in bit1_dir.read_text()
@@ -436,11 +511,53 @@ def test_cli_freeze_only_and_freeze_and_manifest(
     assert (out_freeze / "holdouts" / "bit1_struct.fa").exists()
     assert (out_freeze / "holdouts" / "bit2_uniref.fa").exists()
     assert (out_freeze / "holdouts" / "holdout_summary.json").exists()
+    freeze_summary = json.loads((out_freeze / "holdouts" / "holdout_summary.json").read_text())
+    assert freeze_summary["bit0_stats"]["linclust_used"] is False
     assert not (out_freeze / ".work" / "manifest").exists()
+
+    # Upfront validation: freeze-and-manifest must fail fast if mmseqs_bin or input dirs are missing
+    out_missing_mm = tmp_path / "out_missing_mm"
+    with pytest.raises(FileNotFoundError, match="mmseqs"):
+        main(
+            [
+                "--mode",
+                "freeze-and-manifest",
+                "--trrosetta-test-dir",
+                str(tr_dir),
+                "--struct-eval-dir",
+                str(struct_dir),
+                "--uniref-eval-dir",
+                str(uniref_eval),
+                "--uniref-train-dir",
+                str(uniref_train),
+                "--out-dir",
+                str(out_missing_mm),
+                "--mmseqs-bin",
+                str(tmp_path / "missing_mmseqs"),
+            ]
+        )
+    assert not (out_missing_mm / "holdouts" / "bit0_leaves95.fa").exists()
+
+    with pytest.raises(FileNotFoundError, match="struct-eval-dir"):
+        main(
+            [
+                "--mode",
+                "freeze-only",
+                "--trrosetta-test-dir",
+                str(tr_dir),
+                "--struct-eval-dir",
+                str(tmp_path / "missing_struct"),
+                "--uniref-eval-dir",
+                str(uniref_eval),
+                "--out-dir",
+                str(tmp_path / "out_missing_struct"),
+            ]
+        )
 
     # 2. freeze-and-manifest mode with fake mmseqs binary and mocked run_mmseqs_screen
     mmseqs_bin = tmp_path / "mmseqs"
     mmseqs_bin.write_text("#!/bin/sh\n")
+    screen_calls: dict[str, tuple[float, float, int]] = {}
 
     def fake_screen(
         mm_bin: Path,
@@ -455,6 +572,7 @@ def test_cli_freeze_only_and_freeze_and_manifest(
         sensitivity: float = 5.7,
     ) -> set[str]:
         tname = target_fa.name
+        screen_calls[tname] = (min_seq_id, cov, cov_mode)
         if tname == "bit0_exemplars.fa":
             return {"hit_tr"}
         if tname == "bit0_leaves95.fa":
@@ -511,6 +629,16 @@ def test_cli_freeze_only_and_freeze_and_manifest(
     )
 
     split_data = json.loads((out_full / "holdouts" / "bit3_split.json").read_text())
+    assert screen_calls == {
+        "bit0_exemplars.fa": (0.30, 0.50, 1),
+        "bit0_leaves95.fa": (0.70, 0.80, 0),
+        "bit1_struct.fa": (0.30, 0.50, 1),
+        "bit2_uniref.fa": (0.70, 0.80, 0),
+        "bit3_evo_val.fa": (0.30, 0.50, 1),
+        "bit3_evo_test.fa": (0.30, 0.50, 1),
+    }
+    full_summary = json.loads((out_full / "holdouts" / "holdout_summary.json").read_text())
+    assert full_summary["bit0_stats"]["linclust_used"] is True
     assert set(split_data.keys()) == {"val", "test"}
     assert len(split_data["val"]) == 2 and len(split_data["test"]) == 2
     reserved = set(split_data["val"]) | set(split_data["test"])
