@@ -1,0 +1,112 @@
+# Stage 1 Arm B3: 80% Evo + 20% 1D+2D Distillation (t=None) anchor on alava 170M (~30.2B tokens).
+# Defaults AuxContactManager to cold-start (evo.distill_aux_init_from=null); pass
+#   evo.distill_aux_init_from=/path/to/a3/distill_aux.pt
+# to compare warm-starting the 2D contact head from A3.
+
+model:
+  hidden_size: 768
+  num_hidden_layers: 24
+  num_attention_heads: 12
+  norm_strategy: pre
+  max_position_embeddings: 2049
+  packed_attention: varlen
+  residual_gate: none
+  mup_enable: true
+  mup_base_width: 768
+  evo_enabled: true
+
+evo:
+  anchor_mode: distill
+  anchor_fraction: 0.20
+  anchor_loss_weight: 1.0
+  evo_head_lr_mult: 2.0
+  distill_aux_init_from: null
+  p_flip: 0.5
+  p_drop_budget: 0.50
+  p_indel_only_budget: 0.15
+  p_lock: 0.50
+  t_min: 0.005
+  eps_u: 0.02
+
+distill:
+  alpha: 0.5
+  temperature: 1.5
+  loss_type: forward_kl
+  contact_head: attention
+  contact_weight: 0.25
+  contact_layers: 6
+  contact_min_sep: 6
+
+train:
+  optimizer: muon
+  muon_adjust_lr_fn: original
+  lr: 0.002
+  min_lr: 0.0
+  adam_eps: 1.0e-15
+  weight_decay: 0.01
+  weight_decay_to_init: 0.1
+  embedding_weight_decay: 0.01
+  ema_decay: 0.999
+  tokens_per_step: 4196352
+  batch_tokens: 65568
+  scheduler: wsd_linear
+  max_steps: 7200
+  warmup_steps: 360
+  stable_steps: 4680
+  eval_every: {steps: 500}
+  save_every: 1000
+  keep_every_n_steps: 2000
+  auto_resume: true
+  init_from: null
+  parallelism: ddp
+  compile: true
+  compile_mode: max-autotune-no-cudagraphs
+  compile_dynamic: false
+  wandb_project: oplm-evo
+  wandb_run_name: 170m-b3-distill-anchor
+  output_dir: /mnt/data/briney/oplm-runs/evo/170m-b3-distill-anchor
+
+data:
+  pack_sequences: true
+  train:
+    trrosetta_short:
+      path: /mnt/data/oplm-evo-data/pairs/trrosetta/short
+      fraction: 0.30
+    trrosetta_medium:
+      path: /mnt/data/oplm-evo-data/pairs/trrosetta/medium
+      fraction: 0.40
+    trrosetta_deep:
+      path: /mnt/data/oplm-evo-data/pairs/trrosetta/deep
+      fraction: 0.30
+  anchor_train: /mnt/data/briney/oplm-data/uniref-distillation/
+  eval:
+    evo_bridge_val:
+      path: /mnt/data/oplm-evo-data/pairs/uniref50_val
+      type: evo_bridge
+      every: {steps: 500, at_start: true}
+      max_pairs: 2000
+      batch_size: 32
+      ck_num_sequences: 256
+      ck_dt_max: 0.05
+    proteingym_indels:
+      path: /mnt/data/briney/oplm-eval/proteingym_indels
+      type: proteingym_indels
+      every: {steps: 1000, at_start: true}
+      t_vep: 0.05
+      batch_size: 32
+      top_k_fraction: 0.1
+    proteingym_subs:
+      path: /mnt/data/briney/oplm-eval/proteingym_substitutions
+      type: proteingym
+      every: {steps: 1000, at_start: true}
+      scoring: wt_marginals
+      mask_batch_size: 64
+      top_k_fraction: 0.1
+    pdb40:
+      path: /mnt/data/briney/oplm-structure-evals/pdb40_256
+      type: structure
+      every: {steps: 1000, at_start: true}
+    cameo:
+      path: /mnt/data/briney/oplm-structure-evals/cameo_256
+      type: structure
+      every: {steps: 1000, at_start: true}

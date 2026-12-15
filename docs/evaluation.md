@@ -23,8 +23,10 @@ callbacks (`on_eval_end`); there are no eval output files.
 | `sequence` | implemented | `loss`, `accuracy`, `perplexity` | Masked-LM metrics over held-out parquet (same schema as training data). |
 | `structure` | implemented | `precision_at_L` | Unsupervised contact prediction from the categorical Jacobian over PDB/CIF structures. Also `precision_at_L_2`, `precision_at_L_5`. |
 | `antibody_cdr3` | implemented | `{loss,accuracy,perplexity}_{heavy,light,all}` | Per-position masked-LM metrics over antibody CDR3 residues, by chain type. |
-| `proteingym` | implemented | `spearman`, `auroc`, `top_k_precision` | ProteinGym DMS variant-effect prediction by per-position log-likelihood ratio. |
-| `proteingym_clinical` | implemented | `auroc` | ProteinGym clinical pathogenicity (Pathogenic vs Benign) by per-position log-likelihood ratio. |
+| `proteingym` | implemented | `spearman`, `auroc`, `top_k_precision` | ProteinGym DMS variant-effect prediction by per-position log-likelihood ratio (`masked_marginals`, `wt_marginals`, or `ctmc`). |
+| `proteingym_clinical` | implemented | `auroc` | ProteinGym clinical pathogenicity (Pathogenic vs Benign) by per-position log-likelihood ratio (`masked_marginals`, `wt_marginals`, or `ctmc`). |
+| `proteingym_indels` | implemented | `spearman`, `auroc`, `top_k_precision` | ProteinGym DMS or clinical indel variant-effect prediction via bidirectional CTMC rate ratio (`score_variants_ctmc`). |
+| `evo_bridge` | implemented | `loss`, `ins_del_ratio`, `rate_calibration_ratio`, `mode1a_budget_mae`, `ck_consistency_jsd`, `ck_rate_error` | Held-out Layer 2 pair bridge loss (with `short`/`medium`/`deep` and `sub`/`del`/`ins` breakdowns) and Chapman–Kolmogorov rollout consistency. |
 | `tape`, `proteinglue`, `everest` | stub | | Registered so configs parse; they raise `NotImplementedError` when run. |
 
 ### sequence
@@ -138,6 +140,8 @@ more tolerated. The `scoring` key picks the cost:
   log-probabilities from that forward pass (the ESM-1v protocol). Most accurate.
 - `wt_marginals`: one wild-type forward pass serves every mutation. Cheapest, for
   frequent in-training eval.
+- `ctmc`: bidirectional detailed-balance CTMC log-rate ratio via `score_variants_ctmc` at
+  probe time `t_vep` (requires `model.evo_enabled=true`; see [evo.md](evo.md)).
 
 `proteingym` reads DMS CSVs (`mutant`, `DMS_score`, `mutated_sequence`, optional
 `DMS_score_bin`; the wild-type is rebuilt from `mutated_sequence`). Metrics:
@@ -154,6 +158,25 @@ pathogenicity score is `-LLR` and a good model gets `auroc` above 0.5. AUROC is 
 Per-assay metrics are macro-averaged across assays. Assays whose wild-type exceeds the
 model context are skipped, as are assays degenerate for a metric (one AUROC class, a
 constant Spearman input). With no scorable assay the metric is `0.0`.
+
+### proteingym_indels
+
+`proteingym_indels` (`src/oplm/eval/tasks/proteingym_indels.py`) scores deletion, insertion,
+and compound indel assays via `score_variants_ctmc` (requiring `model.evo_enabled=true`). It
+reports `spearman`, `auroc`, and `top_k_precision` macro-averaged across scorable assays;
+setting `clinical: true` loads clinical indel CSVs and negates the CTMC LLR so higher
+scores predict pathogenicity. Per-task keys are in [config.md](config.md),
+*proteingym_indels*.
+
+### evo_bridge
+
+`evo_bridge` (`src/oplm/eval/tasks/evo_bridge.py`) evaluates held-out Layer 2 evolutionary
+pair shards (`short`, `medium`, `deep`) on deterministic per-pair seeds (requiring
+`model.evo_enabled=true`). It logs `loss` alongside `loss_{short,medium,deep}`,
+`loss_{sub,del,ins}`, `ins_del_ratio`, `rate_calibration_ratio`, `mode1a_budget_mae`, and
+Chapman–Kolmogorov rollout consistency (`ck_consistency_jsd`, `ck_rate_error` comparing
+direct `t = 0.6` predictions against `2 × 0.3` rollouts). Per-task keys are in
+[config.md](config.md), *evo_bridge*.
 
 ## Scheduling during training
 
