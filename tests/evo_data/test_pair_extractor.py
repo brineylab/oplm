@@ -4,8 +4,14 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import random
-from typing import TYPE_CHECKING, Any
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -15,6 +21,9 @@ from tools.evo_data.alignment import LG_ALPHABET, LG_PI
 from tools.evo_data.pair_extractor import (
     SOURCE_PRESETS,
     SourceBudget,
+    _CompactPairIdSet,
+    _run_spilled_pipeline,
+    _select_spilled_exclusions,
     dedup_and_cap_pairs,
     extract_pairs_from_msa,
     filter_pairs_by_endpoint_hits,
@@ -35,12 +44,10 @@ from tools.evo_data.schemas import (
     MSA_SCHEMA,
     PAIR_SCHEMA,
     apply_cigar,
+    canonicalize_pair,
     divergence_bin,
     shard_bucket,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def _sample_protein(seed: int, length: int = 120) -> str:
@@ -367,12 +374,24 @@ def test_screen_pair_endpoints_thresholds_and_bit3_toggle(
         "bit3_evo_val.fa": (0.30, 0.50, 1, 8),
         "bit3_evo_test.fa": (0.30, 0.50, 1, 8),
     }
-    assert all(not d.exists() for d in observed_tmp_dirs)
+    assert len(observed_tmp_dirs) == 6
+    assert len(set(observed_tmp_dirs)) == 6
+    assert {d.name for d in observed_tmp_dirs} == {
+        "bit0_exemplars",
+        "bit0_leaves95",
+        "bit1_struct",
+        "bit2_uniref",
+        "bit3_evo_val",
+        "bit3_evo_test",
+    }
+    assert len({d.parent for d in observed_tmp_dirs}) == 1
+    assert all(not d.exists() and not d.parent.exists() for d in observed_tmp_dirs)
 
     # With screen_bit3=False, bit3 FASTAs are neither required nor screened
     (holdout_dir / "bit3_evo_val.fa").unlink()
     (holdout_dir / "bit3_evo_test.fa").unlink()
     recorded_calls.clear()
+    observed_tmp_dirs.clear()
     kept_eval, stats_eval = screen_pair_endpoints(
         pairs, holdout_dir, mmseqs_bin=mmseqs_bin, threads=4, screen_bit3=False
     )
@@ -384,6 +403,8 @@ def test_screen_pair_endpoints_thresholds_and_bit3_toggle(
         "bit1_struct.fa",
         "bit2_uniref.fa",
     }
+    assert len(observed_tmp_dirs) == 4 and len(set(observed_tmp_dirs)) == 4
+    assert all(not d.exists() and not d.parent.exists() for d in observed_tmp_dirs)
 
     with pytest.raises(FileNotFoundError, match="bit3_evo_val.fa"):
         screen_pair_endpoints(
@@ -797,3 +818,324 @@ def test_cli_end_to_end_parquet_a3m_val_split_and_workers(
                 str(tmp_path / "missing_mmseqs"),
             ]
         )
+
+
+def test_compact_pair_id_set_and_spilled_exclusion_strategies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hex_a = canonicalize_pair("A" * 60, "C" * 60, "60X")[3]
+    hex_b = "0000000000000000"
+    hex_c = "ffffffffffffffff"
+    non_hex = "pid_custom"
+
+    cset = _CompactPairIdSet.from_ids([hex_c, hex_a, hex_b, hex_a, non_hex])
+    assert len(cset) == 4
+    assert bool(cset) is True
+    mask = cset.contains_mask([hex_a, "1234567890abcdef", hex_b, hex_c, non_hex, "other"])
+    assert mask.tolist() == [True, False, True, True, True, False]
+
+    empty_set = _CompactPairIdSet.empty()
+    assert len(empty_set) == 0 and bool(empty_set) is False
+    assert empty_set.contains_mask([hex_a]).tolist() == [False]
+
+    # Write 20 excluded pair_ids into exclude_dir, and 2 candidate pair_ids into pair_stage
+    excl_dir = tmp_path / "excl"
+    excl_dir.mkdir()
+    excl_ids = [f"{i:016x}" for i in range(20)]
+    pq.write_table(pa.table({"pair_id": excl_ids}), excl_dir / "shard-00000.parquet")
+
+    pair_stage = tmp_path / "pair_stage"
+    (pair_stage / "b_000").mkdir(parents=True)
+    pq.write_table(
+        pa.table({"pair_id": [excl_ids[5], "aaaaaaaaaaaaaaaa"]}),
+        pair_stage / "b_000" / "part-000000.parquet",
+    )
+
+    # Strategy 1 (extracted_total * 4 <= total_exclude_rows): must NOT call from_parquet_dirs
+    orig_from_dirs = _CompactPairIdSet.from_parquet_dirs
+
+    def fail_if_called(_cls: Any, _dirs: Any) -> Any:
+        raise AssertionError("Strategy 1 should stream exclude dirs instead of loading all IDs")
+
+    monkeypatch.setattr(_CompactPairIdSet, "from_parquet_dirs", classmethod(fail_if_called))
+    res_small, n_excl = _select_spilled_exclusions([excl_dir], pair_stage, extracted_total=2)
+    assert n_excl == 20
+    assert len(res_small) == 1
+    assert res_small.contains_mask([excl_ids[5], excl_ids[0], "aaaaaaaaaaaaaaaa"]).tolist() == [
+        True,
+        False,
+        False,
+    ]
+
+    # Strategy 2 (large extracted_total relative to exclude_dir_rows): uses compact uint64 array
+    monkeypatch.setattr(_CompactPairIdSet, "from_parquet_dirs", orig_from_dirs)
+    res_large, n_excl2 = _select_spilled_exclusions([excl_dir], pair_stage, extracted_total=15)
+    assert n_excl2 == 20
+    assert len(res_large) == 20
+    assert res_large.contains_mask([excl_ids[0], excl_ids[19], "aaaaaaaaaaaaaaaa"]).tolist() == [
+        True,
+        True,
+        False,
+    ]
+
+
+def test_spilled_pipeline_matches_in_memory_pipeline_exactly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holdout_dir = tmp_path / "holdouts"
+    _make_holdout_bundle(holdout_dir, include_bit3=True)
+    mmseqs_bin = tmp_path / "mmseqs"
+    mmseqs_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    # Build MSAs spanning short, medium, and deep distances, plus cross-c30 dup and endpoint hit.
+    q_cap = _sample_protein(301, 100)
+    h_short = [
+        _mutate_positions(q_cap, list(range(k, 90, 12)), shift=(k % 5) + 1) for k in range(3)
+    ]
+    h_med = [_mutate_positions(q_cap, list(range(k, 95, 3)), shift=(k % 5) + 1) for k in range(3)]
+    h_deep = [
+        _mutate_positions(q_cap, [i for i in range(100) if (i + k) % 3 != 0], shift=(k % 5) + 1)
+        for k in range(3)
+    ]
+    h_contam = _mutate_positions(q_cap, list(range(1, 95, 11)), shift=4)
+
+    q_dup = _sample_protein(302, 100)
+    h_dup = _mutate_positions(q_dup, list(range(2, 92, 10)), shift=2)
+    q_excl = _sample_protein(303, 100)
+    h_excl = _mutate_positions(q_excl, list(range(3, 93, 10)), shift=3)
+
+    msas = [
+        (
+            "fam_cap",
+            "C_CAP",
+            "\n".join(
+                [f">fam_cap\n{q_cap}"]
+                + [f">hs_{i}\n{s}" for i, s in enumerate(h_short)]
+                + [f">hm_{i}\n{s}" for i, s in enumerate(h_med)]
+                + [f">hd_{i}\n{s}" for i, s in enumerate(h_deep)]
+                + [f">h_contam\n{h_contam}"]
+            ),
+        ),
+        ("fam_dup_a", "C_DUP_A", f">fam_dup_a\n{q_dup}\n>hd\n{h_dup}\n"),
+        ("fam_dup_b", "C_DUP_B", f">fam_dup_b\n{q_dup}\n>hd\n{h_dup}\n"),
+        ("fam_excl", "C_EXCL", f">fam_excl\n{q_excl}\n>he\n{h_excl}\n"),
+    ]
+
+    # Pre-seed exclude_dir with the exact pair_id from (q_excl, h_excl)
+    excl_pairs = extract_pairs_from_msa(
+        "fam_excl",
+        "C_EXCL",
+        "uniref50",
+        msas[3][2],
+        max_proposals=8,
+        max_retained=8,
+        seed=42,
+        align_backend="biopython",
+    )
+    assert len(excl_pairs) == 1
+    excl_dir = tmp_path / "prior_pairs"
+    write_bin_sharded_pairs(excl_pairs, excl_dir, pairs_per_shard=10, seed=42)
+
+    def fake_screen(
+        _mm_bin: Path,
+        query_fa: Path,
+        target_fa: Path,
+        _tmp_dir: Path,
+        *,
+        min_seq_id: float,
+        cov: float,
+        cov_mode: int,
+        threads: int,
+        sensitivity: float = 5.7,
+    ) -> set[str]:
+        seq_to_qid: dict[str, str] = {}
+        cur_id = ""
+        for line in query_fa.read_text(encoding="utf-8").splitlines():
+            if line.startswith(">"):
+                cur_id = line[1:].strip()
+            elif line.strip():
+                seq_to_qid[line.strip()] = cur_id
+        if target_fa.name == "bit1_struct.fa" and h_contam in seq_to_qid:
+            return {seq_to_qid[h_contam]}
+        return set()
+
+    import tools.evo_data.pair_extractor as pe_mod
+
+    monkeypatch.setattr(pe_mod, "run_mmseqs_screen", fake_screen)
+
+    # 1. In-memory reference pipeline
+    raw_inmem: list[dict[str, Any]] = []
+    for fid, c30_id, a3m in msas:
+        raw_inmem.extend(
+            extract_pairs_from_msa(
+                fid,
+                c30_id,
+                "uniref50",
+                a3m,
+                max_proposals=16,
+                max_retained=16,
+                seed=42,
+                align_backend="biopython",
+            )
+        )
+    excl_ids = load_pair_ids_from_dirs([excl_dir])
+    capped_inmem = dedup_and_cap_pairs(raw_inmem, c30_cap=4, exclude_pair_ids=excl_ids, seed=42)
+    screened_inmem, _ = screen_pair_endpoints(
+        capped_inmem, holdout_dir, mmseqs_bin=mmseqs_bin, threads=1, screen_bit3=True
+    )
+    inmem_out = tmp_path / "inmem_out"
+    write_bin_sharded_pairs(screened_inmem, inmem_out, pairs_per_shard=2, seed=42)
+
+    # 2. Out-of-core spilled pipeline forced to flush every 2 rows across 3 buckets
+    scratch_root = tmp_path / "scratch_tmp"
+    scratch_root.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch_root))
+
+    spilled_out = tmp_path / "spilled_out"
+    summary = _run_spilled_pipeline(
+        msas,
+        source="uniref50",
+        holdout_dir=holdout_dir,
+        out_dir=spilled_out,
+        exclude_pairs_dirs=[excl_dir],
+        mmseqs_bin=mmseqs_bin,
+        align_backend="biopython",
+        max_proposals=16,
+        c30_cap=4,
+        pairs_per_shard=2,
+        workers=1,
+        seed=42,
+        screen_bit3=True,
+        spill_buckets=3,
+        spill_flush_rows=2,
+    )
+    assert summary["write_summary"]["total_rows"] == len(screened_inmem)
+    assert list(scratch_root.iterdir()) == []
+
+    # Verify bit-for-bit identical Parquet files across every bin and shard
+    inmem_rel = sorted(p.relative_to(inmem_out) for p in inmem_out.rglob("*.parquet"))
+    spilled_rel = sorted(p.relative_to(spilled_out) for p in spilled_out.rglob("*.parquet"))
+    assert inmem_rel == spilled_rel and len(inmem_rel) >= 2
+    for rel_path in inmem_rel:
+        assert pq.read_table(spilled_out / rel_path).equals(pq.read_table(inmem_out / rel_path))
+
+
+def test_sigterm_cleans_up_screen_and_spilled_scratch_dirs(tmp_path: Path) -> None:
+    holdout_dir = tmp_path / "holdouts"
+    _make_holdout_bundle(holdout_dir, include_bit3=True)
+
+    scratch_root = tmp_path / "scratch_tmp"
+    scratch_root.mkdir()
+    ready_file = tmp_path / "mmseqs_ready"
+
+    # Fake mmseqs script signals readiness once 'search' begins and waits for SIGTERM.
+    mmseqs_bin = tmp_path / "mmseqs"
+    mmseqs_bin.write_text(
+        "\n".join(
+            [
+                "#!/bin/sh",
+                'if [ "$1" = "search" ]; then',
+                f'  echo "$4" > "{ready_file}"',
+                "  sleep 30",
+                "fi",
+                "exit 0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    mmseqs_bin.chmod(0o755)
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(repo_root),
+        "TMPDIR": str(scratch_root),
+    }
+
+    # Part A: SIGTERM inside screen_pair_endpoints deletes evo_endpoint_screen_* temp dir
+    script_screen = (
+        "from pathlib import Path\n"
+        "from tools.evo_data.pair_extractor import screen_pair_endpoints\n"
+        f"pairs = [{{'pair_id': 'p1', 'seq_a': {'A' * 60!r}, 'seq_b': {'C' * 60!r}}}]\n"
+        f"screen_pair_endpoints(pairs, Path({str(holdout_dir)!r}), "
+        f"mmseqs_bin=Path({str(mmseqs_bin)!r}), threads=1, screen_bit3=True)\n"
+    )
+    proc_screen = subprocess.Popen(
+        [sys.executable, "-c", script_screen],
+        env=env,
+        cwd=str(repo_root),
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists():
+            if proc_screen.poll() is not None:
+                raise AssertionError(
+                    f"screen_pair_endpoints child exited early ({proc_screen.returncode})"
+                )
+            if time.monotonic() > deadline:
+                raise TimeoutError("Timed out waiting for fake mmseqs search in Part A")
+            time.sleep(0.05)
+
+        assert any(p.name.startswith("evo_endpoint_screen_") for p in scratch_root.iterdir())
+        os.kill(proc_screen.pid, signal.SIGTERM)
+        rc = proc_screen.wait(timeout=10.0)
+        assert rc != 0
+    finally:
+        if proc_screen.poll() is None:
+            proc_screen.kill()
+            proc_screen.wait(timeout=5.0)
+    assert list(scratch_root.iterdir()) == []
+
+    # Part B: SIGTERM during CLI main() deletes evo_pairs_work_* and screen dirs
+    ready_file.unlink(missing_ok=True)
+    tr_in = tmp_path / "tr_a3m"
+    tr_in.mkdir()
+    q = _sample_protein(401, 80)
+    h = _mutate_positions(q, list(range(5, 75, 10)), shift=1)
+    (tr_in / "fam0.a3m").write_text(f">fam0\n{q}\n>h0\n{h}\n", encoding="utf-8")
+
+    out_dir = tmp_path / "out_sigterm"
+    proc_cli = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "tools.evo_data.pair_extractor",
+            "--source",
+            "trrosetta",
+            "--input-dir",
+            str(tr_in),
+            "--input-format",
+            "a3m-dir",
+            "--holdout-dir",
+            str(holdout_dir),
+            "--out-dir",
+            str(out_dir),
+            "--workers",
+            "1",
+            "--mmseqs-bin",
+            str(mmseqs_bin),
+            "--align-backend",
+            "biopython",
+        ],
+        env=env,
+        cwd=str(repo_root),
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists():
+            if proc_cli.poll() is not None:
+                raise AssertionError(f"CLI child exited early ({proc_cli.returncode})")
+            if time.monotonic() > deadline:
+                raise TimeoutError("Timed out waiting for fake mmseqs search in Part B")
+            time.sleep(0.05)
+
+        assert any(p.name.startswith("evo_pairs_work_") for p in scratch_root.iterdir())
+        os.kill(proc_cli.pid, signal.SIGTERM)
+        rc = proc_cli.wait(timeout=10.0)
+        assert rc != 0
+    finally:
+        if proc_cli.poll() is None:
+            proc_cli.kill()
+            proc_cli.wait(timeout=5.0)
+    assert list(scratch_root.iterdir()) == []

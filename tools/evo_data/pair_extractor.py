@@ -75,6 +75,12 @@ SOURCE_PRESETS: dict[str, SourceBudget] = {
 _CANONICAL_SOURCES: frozenset[str] = frozenset({"trrosetta", "openproteinset", "uniref50"})
 _EVAL_SOURCES: frozenset[str] = frozenset({"uniref50_val", "uniref50_test"})
 _SHARD_FILE_RE = re.compile(r"^shard-(\d+)\.parquet$")
+_ENDPOINT_STAGE_SCHEMA: pa.Schema = pa.schema(
+    [
+        pa.field("ep_id", pa.string(), nullable=False),
+        pa.field("seq", pa.string(), nullable=False),
+    ]
+)
 
 _REQUIRED_HOLDOUT_SCREENS: tuple[tuple[str, float, float, int], ...] = (
     ("bit0_exemplars.fa", 0.30, 0.50, 1),
@@ -100,6 +106,30 @@ def _atomic_write_text(path: Path, text: str) -> None:
     try:
         tmp_path.write_text(text, encoding="utf-8")
         tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_parquet(
+    table: pa.Table,
+    final_path: Path,
+    *,
+    compression_level: int = 3,
+    row_group_size: int = 10_000,
+) -> None:
+    """Write ``table`` to ``final_path`` atomically as zstd Parquet."""
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = final_path.with_name(f".{final_path.name}.tmp.{os.getpid()}")
+    try:
+        pq.write_table(
+            table,
+            tmp_path,
+            compression="zstd",
+            compression_level=compression_level,
+            row_group_size=row_group_size,
+        )
+        tmp_path.replace(final_path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -136,6 +166,156 @@ def _infer_db_source(canonical_source: str, id_a: str, id_b: str) -> str:
     if a_env or b_env:
         return "uniref30+envdb"
     return "uniref30"
+
+
+def _endpoint_digest(seq: str) -> bytes:
+    """Return a collision-resistant 128-bit BLAKE2b digest for an endpoint sequence."""
+    return hashlib.blake2b(seq.encode("utf-8"), digest_size=16).digest()
+
+
+def _endpoint_id(seq: str) -> str:
+    """Return a deterministic FASTA ID for an endpoint sequence."""
+    return f"ep_{_endpoint_digest(seq).hex()}"
+
+
+def _try_parse_hex64_batch(ids: Sequence[str]) -> tuple[np.ndarray, list[tuple[int, str]]]:
+    """Parse 16-char hex IDs into native ``uint64`` alongside any non-hex fallback items."""
+    if not ids:
+        return np.empty(0, dtype=np.uint64), []
+    if all(len(s) == 16 for s in ids):
+        try:
+            raw = bytes.fromhex("".join(ids))
+            if len(raw) == 8 * len(ids):
+                arr = np.frombuffer(raw, dtype=np.dtype(">u8")).astype(np.uint64)
+                return arr, []
+        except ValueError:
+            pass
+
+    arr = np.empty(len(ids), dtype=np.uint64)
+    fallback: list[tuple[int, str]] = []
+    for idx, val in enumerate(ids):
+        if len(val) == 16:
+            try:
+                arr[idx] = int(val, 16)
+                continue
+            except ValueError:
+                pass
+        arr[idx] = 0
+        fallback.append((idx, val))
+    return arr, fallback
+
+
+def _dedup_sorted_u64(arr: np.ndarray) -> np.ndarray:
+    """Sort and deduplicate a 1D ``uint64`` array with minimal extra copies."""
+    if arr.size <= 1:
+        return np.ascontiguousarray(arr, dtype=np.uint64)
+    arr.sort()
+    keep = np.empty(arr.size, dtype=bool)
+    keep[0] = True
+    keep[1:] = arr[1:] != arr[:-1]
+    if bool(keep.all()):
+        return arr
+    return np.ascontiguousarray(arr[keep], dtype=np.uint64)
+
+
+class _CompactPairIdSet:
+    """Memory-compact membership set storing 16-char hex ``pair_id``s as sorted ``uint64``."""
+
+    def __init__(self, sorted_u64: np.ndarray, fallback_strs: frozenset[str]) -> None:
+        self._u64 = sorted_u64
+        self._fallback = fallback_strs
+
+    @classmethod
+    def empty(cls) -> _CompactPairIdSet:
+        return cls(np.empty(0, dtype=np.uint64), frozenset())
+
+    @classmethod
+    def from_ids(cls, pair_ids: Iterable[str]) -> _CompactPairIdSet:
+        batch = list(pair_ids)
+        if not batch:
+            return cls.empty()
+        arr, fb_pairs = _try_parse_hex64_batch(batch)
+        if not fb_pairs:
+            return cls(_dedup_sorted_u64(arr), frozenset())
+        fb_indices = {idx for idx, _ in fb_pairs}
+        keep_mask = np.ones(len(batch), dtype=bool)
+        for idx in fb_indices:
+            keep_mask[idx] = False
+        hex_u64 = _dedup_sorted_u64(arr[keep_mask].copy())
+        return cls(hex_u64, frozenset(val for _, val in fb_pairs))
+
+    @classmethod
+    def from_parquet_dirs(cls, dirs: Sequence[Path]) -> _CompactPairIdSet:
+        """Stream all ``pair_id`` values from Parquet directories into sorted ``uint64``."""
+        parquet_files = _collect_parquet_files(dirs)
+        if not parquet_files:
+            return cls.empty()
+
+        u64_chunks: list[np.ndarray] = []
+        fallback: set[str] = set()
+        for pq_path in parquet_files:
+            pf = pq.ParquetFile(pq_path)
+            for batch in pf.iter_batches(batch_size=250_000, columns=["pair_id"]):
+                pids = [str(x) for x in batch.column("pair_id").to_pylist() if x is not None]
+                if not pids:
+                    continue
+                arr, fb_pairs = _try_parse_hex64_batch(pids)
+                if not fb_pairs:
+                    u64_chunks.append(arr)
+                else:
+                    keep_mask = np.ones(len(pids), dtype=bool)
+                    for idx, val in fb_pairs:
+                        keep_mask[idx] = False
+                        fallback.add(val)
+                    if bool(keep_mask.any()):
+                        u64_chunks.append(arr[keep_mask].copy())
+
+        if not u64_chunks:
+            return cls(np.empty(0, dtype=np.uint64), frozenset(fallback))
+        combined = u64_chunks[0] if len(u64_chunks) == 1 else np.concatenate(u64_chunks)
+        u64_chunks.clear()
+        return cls(_dedup_sorted_u64(combined), frozenset(fallback))
+
+    def __len__(self) -> int:
+        return int(self._u64.size) + len(self._fallback)
+
+    def __bool__(self) -> bool:
+        return bool(self._u64.size or self._fallback)
+
+    def contains_mask(self, pair_ids: Sequence[str]) -> np.ndarray:
+        """Return boolean mask of elements in ``pair_ids`` present in this set."""
+        n = len(pair_ids)
+        if n == 0 or not self:
+            return np.zeros(n, dtype=bool)
+
+        arr, fb_pairs = _try_parse_hex64_batch(pair_ids)
+        if self._u64.size > 0:
+            idx = np.searchsorted(self._u64, arr)
+            clipped = np.minimum(idx, self._u64.size - 1)
+            mask = (idx < self._u64.size) & (self._u64[clipped] == arr)
+        else:
+            mask = np.zeros(n, dtype=bool)
+
+        for pos, val in fb_pairs:
+            mask[pos] = val in self._fallback
+        return mask
+
+
+def _collect_parquet_files(dirs: Sequence[Path]) -> list[Path]:
+    """Validate each directory in ``dirs`` and return sorted ``*.parquet`` files."""
+    files: list[Path] = []
+    for root in dirs:
+        if not root.is_dir():
+            raise FileNotFoundError(f"exclude-pairs-dir not found: {root}")
+        files.extend(
+            sorted(p for p in root.rglob("*.parquet") if p.is_file() and not p.name.startswith("."))
+        )
+    return files
+
+
+def _count_parquet_rows(files: Sequence[Path]) -> int:
+    """Count total rows across Parquet files using footer metadata only."""
+    return sum(int(pq.ParquetFile(path).metadata.num_rows) for path in files)
 
 
 def _sample_pairs_between(
@@ -383,6 +563,50 @@ def propose_candidates(
     ]
 
 
+def _select_bin_balanced_indices(
+    pair_ids: Sequence[str],
+    distances_t: Sequence[float],
+    *,
+    cap: int,
+    rng: random.Random,
+) -> list[int]:
+    """Select up to ``cap`` row indices via round-robin water-filling across divergence bins."""
+    n = len(pair_ids)
+    if cap <= 0 or n == 0:
+        return []
+    if n <= cap:
+        order = list(range(n))
+        order.sort(key=lambda idx: pair_ids[idx])
+        return order
+
+    buckets: dict[str, list[int]] = {b: [] for b in DIVERGENCE_BINS}
+    for idx, t in enumerate(distances_t):
+        buckets[divergence_bin(float(t))].append(idx)
+
+    for b in DIVERGENCE_BINS:
+        buckets[b].sort(key=lambda idx: pair_ids[idx])
+        rng.shuffle(buckets[b])
+
+    bin_order = list(DIVERGENCE_BINS)
+    rng.shuffle(bin_order)
+    cursors = {b: 0 for b in DIVERGENCE_BINS}
+    picked: list[int] = []
+    while len(picked) < cap:
+        made_progress = False
+        for b in bin_order:
+            pos = cursors[b]
+            if pos < len(buckets[b]):
+                picked.append(buckets[b][pos])
+                cursors[b] = pos + 1
+                made_progress = True
+                if len(picked) == cap:
+                    break
+        if not made_progress:
+            break
+    picked.sort(key=lambda idx: pair_ids[idx])
+    return picked
+
+
 def _bin_balanced_cap(
     records: Sequence[dict[str, Any]],
     *,
@@ -390,36 +614,13 @@ def _bin_balanced_cap(
     rng: random.Random,
 ) -> list[dict[str, Any]]:
     """Subsample ``records`` up to ``cap`` via round-robin water-filling across divergence bins."""
-    if cap <= 0:
-        return []
-    if len(records) <= cap:
-        return list(records)
-
-    buckets: dict[str, list[dict[str, Any]]] = {b: [] for b in DIVERGENCE_BINS}
-    for rec in records:
-        buckets[divergence_bin(float(rec["distance_t"]))].append(rec)
-
-    for b in DIVERGENCE_BINS:
-        buckets[b].sort(key=lambda r: str(r["pair_id"]))
-        rng.shuffle(buckets[b])
-
-    bin_order = list(DIVERGENCE_BINS)
-    rng.shuffle(bin_order)
-    cursors = {b: 0 for b in DIVERGENCE_BINS}
-    picked: list[dict[str, Any]] = []
-    while len(picked) < cap:
-        made_progress = False
-        for b in bin_order:
-            idx = cursors[b]
-            if idx < len(buckets[b]):
-                picked.append(buckets[b][idx])
-                cursors[b] = idx + 1
-                made_progress = True
-                if len(picked) == cap:
-                    break
-        if not made_progress:
-            break
-    return picked
+    indices = _select_bin_balanced_indices(
+        [str(r["pair_id"]) for r in records],
+        [float(r["distance_t"]) for r in records],
+        cap=cap,
+        rng=rng,
+    )
+    return [records[idx] for idx in indices]
 
 
 def extract_pairs_from_msa(
@@ -560,17 +761,18 @@ def dedup_and_cap_pairs(
         c30_id = str(rec["c30_cluster_id"])
         by_c30[c30_id].append(rec)
 
+    seen_pair_ids.clear()
+    del seen_pair_ids
+
     out: list[dict[str, Any]] = []
     for c30_id in sorted(by_c30):
-        group = by_c30[c30_id]
-        group.sort(key=lambda r: str(r["pair_id"]))
+        group = by_c30.pop(c30_id)
         if len(group) <= c30_cap:
+            group.sort(key=lambda r: str(r["pair_id"]))
             out.extend(group)
         else:
             cluster_rng = _deterministic_rng(seed, f"c30:{c30_id}")
-            capped = _bin_balanced_cap(group, cap=c30_cap, rng=cluster_rng)
-            capped.sort(key=lambda r: str(r["pair_id"]))
-            out.extend(capped)
+            out.extend(_bin_balanced_cap(group, cap=c30_cap, rng=cluster_rng))
     return out
 
 
@@ -602,6 +804,81 @@ def filter_pairs_by_endpoint_hits(
     return kept
 
 
+def _validate_holdout_screens(
+    holdout_dir: Path,
+    *,
+    screen_bit3: bool,
+) -> list[tuple[str, float, float, int]]:
+    """Validate ``holdout_dir`` and required FASTA targets, returning screen definitions."""
+    if not holdout_dir.is_dir():
+        raise FileNotFoundError(f"holdout-dir not found: {holdout_dir}")
+
+    screens = list(_REQUIRED_HOLDOUT_SCREENS)
+    if screen_bit3:
+        screens.extend(_BIT3_HOLDOUT_SCREENS)
+
+    for fname, _, _, _ in screens:
+        target_fa = holdout_dir / fname
+        if not target_fa.is_file():
+            raise FileNotFoundError(f"Required holdout FASTA not found: {target_fa}")
+    return screens
+
+
+def _run_holdout_screens(
+    *,
+    mmseqs_bin: Path,
+    query_fa: Path,
+    holdout_dir: Path,
+    tmp_dir: Path,
+    screens: Sequence[tuple[str, float, float, int]],
+    threads: int,
+) -> tuple[dict[str, set[str]], set[str]]:
+    """Execute each holdout screen against ``query_fa`` in isolated ``screen_tmp`` subdirs."""
+    hits_by_file: dict[str, set[str]] = {}
+    all_hits: set[str] = set()
+    for fname, min_seq_id, cov, cov_mode in screens:
+        target_fa = holdout_dir / fname
+        screen_tmp = tmp_dir / Path(fname).stem
+        screen_tmp.mkdir(parents=True, exist_ok=True)
+        hits = run_mmseqs_screen(
+            mmseqs_bin,
+            query_fa,
+            target_fa,
+            screen_tmp,
+            min_seq_id=min_seq_id,
+            cov=cov,
+            cov_mode=cov_mode,
+            threads=threads,
+            sensitivity=5.7,
+        )
+        hits_by_file[fname] = hits
+        all_hits |= hits
+    return hits_by_file, all_hits
+
+
+def _build_screen_stats(
+    *,
+    pairs_in: int,
+    pairs_out: int,
+    unique_endpoints: int,
+    hits_by_file: Mapping[str, set[str]],
+    all_hits: set[str],
+) -> dict[str, int]:
+    return {
+        "pairs_in": pairs_in,
+        "pairs_out": pairs_out,
+        "pairs_dropped": pairs_in - pairs_out,
+        "unique_endpoints": unique_endpoints,
+        "bit0_exemplars_hits": len(hits_by_file.get("bit0_exemplars.fa", set())),
+        "bit0_leaves95_hits": len(hits_by_file.get("bit0_leaves95.fa", set())),
+        "bit1_struct_hits": len(hits_by_file.get("bit1_struct.fa", set())),
+        "bit2_uniref_hits": len(hits_by_file.get("bit2_uniref.fa", set())),
+        "bit3_val_hits": len(hits_by_file.get("bit3_evo_val.fa", set())),
+        "bit3_test_hits": len(hits_by_file.get("bit3_evo_test.fa", set())),
+        "total_hit_endpoints": len(all_hits),
+    }
+
+
 def screen_pair_endpoints(
     pairs: Sequence[dict[str, Any]],
     holdout_dir: Path,
@@ -624,105 +901,102 @@ def screen_pair_endpoints(
     """
     if threads < 1:
         raise ValueError(f"threads must be >= 1, got {threads}")
-    if not holdout_dir.is_dir():
-        raise FileNotFoundError(f"holdout-dir not found: {holdout_dir}")
-
-    screens = list(_REQUIRED_HOLDOUT_SCREENS)
-    if screen_bit3:
-        screens.extend(_BIT3_HOLDOUT_SCREENS)
-
-    for fname, _, _, _ in screens:
-        target_fa = holdout_dir / fname
-        if not target_fa.is_file():
-            raise FileNotFoundError(f"Required holdout FASTA not found: {target_fa}")
+    screens = _validate_holdout_screens(holdout_dir, screen_bit3=screen_bit3)
 
     if not pairs:
-        return [], {
-            "pairs_in": 0,
-            "pairs_out": 0,
-            "pairs_dropped": 0,
-            "unique_endpoints": 0,
-            "bit0_exemplars_hits": 0,
-            "bit0_leaves95_hits": 0,
-            "bit1_struct_hits": 0,
-            "bit2_uniref_hits": 0,
-            "bit3_val_hits": 0,
-            "bit3_test_hits": 0,
-            "total_hit_endpoints": 0,
-        }
-
-    unique_seqs = sorted({str(p["seq_a"]) for p in pairs} | {str(p["seq_b"]) for p in pairs})
-    seq_to_id = {seq: f"ep_{idx:08d}" for idx, seq in enumerate(unique_seqs)}
+        return [], _build_screen_stats(
+            pairs_in=0,
+            pairs_out=0,
+            unique_endpoints=0,
+            hits_by_file={},
+            all_hits=set(),
+        )
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="evo_endpoint_screen_"))
-    try:
-        query_fa = tmp_dir / "endpoints.fa"
-        with query_fa.open("w", encoding="utf-8") as fh:
-            for seq, ep_id in seq_to_id.items():
-                fh.write(f">{ep_id}\n{seq}\n")
+    with _sigterm_as_system_exit():
+        try:
+            query_fa = tmp_dir / "endpoints.fa"
+            seen_digests: set[bytes] = set()
+            unique_endpoints = 0
+            with query_fa.open("w", encoding="utf-8") as fh:
+                for pair in pairs:
+                    for key in ("seq_a", "seq_b"):
+                        seq = str(pair[key])
+                        digest = _endpoint_digest(seq)
+                        if digest not in seen_digests:
+                            seen_digests.add(digest)
+                            unique_endpoints += 1
+                            fh.write(f">ep_{digest.hex()}\n{seq}\n")
+            seen_digests.clear()
+            del seen_digests
 
-        hits_by_file: dict[str, set[str]] = {}
-        all_hits: set[str] = set()
-        for fname, min_seq_id, cov, cov_mode in screens:
-            target_fa = holdout_dir / fname
-            hits = run_mmseqs_screen(
-                mmseqs_bin,
-                query_fa,
-                target_fa,
-                tmp_dir,
-                min_seq_id=min_seq_id,
-                cov=cov,
-                cov_mode=cov_mode,
+            hits_by_file, all_hits = _run_holdout_screens(
+                mmseqs_bin=mmseqs_bin,
+                query_fa=query_fa,
+                holdout_dir=holdout_dir,
+                tmp_dir=tmp_dir,
+                screens=screens,
                 threads=threads,
-                sensitivity=5.7,
             )
-            hits_by_file[fname] = hits
-            all_hits |= hits
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    kept = filter_pairs_by_endpoint_hits(pairs, all_hits, seq_to_id)
-    stats: dict[str, int] = {
-        "pairs_in": len(pairs),
-        "pairs_out": len(kept),
-        "pairs_dropped": len(pairs) - len(kept),
-        "unique_endpoints": len(unique_seqs),
-        "bit0_exemplars_hits": len(hits_by_file.get("bit0_exemplars.fa", set())),
-        "bit0_leaves95_hits": len(hits_by_file.get("bit0_leaves95.fa", set())),
-        "bit1_struct_hits": len(hits_by_file.get("bit1_struct.fa", set())),
-        "bit2_uniref_hits": len(hits_by_file.get("bit2_uniref.fa", set())),
-        "bit3_val_hits": len(hits_by_file.get("bit3_evo_val.fa", set())),
-        "bit3_test_hits": len(hits_by_file.get("bit3_evo_test.fa", set())),
-        "total_hit_endpoints": len(all_hits),
-    }
+    if not all_hits:
+        kept = list(pairs)
+    else:
+        kept = [
+            pair
+            for pair in pairs
+            if _endpoint_id(str(pair["seq_a"])) not in all_hits
+            and _endpoint_id(str(pair["seq_b"])) not in all_hits
+        ]
+
+    stats = _build_screen_stats(
+        pairs_in=len(pairs),
+        pairs_out=len(kept),
+        unique_endpoints=unique_endpoints,
+        hits_by_file=hits_by_file,
+        all_hits=all_hits,
+    )
     return kept, stats
 
 
-def _pairs_to_arrow_table(records: Sequence[dict[str, Any]]) -> pa.Table:
-    """Convert ordered pair dictionaries into an Arrow table matching ``PAIR_SCHEMA``."""
+def _pairs_to_arrow_table(
+    records: Sequence[dict[str, Any]],
+    indices: Sequence[int] | None = None,
+) -> pa.Table:
+    """Convert selected pair dictionaries into an Arrow table matching ``PAIR_SCHEMA``."""
+    selected = records if indices is None else [records[i] for i in indices]
     return pa.table(
         {
-            "pair_id": pa.array([str(r["pair_id"]) for r in records], type=pa.string()),
-            "seq_a": pa.array([str(r["seq_a"]) for r in records], type=pa.string()),
-            "seq_b": pa.array([str(r["seq_b"]) for r in records], type=pa.string()),
-            "cigar": pa.array([str(r["cigar"]) for r in records], type=pa.string()),
-            "distance_t": pa.array([float(r["distance_t"]) for r in records], type=pa.float32()),
+            "pair_id": pa.array([str(r["pair_id"]) for r in selected], type=pa.string()),
+            "seq_a": pa.array([str(r["seq_a"]) for r in selected], type=pa.string()),
+            "seq_b": pa.array([str(r["seq_b"]) for r in selected], type=pa.string()),
+            "cigar": pa.array([str(r["cigar"]) for r in selected], type=pa.string()),
+            "distance_t": pa.array([float(r["distance_t"]) for r in selected], type=pa.float32()),
             "seq_identity": pa.array(
-                [float(r["seq_identity"]) for r in records], type=pa.float32()
+                [float(r["seq_identity"]) for r in selected], type=pa.float32()
             ),
-            "n_sub": pa.array([int(r["n_sub"]) for r in records], type=pa.int32()),
-            "n_ins": pa.array([int(r["n_ins"]) for r in records], type=pa.int32()),
-            "n_del": pa.array([int(r["n_del"]) for r in records], type=pa.int32()),
-            "max_indel_len": pa.array([int(r["max_indel_len"]) for r in records], type=pa.int32()),
-            "family_id": pa.array([str(r["family_id"]) for r in records], type=pa.string()),
+            "n_sub": pa.array([int(r["n_sub"]) for r in selected], type=pa.int32()),
+            "n_ins": pa.array([int(r["n_ins"]) for r in selected], type=pa.int32()),
+            "n_del": pa.array([int(r["n_del"]) for r in selected], type=pa.int32()),
+            "max_indel_len": pa.array([int(r["max_indel_len"]) for r in selected], type=pa.int32()),
+            "family_id": pa.array([str(r["family_id"]) for r in selected], type=pa.string()),
             "c30_cluster_id": pa.array(
-                [str(r["c30_cluster_id"]) for r in records], type=pa.string()
+                [str(r["c30_cluster_id"]) for r in selected], type=pa.string()
             ),
-            "source": pa.array([str(r["source"]) for r in records], type=pa.string()),
-            "db_source": pa.array([str(r["db_source"]) for r in records], type=pa.string()),
+            "source": pa.array([str(r["source"]) for r in selected], type=pa.string()),
+            "db_source": pa.array([str(r["db_source"]) for r in selected], type=pa.string()),
         },
         schema=PAIR_SCHEMA,
     )
+
+
+def _route_distance_bin(t_raw: float) -> str:
+    """Validate bounds and route ``distance_t`` using its exact float32 value."""
+    bin_raw = divergence_bin(t_raw)
+    t_f32 = float(np.float32(t_raw))
+    return divergence_bin(t_f32) if MIN_DISTANCE_T <= t_f32 <= MAX_DISTANCE_T else bin_raw
 
 
 def _cleanup_stale_shards(bin_dir: Path, *, num_shards: int) -> None:
@@ -761,69 +1035,57 @@ def write_bin_sharded_pairs(
         raise ValueError(f"pairs_per_shard must be >= 1, got {pairs_per_shard}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    by_bin: dict[str, list[dict[str, Any]]] = {b: [] for b in DIVERGENCE_BINS}
+    by_bin_idx: dict[str, list[int]] = {b: [] for b in DIVERGENCE_BINS}
 
-    for rec in pairs:
-        t_raw = float(rec["distance_t"])
-        # Validate float64 bounds first, then route by the exact float32 value written to Parquet.
-        bin_raw = divergence_bin(t_raw)
-        t_f32 = float(np.float32(t_raw))
-        bin_name = divergence_bin(t_f32) if MIN_DISTANCE_T <= t_f32 <= MAX_DISTANCE_T else bin_raw
-        by_bin[bin_name].append(rec)
+    for idx, rec in enumerate(pairs):
+        bin_name = _route_distance_bin(float(rec["distance_t"]))
+        by_bin_idx[bin_name].append(idx)
 
     bin_summaries: dict[str, dict[str, Any]] = {}
-    for bin_name in DIVERGENCE_BINS:
-        bin_pairs = by_bin[bin_name]
-        bin_dir = out_dir / bin_name
-        if not bin_pairs:
-            _cleanup_stale_shards(bin_dir, num_shards=0)
+    with _sigterm_as_system_exit():
+        for bin_name in DIVERGENCE_BINS:
+            bin_indices = by_bin_idx[bin_name]
+            bin_dir = out_dir / bin_name
+            if not bin_indices:
+                _cleanup_stale_shards(bin_dir, num_shards=0)
+                bin_summaries[bin_name] = {
+                    "rows": 0,
+                    "num_shards": 0,
+                    "shard_counts": [],
+                }
+                continue
+
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            total_bin_rows = len(bin_indices)
+            num_shards = max(1, math.ceil(total_bin_rows / pairs_per_shard))
+            buckets: list[list[tuple[bytes, str, int]]] = [[] for _ in range(num_shards)]
+
+            for idx in bin_indices:
+                pid = str(pairs[idx]["pair_id"])
+                bucket, digest = shard_bucket(pid, num_shards, seed=seed)
+                buckets[bucket].append((digest, pid, idx))
+            bin_indices.clear()
+
+            shard_counts: list[int] = []
+            for bucket_idx in range(num_shards):
+                bucket_items = buckets[bucket_idx]
+                bucket_items.sort(key=lambda item: (item[0], item[1]))
+                ordered_indices = [item[2] for item in bucket_items]
+                bucket_items.clear()
+
+                table = _pairs_to_arrow_table(pairs, ordered_indices)
+                final_path = bin_dir / f"shard-{bucket_idx:05d}.parquet"
+                _atomic_write_parquet(table, final_path, compression_level=3, row_group_size=10_000)
+                del table
+
+                shard_counts.append(len(ordered_indices))
+
+            _cleanup_stale_shards(bin_dir, num_shards=num_shards)
             bin_summaries[bin_name] = {
-                "rows": 0,
-                "num_shards": 0,
-                "shard_counts": [],
+                "rows": total_bin_rows,
+                "num_shards": num_shards,
+                "shard_counts": shard_counts,
             }
-            continue
-
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        num_shards = max(1, math.ceil(len(bin_pairs) / pairs_per_shard))
-        buckets: list[list[tuple[bytes, str, dict[str, Any]]]] = [[] for _ in range(num_shards)]
-
-        for rec in bin_pairs:
-            pid = str(rec["pair_id"])
-            bucket, digest = shard_bucket(pid, num_shards, seed=seed)
-            buckets[bucket].append((digest, pid, rec))
-
-        shard_counts: list[int] = []
-        for bucket_idx in range(num_shards):
-            bucket_items = buckets[bucket_idx]
-            bucket_items.sort(key=lambda item: (item[0], item[1]))
-            ordered = [item[2] for item in bucket_items]
-            table = _pairs_to_arrow_table(ordered)
-
-            final_path = bin_dir / f"shard-{bucket_idx:05d}.parquet"
-            tmp_path = bin_dir / f".{final_path.name}.tmp.{os.getpid()}"
-            try:
-                pq.write_table(
-                    table,
-                    tmp_path,
-                    compression="zstd",
-                    compression_level=3,
-                    row_group_size=10_000,
-                )
-                tmp_path.replace(final_path)
-            except BaseException:
-                tmp_path.unlink(missing_ok=True)
-                raise
-
-            shard_counts.append(len(ordered))
-            buckets[bucket_idx].clear()
-
-        _cleanup_stale_shards(bin_dir, num_shards=num_shards)
-        bin_summaries[bin_name] = {
-            "rows": len(bin_pairs),
-            "num_shards": num_shards,
-            "shard_counts": shard_counts,
-        }
 
     return {
         "total_rows": len(pairs),
@@ -943,15 +1205,10 @@ def load_pair_ids_from_dirs(dirs: Sequence[Path]) -> set[str]:
         Union set of ``pair_id`` values across all discovered ``*.parquet`` shards.
     """
     pair_ids: set[str] = set()
-    for root in dirs:
-        if not root.is_dir():
-            raise FileNotFoundError(f"exclude-pairs-dir not found: {root}")
-        parquet_files = sorted(
-            p for p in root.rglob("*.parquet") if p.is_file() and not p.name.startswith(".")
-        )
-        for pq_path in parquet_files:
-            tbl = pq.read_table(pq_path, columns=["pair_id"])
-            for pid in tbl["pair_id"].to_pylist():
+    for pq_path in _collect_parquet_files(dirs):
+        pf = pq.ParquetFile(pq_path)
+        for batch in pf.iter_batches(batch_size=250_000, columns=["pair_id"]):
+            for pid in batch.column("pair_id").to_pylist():
                 if pid is not None:
                     pair_ids.add(str(pid))
     return pair_ids
@@ -999,7 +1256,7 @@ def _iter_batches(
 
 @contextlib.contextmanager
 def _sigterm_as_system_exit() -> Iterator[None]:
-    """Convert SIGTERM to SystemExit on the main thread so worker pools terminate cleanly."""
+    """Convert SIGTERM to SystemExit on the main thread so cleanup runs cleanly."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -1016,8 +1273,46 @@ def _sigterm_as_system_exit() -> Iterator[None]:
         signal.signal(signal.SIGTERM, previous)
 
 
-def _extract_all_msas(
+def _flush_bucket_rows(
+    bucket_dir: Path,
+    rows: list[dict[str, Any]],
+    part_seq: int,
+) -> int:
+    """Write ``rows`` as a scratch ``PAIR_SCHEMA`` Parquet file and clear ``rows``."""
+    if not rows:
+        return part_seq
+    table = _pairs_to_arrow_table(rows)
+    rows.clear()
+    _atomic_write_parquet(
+        table,
+        bucket_dir / f"part-{part_seq:06d}.parquet",
+        compression_level=1,
+        row_group_size=50_000,
+    )
+    del table
+    return part_seq + 1
+
+
+def _flush_arrow_bucket_table(
+    bucket_dir: Path,
+    table: pa.Table,
+    part_seq: int,
+) -> int:
+    """Write an Arrow table chunk into a bucket scratch directory."""
+    if table.num_rows == 0:
+        return part_seq
+    _atomic_write_parquet(
+        table,
+        bucket_dir / f"part-{part_seq:06d}.parquet",
+        compression_level=1,
+        row_group_size=50_000,
+    )
+    return part_seq + 1
+
+
+def _extract_msas_to_pair_buckets(
     msa_iter: Iterable[tuple[str, str, str]],
+    pair_stage_dir: Path,
     *,
     source: str,
     max_proposals: int,
@@ -1025,15 +1320,49 @@ def _extract_all_msas(
     seed: int,
     align_backend: str,
     workers: int,
-) -> tuple[list[dict[str, Any]], int]:
-    """Extract pairs across all MSAs sequentially or via a ``spawn`` worker pool."""
-    all_pairs: list[dict[str, Any]] = []
+    num_buckets: int,
+    flush_rows: int,
+) -> tuple[int, int]:
+    """Extract MSAs and spill rows partitioned by ``pair_id`` bucket in bounded memory."""
+    pair_stage_dir.mkdir(parents=True, exist_ok=True)
+    bucket_bufs: list[list[dict[str, Any]]] = [[] for _ in range(num_buckets)]
+    bucket_seqs = [0] * num_buckets
+    buffered_rows = 0
+    extracted_total = 0
     n_msas = 0
+    per_bucket_cap = max(1, flush_rows // max(1, min(num_buckets, 8)))
+
+    def _record_pairs(pairs: list[dict[str, Any]]) -> None:
+        nonlocal buffered_rows, extracted_total
+        for rec in pairs:
+            bucket_idx, _ = shard_bucket(str(rec["pair_id"]), num_buckets, seed=seed)
+            bucket_bufs[bucket_idx].append(rec)
+            buffered_rows += 1
+            extracted_total += 1
+            if len(bucket_bufs[bucket_idx]) >= per_bucket_cap:
+                n_flushed = len(bucket_bufs[bucket_idx])
+                bucket_seqs[bucket_idx] = _flush_bucket_rows(
+                    pair_stage_dir / f"b_{bucket_idx:03d}",
+                    bucket_bufs[bucket_idx],
+                    bucket_seqs[bucket_idx],
+                )
+                buffered_rows -= n_flushed
+        while buffered_rows >= flush_rows:
+            largest_idx = max(range(num_buckets), key=lambda idx: len(bucket_bufs[idx]))
+            n_flushed = len(bucket_bufs[largest_idx])
+            if n_flushed == 0:
+                break
+            bucket_seqs[largest_idx] = _flush_bucket_rows(
+                pair_stage_dir / f"b_{largest_idx:03d}",
+                bucket_bufs[largest_idx],
+                bucket_seqs[largest_idx],
+            )
+            buffered_rows -= n_flushed
 
     if workers == 1:
         for family_id, c30_cluster_id, a3m_text in msa_iter:
             n_msas += 1
-            all_pairs.extend(
+            _record_pairs(
                 extract_pairs_from_msa(
                     family_id,
                     c30_cluster_id,
@@ -1045,11 +1374,9 @@ def _extract_all_msas(
                     align_backend=align_backend,
                 )
             )
-        return all_pairs, n_msas
-
-    ctx = mp.get_context("spawn")
-    batch_size = max(64, workers * 16)
-    with _sigterm_as_system_exit():
+    else:
+        ctx = mp.get_context("spawn")
+        batch_size = max(64, workers * 16)
         pool = ctx.Pool(processes=workers)
         try:
             for batch in _iter_batches(msa_iter, batch_size):
@@ -1069,7 +1396,7 @@ def _extract_all_msas(
                 ]
                 chunksize = max(1, len(tasks) // (workers * 4))
                 for result_pairs in pool.map(_extract_msa_worker, tasks, chunksize=chunksize):
-                    all_pairs.extend(result_pairs)
+                    _record_pairs(result_pairs)
             pool.close()
         except BaseException:
             pool.terminate()
@@ -1077,7 +1404,680 @@ def _extract_all_msas(
         finally:
             pool.join()
 
-    return all_pairs, n_msas
+    for bucket_idx in range(num_buckets):
+        if bucket_bufs[bucket_idx]:
+            bucket_seqs[bucket_idx] = _flush_bucket_rows(
+                pair_stage_dir / f"b_{bucket_idx:03d}",
+                bucket_bufs[bucket_idx],
+                bucket_seqs[bucket_idx],
+            )
+    return extracted_total, n_msas
+
+
+def _select_spilled_exclusions(
+    exclude_dirs: Sequence[Path],
+    pair_stage_dir: Path,
+    *,
+    extracted_total: int,
+) -> tuple[_CompactPairIdSet, int]:
+    """Build a compact exclusion set without materializing 200M IDs for small runs."""
+    exclude_files = _collect_parquet_files(exclude_dirs)
+    if not exclude_files:
+        return _CompactPairIdSet.empty(), 0
+
+    total_exclude_rows = _count_parquet_rows(exclude_files)
+    if total_exclude_rows == 0 or extracted_total == 0:
+        return _CompactPairIdSet.empty(), total_exclude_rows
+
+    if extracted_total <= 5_000_000 and extracted_total * 4 <= total_exclude_rows:
+        candidate_ids: list[str] = []
+        for pq_path in sorted(pair_stage_dir.rglob("part-*.parquet")):
+            tbl = pq.read_table(pq_path, columns=["pair_id"])
+            candidate_ids.extend(
+                str(pid) for pid in tbl.column("pair_id").to_pylist() if pid is not None
+            )
+        candidate_set = _CompactPairIdSet.from_ids(candidate_ids)
+        del candidate_ids
+
+        matched_ids: set[str] = set()
+        target_count = len(candidate_set)
+        for pq_path in exclude_files:
+            if len(matched_ids) >= target_count:
+                break
+            pf = pq.ParquetFile(pq_path)
+            for batch in pf.iter_batches(batch_size=250_000, columns=["pair_id"]):
+                pids = [str(x) for x in batch.column("pair_id").to_pylist() if x is not None]
+                if not pids:
+                    continue
+                mask = candidate_set.contains_mask(pids)
+                if bool(mask.any()):
+                    for idx in np.flatnonzero(mask):
+                        matched_ids.add(pids[int(idx)])
+                    if len(matched_ids) >= target_count:
+                        break
+        return _CompactPairIdSet.from_ids(matched_ids), total_exclude_rows
+
+    return _CompactPairIdSet.from_parquet_dirs(exclude_dirs), total_exclude_rows
+
+
+def _dedup_and_repartition_to_c30(
+    pair_stage_dir: Path,
+    c30_stage_dir: Path,
+    *,
+    exclude_set: _CompactPairIdSet,
+    num_buckets: int,
+    seed: int,
+) -> int:
+    """Subtract exclusions, deduplicate ``pair_id`` per bucket, and route by ``c30_cluster_id``."""
+    c30_stage_dir.mkdir(parents=True, exist_ok=True)
+    c30_seqs = [0] * num_buckets
+    deduped_total = 0
+
+    for bucket_idx in range(num_buckets):
+        b_dir = pair_stage_dir / f"b_{bucket_idx:03d}"
+        if not b_dir.is_dir():
+            continue
+        part_files = sorted(b_dir.glob("part-*.parquet"))
+        if not part_files:
+            shutil.rmtree(b_dir, ignore_errors=True)
+            continue
+
+        seen_pids: set[str] = set()
+        for pq_path in part_files:
+            tbl = pq.read_table(pq_path)
+            if tbl.num_rows == 0:
+                continue
+            pids = [str(x) for x in tbl.column("pair_id").to_pylist()]
+            c30s = [str(x) for x in tbl.column("c30_cluster_id").to_pylist()]
+            excl_mask = exclude_set.contains_mask(pids)
+
+            c30_groups: dict[int, list[int]] = defaultdict(list)
+            for row_idx, (pid, c30_id, is_excl) in enumerate(
+                zip(pids, c30s, excl_mask, strict=True)
+            ):
+                if bool(is_excl) or pid in seen_pids:
+                    continue
+                seen_pids.add(pid)
+                c_bucket, _ = shard_bucket(c30_id, num_buckets, seed=seed)
+                c30_groups[c_bucket].append(row_idx)
+                deduped_total += 1
+
+            for c_bucket, row_indices in c30_groups.items():
+                sub_tbl = tbl.take(row_indices)
+                c30_seqs[c_bucket] = _flush_arrow_bucket_table(
+                    c30_stage_dir / f"c_{c_bucket:03d}",
+                    sub_tbl,
+                    c30_seqs[c_bucket],
+                )
+        shutil.rmtree(b_dir, ignore_errors=True)
+    return deduped_total
+
+
+def _cap_c30_buckets(
+    c30_stage_dir: Path,
+    capped_dir: Path,
+    *,
+    c30_cap: int,
+    num_buckets: int,
+    seed: int,
+) -> int:
+    """Apply deterministic bin-balanced ``c30_cap`` per ``c30_cluster_id`` bucket."""
+    capped_dir.mkdir(parents=True, exist_ok=True)
+    capped_total = 0
+
+    for c_bucket in range(num_buckets):
+        c_dir = c30_stage_dir / f"c_{c_bucket:03d}"
+        if not c_dir.is_dir():
+            continue
+        part_files = sorted(c_dir.glob("part-*.parquet"))
+        if not part_files:
+            shutil.rmtree(c_dir, ignore_errors=True)
+            continue
+
+        tables = [pq.read_table(p) for p in part_files]
+        full_tbl = tables[0] if len(tables) == 1 else pa.concat_tables(tables)
+        tables.clear()
+        if full_tbl.num_rows == 0:
+            shutil.rmtree(c_dir, ignore_errors=True)
+            continue
+
+        pids = [str(x) for x in full_tbl.column("pair_id").to_pylist()]
+        c30s = [str(x) for x in full_tbl.column("c30_cluster_id").to_pylist()]
+        dists = [float(x) for x in full_tbl.column("distance_t").to_pylist()]
+
+        by_c30: dict[str, list[int]] = defaultdict(list)
+        for idx, c30_id in enumerate(c30s):
+            by_c30[c30_id].append(idx)
+
+        kept_indices: list[int] = []
+        for c30_id in sorted(by_c30):
+            group_idx = by_c30.pop(c30_id)
+            if len(group_idx) <= c30_cap:
+                group_idx.sort(key=lambda idx: pids[idx])
+                kept_indices.extend(group_idx)
+            else:
+                cluster_rng = _deterministic_rng(seed, f"c30:{c30_id}")
+                sub_sel = _select_bin_balanced_indices(
+                    [pids[i] for i in group_idx],
+                    [dists[i] for i in group_idx],
+                    cap=c30_cap,
+                    rng=cluster_rng,
+                )
+                kept_indices.extend(group_idx[pos] for pos in sub_sel)
+
+        if kept_indices:
+            capped_tbl = full_tbl.take(kept_indices)
+            capped_total += capped_tbl.num_rows
+            _atomic_write_parquet(
+                capped_tbl,
+                capped_dir / f"capped_{c_bucket:03d}.parquet",
+                compression_level=1,
+                row_group_size=50_000,
+            )
+            del capped_tbl
+        del full_tbl
+        shutil.rmtree(c_dir, ignore_errors=True)
+    return capped_total
+
+
+def _screen_spilled_endpoints(
+    capped_dir: Path,
+    work_dir: Path,
+    holdout_dir: Path,
+    *,
+    capped_total: int,
+    mmseqs_bin: Path,
+    threads: int,
+    screen_bit3: bool,
+    num_ep_buckets: int,
+    flush_rows: int,
+) -> tuple[set[str], dict[str, int]]:
+    """Deduplicate endpoints across hash buckets, write FASTA, and run MMseqs2 screens."""
+    screens = _validate_holdout_screens(holdout_dir, screen_bit3=screen_bit3)
+    if capped_total == 0:
+        return set(), _build_screen_stats(
+            pairs_in=0,
+            pairs_out=0,
+            unique_endpoints=0,
+            hits_by_file={},
+            all_hits=set(),
+        )
+
+    ep_stage_dir = work_dir / "ep_stage"
+    screen_dir = work_dir / "screen"
+    ep_stage_dir.mkdir(parents=True, exist_ok=True)
+    screen_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        ep_buf_ids: list[list[str]] = [[] for _ in range(num_ep_buckets)]
+        ep_buf_seqs: list[list[str]] = [[] for _ in range(num_ep_buckets)]
+        ep_seqs = [0] * num_ep_buckets
+        buffered = 0
+        per_ep_cap = max(1, flush_rows // max(1, min(num_ep_buckets, 8)))
+
+        def _flush_ep_bucket(bucket_idx: int) -> None:
+            nonlocal buffered
+            if not ep_buf_ids[bucket_idx]:
+                return
+            tbl = pa.table(
+                {
+                    "ep_id": pa.array(ep_buf_ids[bucket_idx], type=pa.string()),
+                    "seq": pa.array(ep_buf_seqs[bucket_idx], type=pa.string()),
+                },
+                schema=_ENDPOINT_STAGE_SCHEMA,
+            )
+            buffered -= len(ep_buf_ids[bucket_idx])
+            ep_buf_ids[bucket_idx].clear()
+            ep_buf_seqs[bucket_idx].clear()
+            ep_seqs[bucket_idx] = _flush_arrow_bucket_table(
+                ep_stage_dir / f"ep_{bucket_idx:03d}",
+                tbl,
+                ep_seqs[bucket_idx],
+            )
+
+        for capped_path in sorted(capped_dir.glob("capped_*.parquet")):
+            pf = pq.ParquetFile(capped_path)
+            for batch in pf.iter_batches(batch_size=100_000, columns=["seq_a", "seq_b"]):
+                for col_name in ("seq_a", "seq_b"):
+                    for raw_seq in batch.column(col_name).to_pylist():
+                        seq = str(raw_seq)
+                        digest = _endpoint_digest(seq)
+                        ep_bucket = digest[0] % num_ep_buckets
+                        ep_buf_ids[ep_bucket].append(f"ep_{digest.hex()}")
+                        ep_buf_seqs[ep_bucket].append(seq)
+                        buffered += 1
+                        if len(ep_buf_ids[ep_bucket]) >= per_ep_cap:
+                            _flush_ep_bucket(ep_bucket)
+                while buffered >= flush_rows:
+                    largest = max(range(num_ep_buckets), key=lambda idx: len(ep_buf_ids[idx]))
+                    if not ep_buf_ids[largest]:
+                        break
+                    _flush_ep_bucket(largest)
+
+        for bucket_idx in range(num_ep_buckets):
+            _flush_ep_bucket(bucket_idx)
+
+        query_fa = screen_dir / "endpoints.fa"
+        unique_endpoints = 0
+        with query_fa.open("w", encoding="utf-8") as fh:
+            for bucket_idx in range(num_ep_buckets):
+                ep_dir = ep_stage_dir / f"ep_{bucket_idx:03d}"
+                if not ep_dir.is_dir():
+                    continue
+                seen_ep: set[str] = set()
+                for part_path in sorted(ep_dir.glob("part-*.parquet")):
+                    tbl = pq.read_table(part_path)
+                    for ep_id, seq in zip(
+                        tbl.column("ep_id").to_pylist(),
+                        tbl.column("seq").to_pylist(),
+                        strict=True,
+                    ):
+                        ep_s = str(ep_id)
+                        if ep_s not in seen_ep:
+                            seen_ep.add(ep_s)
+                            unique_endpoints += 1
+                            fh.write(f">{ep_s}\n{seq}\n")
+                seen_ep.clear()
+                shutil.rmtree(ep_dir, ignore_errors=True)
+        shutil.rmtree(ep_stage_dir, ignore_errors=True)
+
+        hits_by_file, all_hits = _run_holdout_screens(
+            mmseqs_bin=mmseqs_bin,
+            query_fa=query_fa,
+            holdout_dir=holdout_dir,
+            tmp_dir=screen_dir,
+            screens=screens,
+            threads=threads,
+        )
+    finally:
+        shutil.rmtree(ep_stage_dir, ignore_errors=True)
+        shutil.rmtree(screen_dir, ignore_errors=True)
+
+    return all_hits, {
+        "unique_endpoints": unique_endpoints,
+        "bit0_exemplars_hits": len(hits_by_file.get("bit0_exemplars.fa", set())),
+        "bit0_leaves95_hits": len(hits_by_file.get("bit0_leaves95.fa", set())),
+        "bit1_struct_hits": len(hits_by_file.get("bit1_struct.fa", set())),
+        "bit2_uniref_hits": len(hits_by_file.get("bit2_uniref.fa", set())),
+        "bit3_val_hits": len(hits_by_file.get("bit3_evo_val.fa", set())),
+        "bit3_test_hits": len(hits_by_file.get("bit3_evo_test.fa", set())),
+        "total_hit_endpoints": len(all_hits),
+    }
+
+
+def _filter_and_route_to_bins(
+    capped_dir: Path,
+    bin_stage_dir: Path,
+    *,
+    hit_ep_ids: set[str],
+) -> tuple[dict[str, int], int]:
+    """Drop endpoint-hit pairs and spill surviving rows into divergence-bin staging dirs."""
+    bin_stage_dir.mkdir(parents=True, exist_ok=True)
+    bin_counts: dict[str, int] = {b: 0 for b in DIVERGENCE_BINS}
+    bin_seqs: dict[str, int] = {b: 0 for b in DIVERGENCE_BINS}
+    kept_total = 0
+
+    for capped_path in sorted(capped_dir.glob("capped_*.parquet")):
+        tbl = pq.read_table(capped_path)
+        if tbl.num_rows == 0:
+            capped_path.unlink(missing_ok=True)
+            continue
+
+        dists = [float(x) for x in tbl.column("distance_t").to_pylist()]
+        if hit_ep_ids:
+            seq_as = tbl.column("seq_a").to_pylist()
+            seq_bs = tbl.column("seq_b").to_pylist()
+            keep_mask = [
+                _endpoint_id(str(sa)) not in hit_ep_ids and _endpoint_id(str(sb)) not in hit_ep_ids
+                for sa, sb in zip(seq_as, seq_bs, strict=True)
+            ]
+        else:
+            keep_mask = [True] * tbl.num_rows
+
+        by_bin: dict[str, list[int]] = {b: [] for b in DIVERGENCE_BINS}
+        for row_idx, (keep, t_val) in enumerate(zip(keep_mask, dists, strict=True)):
+            if keep:
+                by_bin[_route_distance_bin(t_val)].append(row_idx)
+
+        for bin_name in DIVERGENCE_BINS:
+            indices = by_bin[bin_name]
+            if not indices:
+                continue
+            sub_tbl = tbl.take(indices)
+            bin_counts[bin_name] += sub_tbl.num_rows
+            kept_total += sub_tbl.num_rows
+            bin_seqs[bin_name] = _flush_arrow_bucket_table(
+                bin_stage_dir / bin_name,
+                sub_tbl,
+                bin_seqs[bin_name],
+            )
+            del sub_tbl
+
+        del tbl
+        capped_path.unlink(missing_ok=True)
+
+    return bin_counts, kept_total
+
+
+def _write_sorted_shard(
+    table: pa.Table,
+    final_path: Path,
+    *,
+    num_shards: int,
+    seed: int,
+) -> int:
+    """Sort one Arrow shard table by ``(digest, pair_id)`` and write atomically."""
+    if table.num_rows > 1:
+        pids = [str(x) for x in table.column("pair_id").to_pylist()]
+        order = sorted(
+            range(len(pids)),
+            key=lambda idx: (shard_bucket(pids[idx], num_shards, seed=seed)[1], pids[idx]),
+        )
+        sorted_tbl = table.take(order)
+    else:
+        sorted_tbl = table
+    _atomic_write_parquet(sorted_tbl, final_path, compression_level=3, row_group_size=10_000)
+    return int(sorted_tbl.num_rows)
+
+
+def _shuffle_one_bin_multi_shard(
+    bin_src_dir: Path,
+    bin_shard_stage: Path,
+    bin_out_dir: Path,
+    *,
+    num_shards: int,
+    seed: int,
+    flush_rows: int,
+) -> list[int]:
+    """Partition, sort, and atomically write a multi-shard divergence bin out-of-core."""
+    bin_shard_stage.mkdir(parents=True, exist_ok=True)
+    part_files = sorted(bin_src_dir.glob("part-*.parquet"))
+    shard_seqs: dict[int, int] = defaultdict(int)
+    pending_tables: dict[int, list[pa.Table]] = defaultdict(list)
+    pending_rows: dict[int, int] = defaultdict(int)
+    total_pending = 0
+    per_shard_flush = max(1, flush_rows // max(1, min(num_shards, 16)))
+
+    def _flush_shard_buf(shard_idx: int) -> None:
+        nonlocal total_pending
+        tbls = pending_tables.get(shard_idx)
+        if not tbls:
+            return
+        combined = tbls[0] if len(tbls) == 1 else pa.concat_tables(tbls)
+        tbls.clear()
+        total_pending -= pending_rows[shard_idx]
+        pending_rows[shard_idx] = 0
+        shard_seqs[shard_idx] = _flush_arrow_bucket_table(
+            bin_shard_stage / f"s_{shard_idx:05d}",
+            combined,
+            shard_seqs[shard_idx],
+        )
+
+    for part_path in part_files:
+        tbl = pq.read_table(part_path)
+        if tbl.num_rows == 0:
+            continue
+        pids = [str(x) for x in tbl.column("pair_id").to_pylist()]
+        groups: dict[int, list[int]] = defaultdict(list)
+        for row_idx, pid in enumerate(pids):
+            shard_idx, _ = shard_bucket(pid, num_shards, seed=seed)
+            groups[shard_idx].append(row_idx)
+        for shard_idx, indices in groups.items():
+            sub_tbl = tbl.take(indices)
+            pending_tables[shard_idx].append(sub_tbl)
+            pending_rows[shard_idx] += sub_tbl.num_rows
+            total_pending += sub_tbl.num_rows
+            if pending_rows[shard_idx] >= per_shard_flush:
+                _flush_shard_buf(shard_idx)
+            while total_pending >= flush_rows:
+                largest_s = max(pending_rows, key=lambda idx: pending_rows[idx])
+                if pending_rows[largest_s] == 0:
+                    break
+                _flush_shard_buf(largest_s)
+        del tbl
+
+    for shard_idx in list(pending_tables):
+        _flush_shard_buf(shard_idx)
+    shutil.rmtree(bin_src_dir, ignore_errors=True)
+
+    shard_counts: list[int] = []
+    for shard_idx in range(num_shards):
+        s_dir = bin_shard_stage / f"s_{shard_idx:05d}"
+        s_parts = sorted(s_dir.glob("part-*.parquet")) if s_dir.is_dir() else []
+        if s_parts:
+            s_tables = [pq.read_table(p) for p in s_parts]
+            shard_tbl = s_tables[0] if len(s_tables) == 1 else pa.concat_tables(s_tables)
+            s_tables.clear()
+        else:
+            shard_tbl = pa.Table.from_pylist([], schema=PAIR_SCHEMA)
+        rows_written = _write_sorted_shard(
+            shard_tbl,
+            bin_out_dir / f"shard-{shard_idx:05d}.parquet",
+            num_shards=num_shards,
+            seed=seed,
+        )
+        del shard_tbl
+        shutil.rmtree(s_dir, ignore_errors=True)
+        shard_counts.append(rows_written)
+
+    shutil.rmtree(bin_shard_stage, ignore_errors=True)
+    return shard_counts
+
+
+def _shuffle_bin_stage_to_shards(
+    bin_stage_dir: Path,
+    shard_stage_dir: Path,
+    out_dir: Path,
+    *,
+    bin_counts: Mapping[str, int],
+    pairs_per_shard: int,
+    seed: int,
+    flush_rows: int,
+) -> dict[str, Any]:
+    """Out-of-core shard partition, sort, and atomic write per divergence bin."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bin_summaries: dict[str, dict[str, Any]] = {}
+    total_rows = 0
+
+    for bin_name in DIVERGENCE_BINS:
+        total_bin_rows = int(bin_counts.get(bin_name, 0))
+        bin_out_dir = out_dir / bin_name
+        bin_src_dir = bin_stage_dir / bin_name
+
+        if total_bin_rows == 0:
+            _cleanup_stale_shards(bin_out_dir, num_shards=0)
+            shutil.rmtree(bin_src_dir, ignore_errors=True)
+            bin_summaries[bin_name] = {
+                "rows": 0,
+                "num_shards": 0,
+                "shard_counts": [],
+            }
+            continue
+
+        total_rows += total_bin_rows
+        bin_out_dir.mkdir(parents=True, exist_ok=True)
+        num_shards = max(1, math.ceil(total_bin_rows / pairs_per_shard))
+
+        if num_shards == 1:
+            part_files = sorted(bin_src_dir.glob("part-*.parquet"))
+            tables = [pq.read_table(p) for p in part_files]
+            full_tbl = tables[0] if len(tables) == 1 else pa.concat_tables(tables)
+            tables.clear()
+            rows_written = _write_sorted_shard(
+                full_tbl,
+                bin_out_dir / "shard-00000.parquet",
+                num_shards=1,
+                seed=seed,
+            )
+            del full_tbl
+            shutil.rmtree(bin_src_dir, ignore_errors=True)
+            _cleanup_stale_shards(bin_out_dir, num_shards=1)
+            bin_summaries[bin_name] = {
+                "rows": rows_written,
+                "num_shards": 1,
+                "shard_counts": [rows_written],
+            }
+            continue
+
+        shard_counts = _shuffle_one_bin_multi_shard(
+            bin_src_dir,
+            shard_stage_dir / bin_name,
+            bin_out_dir,
+            num_shards=num_shards,
+            seed=seed,
+            flush_rows=flush_rows,
+        )
+        _cleanup_stale_shards(bin_out_dir, num_shards=num_shards)
+        bin_summaries[bin_name] = {
+            "rows": total_bin_rows,
+            "num_shards": num_shards,
+            "shard_counts": shard_counts,
+        }
+
+    return {
+        "total_rows": total_rows,
+        "pairs_per_shard": pairs_per_shard,
+        "seed": seed,
+        "out_dir": str(out_dir),
+        "bins": bin_summaries,
+    }
+
+
+def _run_spilled_pipeline(
+    msa_iter: Iterable[tuple[str, str, str]],
+    *,
+    source: str,
+    holdout_dir: Path,
+    out_dir: Path,
+    exclude_pairs_dirs: Sequence[Path],
+    mmseqs_bin: Path,
+    align_backend: str,
+    max_proposals: int,
+    c30_cap: int,
+    pairs_per_shard: int,
+    workers: int,
+    seed: int,
+    screen_bit3: bool,
+    spill_buckets: int = 64,
+    spill_flush_rows: int = 100_000,
+) -> dict[str, Any]:
+    """Execute the full bounded-memory out-of-core extraction, dedup, screen, and shuffle."""
+    if spill_buckets < 1:
+        raise ValueError(f"spill_buckets must be >= 1, got {spill_buckets}")
+    if spill_flush_rows < 1:
+        raise ValueError(f"spill_flush_rows must be >= 1, got {spill_flush_rows}")
+
+    t_start = time.perf_counter()
+    work_dir = Path(tempfile.mkdtemp(prefix="evo_pairs_work_"))
+    with _sigterm_as_system_exit():
+        try:
+            pair_stage_dir = work_dir / "pair_stage"
+            c30_stage_dir = work_dir / "c30_stage"
+            capped_dir = work_dir / "capped_stage"
+            bin_stage_dir = work_dir / "bin_stage"
+            shard_stage_dir = work_dir / "shard_stage"
+
+            extracted_total, n_msas = _extract_msas_to_pair_buckets(
+                msa_iter,
+                pair_stage_dir,
+                source=source,
+                max_proposals=max_proposals,
+                max_retained=max_proposals,
+                seed=seed,
+                align_backend=align_backend,
+                workers=workers,
+                num_buckets=spill_buckets,
+                flush_rows=spill_flush_rows,
+            )
+            _log(f"Extracted {extracted_total:,} raw filtered pairs across {n_msas:,} MSAs.")
+
+            exclude_set, exclude_dir_rows = _select_spilled_exclusions(
+                exclude_pairs_dirs,
+                pair_stage_dir,
+                extracted_total=extracted_total,
+            )
+            deduped_total = _dedup_and_repartition_to_c30(
+                pair_stage_dir,
+                c30_stage_dir,
+                exclude_set=exclude_set,
+                num_buckets=spill_buckets,
+                seed=seed,
+            )
+            excluded_matches = len(exclude_set)
+            del exclude_set
+            shutil.rmtree(pair_stage_dir, ignore_errors=True)
+
+            capped_total = _cap_c30_buckets(
+                c30_stage_dir,
+                capped_dir,
+                c30_cap=c30_cap,
+                num_buckets=spill_buckets,
+                seed=seed,
+            )
+            shutil.rmtree(c30_stage_dir, ignore_errors=True)
+            _log(
+                f"After dedup ({deduped_total:,}), priority subtraction, "
+                f"and c30 cap: {capped_total:,} pairs."
+            )
+
+            num_ep_buckets = min(32, spill_buckets)
+            hit_ep_ids, partial_screen_stats = _screen_spilled_endpoints(
+                capped_dir,
+                work_dir,
+                holdout_dir,
+                capped_total=capped_total,
+                mmseqs_bin=mmseqs_bin,
+                threads=workers,
+                screen_bit3=screen_bit3,
+                num_ep_buckets=num_ep_buckets,
+                flush_rows=spill_flush_rows,
+            )
+
+            bin_counts, kept_total = _filter_and_route_to_bins(
+                capped_dir,
+                bin_stage_dir,
+                hit_ep_ids=hit_ep_ids,
+            )
+            shutil.rmtree(capped_dir, ignore_errors=True)
+            screen_stats = {
+                "pairs_in": capped_total,
+                "pairs_out": kept_total,
+                "pairs_dropped": capped_total - kept_total,
+                **partial_screen_stats,
+            }
+            _log(
+                f"After endpoint holdout screening (screen_bit3={screen_bit3}): "
+                f"{kept_total:,} pairs kept ({screen_stats['pairs_dropped']:,} dropped)."
+            )
+
+            write_summary = _shuffle_bin_stage_to_shards(
+                bin_stage_dir,
+                shard_stage_dir,
+                out_dir,
+                bin_counts=bin_counts,
+                pairs_per_shard=pairs_per_shard,
+                seed=seed,
+                flush_rows=spill_flush_rows,
+            )
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    wall_s = round(time.perf_counter() - t_start, 2)
+    canonical_source = _resolve_canonical_source(source)
+    return {
+        "source_preset": source,
+        "canonical_source": canonical_source,
+        "msas_processed": n_msas,
+        "extracted_raw_pairs": extracted_total,
+        "deduped_pairs": deduped_total,
+        "max_proposals": max_proposals,
+        "c30_cap": c30_cap,
+        "exclude_dir_rows_scanned": exclude_dir_rows,
+        "excluded_ids_loaded": excluded_matches,
+        "screen_bit3": screen_bit3,
+        "screen_stats": screen_stats,
+        "write_summary": write_summary,
+        "wall_seconds": wall_s,
+    }
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -1139,20 +2139,12 @@ def main(argv: list[str] | None = None) -> None:
 
     if not args.input_dir.is_dir():
         raise FileNotFoundError(f"input-dir not found: {args.input_dir}")
-    if not args.holdout_dir.is_dir():
-        raise FileNotFoundError(f"holdout-dir not found: {args.holdout_dir}")
     if not args.mmseqs_bin.is_file():
         raise FileNotFoundError(f"mmseqs binary not found: {args.mmseqs_bin}")
 
     is_eval_split = args.source in _EVAL_SOURCES
     screen_bit3 = not is_eval_split
-    required_fastas = [fname for fname, _, _, _ in _REQUIRED_HOLDOUT_SCREENS]
-    if screen_bit3:
-        required_fastas.extend(fname for fname, _, _, _ in _BIT3_HOLDOUT_SCREENS)
-    for fname in required_fastas:
-        target_fa = args.holdout_dir / fname
-        if not target_fa.is_file():
-            raise FileNotFoundError(f"Required holdout FASTA not found: {target_fa}")
+    _validate_holdout_screens(args.holdout_dir, screen_bit3=screen_bit3)
 
     allowed_seq_ids: set[str] | None = None
     if is_eval_split:
@@ -1168,7 +2160,8 @@ def main(argv: list[str] | None = None) -> None:
             )
         allowed_seq_ids = {str(x) for x in split_data[split_key]}
 
-    exclude_pair_ids = load_pair_ids_from_dirs(args.exclude_pairs_dir)
+    # Validate --exclude-pairs-dir upfront before long alignment work begins.
+    _collect_parquet_files(args.exclude_pairs_dir)
 
     if args.input_format == "parquet":
         disallowed_mask = (
@@ -1186,70 +2179,35 @@ def main(argv: list[str] | None = None) -> None:
             allowed_family_ids=allowed_seq_ids,
         )
 
-    t_start = time.perf_counter()
     _log(
         f"Starting Layer 2 pair extraction: source={args.source}, format={args.input_format}, "
-        f"workers={args.workers}, max_proposals={max_proposals}, c30_cap={c30_cap}, "
-        f"excluded_ids={len(exclude_pair_ids):,}"
+        f"workers={args.workers}, max_proposals={max_proposals}, c30_cap={c30_cap}"
     )
 
-    raw_pairs, n_msas = _extract_all_msas(
+    summary = _run_spilled_pipeline(
         msa_iter,
         source=args.source,
-        max_proposals=max_proposals,
-        max_retained=max_proposals,
-        seed=args.seed,
-        align_backend=args.align_backend,
-        workers=args.workers,
-    )
-    _log(f"Extracted {len(raw_pairs):,} raw filtered pairs across {n_msas:,} MSAs.")
-
-    capped_pairs = dedup_and_cap_pairs(
-        raw_pairs,
-        c30_cap=c30_cap,
-        exclude_pair_ids=exclude_pair_ids,
-        seed=args.seed,
-    )
-    del raw_pairs
-    _log(f"After dedup, priority subtraction, and c30 cap: {len(capped_pairs):,} pairs.")
-
-    screened_pairs, screen_stats = screen_pair_endpoints(
-        capped_pairs,
-        args.holdout_dir,
+        holdout_dir=args.holdout_dir,
+        out_dir=args.out_dir,
+        exclude_pairs_dirs=args.exclude_pairs_dir,
         mmseqs_bin=args.mmseqs_bin,
-        threads=args.workers,
+        align_backend=args.align_backend,
+        max_proposals=max_proposals,
+        c30_cap=c30_cap,
+        pairs_per_shard=args.pairs_per_shard,
+        workers=args.workers,
+        seed=args.seed,
         screen_bit3=screen_bit3,
     )
-    del capped_pairs
-    _log(
-        f"After endpoint holdout screening (screen_bit3={screen_bit3}): "
-        f"{len(screened_pairs):,} pairs kept ({screen_stats['pairs_dropped']:,} dropped)."
-    )
+    summary["input_dir"] = str(args.input_dir)
+    summary["input_format"] = args.input_format
 
-    write_summary = write_bin_sharded_pairs(
-        screened_pairs,
-        args.out_dir,
-        pairs_per_shard=args.pairs_per_shard,
-        seed=args.seed,
-    )
-
-    wall_s = round(time.perf_counter() - t_start, 2)
-    summary = {
-        "source_preset": args.source,
-        "canonical_source": budget.canonical_source,
-        "input_dir": str(args.input_dir),
-        "input_format": args.input_format,
-        "msas_processed": n_msas,
-        "max_proposals": max_proposals,
-        "c30_cap": c30_cap,
-        "excluded_pair_ids_loaded": len(exclude_pair_ids),
-        "screen_bit3": screen_bit3,
-        "screen_stats": screen_stats,
-        "write_summary": write_summary,
-        "wall_seconds": wall_s,
-    }
     _atomic_write_text(args.out_dir / "summary.json", json.dumps(summary, indent=2) + "\n")
-    _log(f"Layer 2 extraction complete in {wall_s}s: {write_summary['total_rows']:,} pairs.")
+    write_summary = summary["write_summary"]
+    _log(
+        f"Layer 2 extraction complete in {summary['wall_seconds']}s: "
+        f"{write_summary['total_rows']:,} pairs."
+    )
 
 
 if __name__ == "__main__":
