@@ -173,10 +173,12 @@ class OplmPreTrainedModel(PreTrainedModel):
         shrink their std by `1/sqrt(m_W)`, where `m_W` is the per-matrix fan-in
         multiplier `fan_in / fan_in_base` (`OplmConfig.mup_fanin_mult`). μP
         readouts (`lm_head.decoder`, the `classifier` heads; tagged
-        `_is_readout = True`) keep a width-independent std `σ` and never receive
-        the `1/sqrt(m_W)` factor; embeddings (μP input weights) likewise stay at
-        `σ`. Every μP factor is a no-op (`m_W = 1`) at the base width or when μP
-        is disabled, so init is bit-for-bit identical to the non-μP path there.
+        `_is_readout = True`), fixed-width auxiliary linears (tagged
+        `_mup_fixed_width = True`, e.g. `EvoConditioner` / `EvoBlockModulator`),
+        and embeddings (μP input weights) keep a width-independent std `σ` and
+        never receive the `1/sqrt(m_W)` factor. Every μP factor is a no-op
+        (`m_W = 1`) at the base width or when μP is disabled, so init is
+        bit-for-bit identical to the non-μP path there.
         """
         std = self.config.initializer_range
 
@@ -187,8 +189,8 @@ class OplmPreTrainedModel(PreTrainedModel):
                 if module.bias is not None:
                     nn.init.constant_(module.bias, init_bias)
                 return
-            if getattr(module, "_is_readout", False):
-                # μP readout: width-independent init, no 1/sqrt(m_W) factor.
+            if getattr(module, "_is_readout", False) or getattr(module, "_mup_fixed_width", False):
+                # μP readout or width-independent auxiliary linear: constant std, no 1/sqrt(m_W).
                 module_std = std
             else:
                 module_std = std / math.sqrt(self.config.mup_fanin_mult(module.in_features))

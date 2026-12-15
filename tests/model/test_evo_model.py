@@ -310,7 +310,7 @@ def test_evo_save_pretrained_roundtrip_and_optimizer_routing(tmp_path: Path) -> 
         vocab_size=33,
         evo_enabled=True,
         mup_enable=True,
-        mup_base_width=64,
+        mup_base_width=512,
     )
     model = OplmForMaskedLM(cfg).eval()
     with torch.no_grad():
@@ -359,17 +359,23 @@ def test_evo_save_pretrained_roundtrip_and_optimizer_routing(tmp_path: Path) -> 
         rel_tol=1e-6,
     )
 
-    # μP readout suffixes & mup_lr_multiplier.
+    # μP readout suffixes, fixed-width evo_* exemptions & mup_lr_multiplier.
     m = cfg.mup_width_mult()
-    assert m == 4.0
+    assert m == 0.5
     params = dict(model.named_parameters())
     for readout_name in (
         "evo_head.ins_decoder.weight",
         "evo_head.sub_rate_proj.weight",
         "evo_head.del_rate_proj.weight",
         "evo_head.ins_rate_proj.weight",
+        "oplm.backbone.evo_conditioner.sub_proj.weight",
+        "oplm.backbone.evo_conditioner.indel_proj.weight",
+        "oplm.backbone.evo_conditioner.fc1.weight",
+        "oplm.backbone.evo_conditioner.fc2.weight",
+        "oplm.backbone.layers.0.evo_film.down.weight",
+        "oplm.backbone.layers.0.evo_film.proj.weight",
     ):
-        assert mup_lr_multiplier(readout_name, params[readout_name], cfg) == 1.0
+        assert mup_lr_multiplier(readout_name, params[readout_name], cfg) == 1.0, readout_name
     assert mup_lr_multiplier(
         "evo_head.ins_dense.weight", params["evo_head.ins_dense.weight"], cfg
     ) == pytest.approx(1.0 / m)
@@ -464,9 +470,67 @@ def test_evo_save_pretrained_roundtrip_and_optimizer_routing(tmp_path: Path) -> 
     assert _adamw_lr(params["oplm.backbone.layers.0.evo_film.proj.weight"]) == pytest.approx(
         adamw_cfg.lr * evo_mult
     )
+    for fixed_name in (
+        "oplm.backbone.evo_conditioner.sub_proj.weight",
+        "oplm.backbone.evo_conditioner.indel_proj.weight",
+        "oplm.backbone.evo_conditioner.fc1.weight",
+        "oplm.backbone.evo_conditioner.fc2.weight",
+        "oplm.backbone.layers.0.evo_film.down.weight",
+    ):
+        assert _adamw_lr(params[fixed_name]) == pytest.approx(adamw_cfg.lr * evo_mult), fixed_name
     assert _adamw_lr(params["oplm.backbone.layers.0.attention.q_proj.weight"]) == pytest.approx(
         adamw_cfg.lr / m
     )
+
+
+def test_evo_mup_fixed_width_init_and_base_width_noop() -> None:
+    """Fixed-width evo_conditioner/evo_film linears keep std=initializer_range under μP."""
+
+    def _build(hidden_size: int, mup_enable: bool) -> OplmForMaskedLM:
+        torch.manual_seed(42)
+        return OplmForMaskedLM(
+            OplmConfig(
+                hidden_size=hidden_size,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                vocab_size=33,
+                evo_enabled=True,
+                mup_enable=mup_enable,
+                mup_base_width=512,
+            )
+        )
+
+    # At width 256 (m = 0.5), fixed-width evo_conditioner/evo_film weights equal μP-off weights
+    # bit-for-bit, whereas hidden-fan-in ins_dense scales by 1/sqrt(m).
+    mup_on = _build(256, True)
+    mup_off = _build(256, False)
+    on_p = dict(mup_on.named_parameters())
+    off_p = dict(mup_off.named_parameters())
+    for name in (
+        "oplm.backbone.evo_conditioner.sub_proj.weight",
+        "oplm.backbone.evo_conditioner.indel_proj.weight",
+        "oplm.backbone.evo_conditioner.fc1.weight",
+        "oplm.backbone.evo_conditioner.fc2.weight",
+        "oplm.backbone.layers.0.evo_film.down.weight",
+        "oplm.backbone.layers.0.evo_film.proj.weight",
+        "evo_head.ins_decoder.weight",
+    ):
+        assert torch.equal(on_p[name], off_p[name]), name
+    torch.testing.assert_close(
+        on_p["evo_head.ins_dense.weight"],
+        off_p["evo_head.ins_dense.weight"] / math.sqrt(0.5),
+        rtol=1e-5,
+        atol=1e-7,
+    )
+
+    # At base width 512 (m = 1.0), every parameter is bit-identical between μP on and off.
+    base_on = _build(512, True)
+    base_off = _build(512, False)
+    for (n1, p1), (n2, p2) in zip(
+        base_on.named_parameters(), base_off.named_parameters(), strict=True
+    ):
+        assert n1 == n2
+        assert torch.equal(p1, p2), n1
 
 
 def test_init_from_rejects_evo_true_to_false_and_cond_dim_change(tmp_path: Path) -> None:
