@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -315,3 +317,39 @@ def test_align_pair_auto_fallback_and_blocks_edge_cases(
     assert _blocks_to_cigar("AAAA", "CCC", [], []) == "4D3I"
     res_dissim = align_pair("WWWW", "CCCC", backend="biopython")
     assert apply_cigar("WWWW", res_dissim.cigar, "CCCC") == res_dissim.stats
+
+
+def test_alignment_import_and_parasail_without_biopython(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    script = (
+        "import sys\n"
+        "from types import SimpleNamespace\n"
+        "sys.modules['Bio'] = None\n"
+        "sys.modules['Bio.Align'] = None\n"
+        "from tools.evo_data.alignment import align_pair\n"
+        "fake_parasail = SimpleNamespace(\n"
+        "    blosum62=object(),\n"
+        "    nw_trace_striped_16=lambda s1, s2, o, e, m: SimpleNamespace(\n"
+        "        saturated=False, score=37, cigar=SimpleNamespace(decode=b'3=1I5=')\n"
+        "    ),\n"
+        "    nw_trace_striped_32=lambda s1, s2, o, e, m: None,\n"
+        ")\n"
+        "sys.modules['parasail'] = fake_parasail\n"
+        "res = align_pair('ACDEFGHIK', 'ACDFGHIK', backend='parasail')\n"
+        "assert res.cigar == '3=1D5='\n"
+        "assert res.score == 37.0\n"
+        "try:\n"
+        "    align_pair('ACDEFGHIK', 'ACDFGHIK', backend='biopython')\n"
+        "except ModuleNotFoundError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('Expected ModuleNotFoundError when Bio is absent')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

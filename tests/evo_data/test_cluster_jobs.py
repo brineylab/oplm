@@ -17,14 +17,17 @@ from tools.evo_data.cluster_jobs import (
     DEFAULT_CORPUS_DIR,
     MMSEQS_BIN,
     STRUCT_EVAL_DIR,
+    TRROSETTA_TRAINING_SET_URL,
     TRROSETTA_ZENODO_RECORD,
     UNIREF_DIR,
     UNIREF_TRAIN_DIR,
+    _safe_extract_archive,
     build_gate1_cmd,
     build_msa_wave_cmds,
     build_step0_cmd,
     build_trrosetta_pairs_cmd,
     find_missing_shards,
+    split_trrosetta_a3ms,
     stage_trrosetta_zenodo,
 )
 from tools.evo_data.cluster_jobs import main as cluster_jobs_main
@@ -91,6 +94,9 @@ def test_pinned_container_constants() -> None:
     assert str(STRUCT_EVAL_DIR) == "/mnt/data/datasets/plm-training-data/structure-evals/2026-10-12"
     assert str(DEFAULT_CORPUS_DIR) == "/mnt/data/briney/oplm-data/oplm-evo-data"
     assert TRROSETTA_ZENODO_RECORD == "23315010"
+    assert (
+        TRROSETTA_TRAINING_SET_URL == "https://files.ipd.uw.edu/pub/trRosetta/training_set.tar.gz"
+    )
 
 
 def test_build_commands_use_flyloft_and_bundle_tools() -> None:
@@ -140,7 +146,8 @@ def test_trrosetta_remote_script_installs_parasail_checks_parity_and_verifies() 
     script = _remote_script(
         build_trrosetta_pairs_cmd(DEFAULT_CORPUS_DIR, Path("/mnt/data/trrosetta"), workers=16)
     )
-    assert "pip install --no-cache-dir parasail" in script
+    assert "python3 -m pip install --no-cache-dir parasail" in script
+    assert "|| pip install" not in script
     assert "tools.evo_data.alignment" in script
     assert "align_pair" in script
     assert "python3 -m tools.evo_data.pair_extractor" in script
@@ -169,6 +176,8 @@ def test_gate1_command_structure_and_toggling(include_envdb: bool) -> None:
     assert f"timing_{tag}.json" in script
     assert "$FLYLOFT_OUT" in script
     assert "tools.evo_data.pair_extractor" in script
+    assert "python3 -m pip install --no-cache-dir parasail" in script
+    assert "|| pip install" not in script
     assert f"pairs_{tag}" in script
     if include_envdb:
         assert "--include-envdb" in script
@@ -479,3 +488,247 @@ def test_stage_trrosetta_zenodo_crash_safe_part_size_md5_and_timeout(
     calls.clear()
     stage_trrosetta_zenodo(tr_dir, timeout=30.0)
     assert calls == []
+
+
+def _make_tar_zst_bytes(
+    tmp_path: Path,
+    entries: list[tuple[str, bytes, str | None]],
+) -> bytes:
+    """Create a real ``.tar.zst`` payload using ``tarfile`` + ``zstd``."""
+    raw_tar = tmp_path / "payload.tar"
+    with tarfile.open(raw_tar, "w") as tf:
+        for name, data, linkname in entries:
+            info = tarfile.TarInfo(name=name)
+            if linkname is not None:
+                info.type = tarfile.SYMTYPE
+                info.linkname = linkname
+                tf.addfile(info)
+            else:
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+    zst_path = tmp_path / "payload.tar.zst"
+    subprocess.run(["zstd", "-q", "-f", "-o", str(zst_path), str(raw_tar)], check=True)
+    return zst_path.read_bytes()
+
+
+def test_safe_extract_archive_zst_traversal_and_unsupported_ext(tmp_path: Path) -> None:
+    # 1. Valid .tar.zst extracts cleanly
+    good_zst = tmp_path / "good.tar.zst"
+    good_zst.write_bytes(
+        _make_tar_zst_bytes(
+            tmp_path / "good_src" if (tmp_path / "good_src").exists() else tmp_path,
+            [
+                ("trrosetta/train/fam1.a3m", b">fam1\n" + b"A" * 60 + b"\n", None),
+                ("trrosetta/test/test1.a3m", b">test1\n" + b"C" * 60 + b"\n", None),
+            ],
+        )
+    )
+    out_good = tmp_path / "out_good"
+    _safe_extract_archive(good_zst, out_good)
+    assert (out_good / "trrosetta" / "train" / "fam1.a3m").is_file()
+    assert (out_good / "trrosetta" / "test" / "test1.a3m").is_file()
+
+    # 2. Path traversal in .tar.zst is rejected BEFORE writing any files
+    trav_zst = tmp_path / "trav.tar.zst"
+    trav_zst.write_bytes(
+        _make_tar_zst_bytes(
+            tmp_path,
+            [
+                ("safe.txt", b"should-not-be-written", None),
+                ("../escape.txt", b"evil", None),
+            ],
+        )
+    )
+    out_trav = tmp_path / "out_trav"
+    with pytest.raises(ValueError, match="Unsafe tar member path"):
+        _safe_extract_archive(trav_zst, out_trav)
+    assert not (out_trav / "safe.txt").exists()
+    assert not (tmp_path / "escape.txt").exists()
+
+    # 3. Symlink in .tar.zst is rejected BEFORE writing any files
+    sym_zst = tmp_path / "sym.tar.zst"
+    sym_zst.write_bytes(
+        _make_tar_zst_bytes(
+            tmp_path,
+            [
+                ("ok.txt", b"ok", None),
+                ("bad_link", b"", "/etc/passwd"),
+            ],
+        )
+    )
+    out_sym = tmp_path / "out_sym"
+    with pytest.raises(ValueError, match="Unsafe tar link member"):
+        _safe_extract_archive(sym_zst, out_sym)
+    assert not (out_sym / "ok.txt").exists()
+
+    # 4. Unsupported extension raises ValueError instead of silently skipping
+    bad_ext = tmp_path / "not_an_archive.txt"
+    bad_ext.write_text("hello", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported archive format"):
+        _safe_extract_archive(bad_ext, tmp_path / "out_bad")
+
+
+def test_stage_trrosetta_zenodo_skips_checkpoints_splits_training_set_and_fails_loud(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gzip
+
+    # Build a PEINT .tar.zst without A3Ms (plus a peint_checkpoints.tar.zst that must be skipped)
+    peint_zst_bytes = _make_tar_zst_bytes(
+        tmp_path,
+        [("figure_data/readme.txt", b"peint data\n", None)],
+    )
+    peint_md5 = hashlib.md5(peint_zst_bytes).hexdigest()
+
+    # Build a UW IPD training_set.tar.gz containing train + test A3Ms in a nested dir
+    raw_buf = io.BytesIO()
+    with tarfile.open(fileobj=raw_buf, mode="w:gz") as tf:
+        for rel, seq in (
+            ("a3m/train_a.a3m", b">train_a\n" + b"A" * 60 + b"\n"),
+            ("a3m/nested/test_b.a3m", b">test_b\n" + b"C" * 60 + b"\n"),
+        ):
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(seq)
+            tf.addfile(info, io.BytesIO(seq))
+        gz_payload = gzip.compress(b">train_gz\n" + b"D" * 60 + b"\n")
+        info_gz = tarfile.TarInfo(name="a3m/train_gz.a3m.gz")
+        info_gz.size = len(gz_payload)
+        tf.addfile(info_gz, io.BytesIO(gz_payload))
+    training_set_bytes = raw_buf.getvalue()
+
+    meta_bytes = json.dumps(
+        {
+            "files": [
+                {
+                    "key": "peint_checkpoints.tar.zst",
+                    "size": 999_999_999,
+                    "checksum": "md5:00000000000000000000000000000000",
+                    "links": {"self": "https://zenodo.org/api/files/peint_checkpoints.tar.zst"},
+                },
+                {
+                    "key": "figure_data.tar.zst",
+                    "size": len(peint_zst_bytes),
+                    "checksum": f"md5:{peint_md5}",
+                    "links": {"self": "https://zenodo.org/api/files/figure_data.tar.zst"},
+                },
+            ]
+        }
+    ).encode("utf-8")
+
+    requested_urls: list[str] = []
+
+    def _fake_urlopen(url: str, timeout: float | None = None) -> io.BytesIO:
+        requested_urls.append(url)
+        if url.endswith("/records/23315010"):
+            return io.BytesIO(meta_bytes)
+        if "peint_checkpoints" in url:
+            raise AssertionError("peint_checkpoints.tar.zst must NEVER be downloaded")
+        if url.endswith("figure_data.tar.zst"):
+            return io.BytesIO(peint_zst_bytes)
+        if url == TRROSETTA_TRAINING_SET_URL:
+            return io.BytesIO(training_set_bytes)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+
+    # 1. Without test_family_ids, Zenodo PEINT archives fail loudly with actionable RuntimeError
+    tr_no_ids = tmp_path / "tr_no_ids"
+    with pytest.raises(RuntimeError, match="training_set.tar.gz"):
+        stage_trrosetta_zenodo(tr_no_ids, timeout=30.0)
+    assert requested_urls == [
+        "https://zenodo.org/api/records/23315010",
+        "https://zenodo.org/api/files/figure_data.tar.zst",
+    ]
+    assert (tr_no_ids / "figure_data" / "readme.txt").is_file()
+    assert not (tr_no_ids / ".zenodo_download" / "peint_checkpoints.tar.zst").exists()
+
+    # 2. With test_family_ids, skips checkpoints, downloads training_set.tar.gz, and splits A3Ms
+    requested_urls.clear()
+    tr_split = tmp_path / "tr_split"
+    stage_trrosetta_zenodo(tr_split, timeout=30.0, test_family_ids={"test_b"})
+    assert requested_urls == [
+        "https://zenodo.org/api/records/23315010",
+        "https://zenodo.org/api/files/figure_data.tar.zst",
+        TRROSETTA_TRAINING_SET_URL,
+    ]
+    assert (tr_split / "train" / "train_a.a3m").is_file()
+    assert (tr_split / "train" / "train_gz.a3m.gz").is_file()
+    assert (tr_split / "test" / "test_b.a3m").is_file()
+    assert not list(tr_split.glob(".raw_training_set.*"))
+
+    # 3. Direct split_trrosetta_a3ms helper validation
+    raw_dir = tmp_path / "raw_a3ms"
+    (raw_dir / "sub").mkdir(parents=True)
+    (raw_dir / "f_train.a3m").write_text(">f_train\n" + "A" * 60 + "\n", encoding="utf-8")
+    (raw_dir / "sub" / "f_test.a3m.gz").write_bytes(gzip.compress(b">f_test\n" + b"C" * 60 + b"\n"))
+    split_out = tmp_path / "split_out"
+    counts = split_trrosetta_a3ms(raw_dir, {"f_test"}, split_out)
+    assert counts == {"train": 1, "test": 1, "total": 2}
+    assert (split_out / "train" / "f_train.a3m").is_file()
+    assert (split_out / "test" / "f_test.a3m.gz").is_file()
+    with pytest.raises(ValueError, match="matched"):
+        split_trrosetta_a3ms(raw_dir, {"nonexistent_id"}, tmp_path / "bad_split")
+
+
+def test_step0_cmd_checks_both_train_and_test_a3ms_before_skipping_staging(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "corpus"
+    tr_dir = tmp_path / "trrosetta"
+    (tr_dir / "test").mkdir(parents=True)
+    (tr_dir / "train").mkdir(parents=True)
+
+    script = _remote_script(build_step0_cmd(corpus_dir, tr_dir))
+    lines = script.splitlines()
+    start = next(i for i, ln in enumerate(lines) if "if [ ! -d " in ln)
+    end = next(i for i in range(start, len(lines)) if lines[i].strip() == "fi")
+    guard_block = "\n".join(lines[start : end + 1])
+
+    marker_file = tmp_path / "staged.marker"
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    stub_py = stub_bin / "python3"
+    stub_py.write_text(
+        f"#!/usr/bin/env bash\ntouch {shlex.quote(str(marker_file))}\n",
+        encoding="utf-8",
+    )
+    stub_py.chmod(0o755)
+    env = {"PATH": f"{stub_bin}:/usr/bin:/bin"}
+
+    # 1. test/ populated, train/ exists but EMPTY -> must run staging
+    (tr_dir / "test" / "t1.a3m").write_text(">t1\n" + "A" * 60 + "\n", encoding="utf-8")
+    proc_empty_train = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", guard_block],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_empty_train.returncode == 0, proc_empty_train.stderr
+    assert marker_file.exists()
+
+    # 2. train/ populated, test/ exists but EMPTY -> must run staging
+    marker_file.unlink()
+    (tr_dir / "test" / "t1.a3m").unlink()
+    (tr_dir / "train" / "tr1.a3m.gz").write_bytes(b"gz")
+    proc_empty_test = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", guard_block],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_empty_test.returncode == 0, proc_empty_test.stderr
+    assert marker_file.exists()
+
+    # 3. Both train/ and test/ populated -> must skip staging
+    marker_file.unlink()
+    (tr_dir / "test" / "t1.a3m").write_text(">t1\n" + "A" * 60 + "\n", encoding="utf-8")
+    proc_both = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", guard_block],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_both.returncode == 0, proc_both.stderr
+    assert not marker_file.exists()

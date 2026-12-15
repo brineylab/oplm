@@ -3,21 +3,27 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import importlib
+import importlib.util
 import json
 import os
 import shlex
 import shutil
+import stat
+import subprocess
 import tarfile
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any
 
 from tools.evo_data.msa_worker import parse_shard_spec
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
 CLUSTER_NAME: str = "coreweave-barcelona"
 DB_DIR: Path = Path("/mnt/data/colabfold_db")
@@ -28,6 +34,7 @@ STRUCT_EVAL_DIR: Path = Path("/mnt/data/datasets/plm-training-data/structure-eva
 DEFAULT_CORPUS_DIR: Path = Path("/mnt/data/briney/oplm-data/oplm-evo-data")
 DEFAULT_TRROSETTA_DIR: Path = Path("/mnt/data/trrosetta")
 TRROSETTA_ZENODO_RECORD: str = "23315010"
+TRROSETTA_TRAINING_SET_URL: str = "https://files.ipd.uw.edu/pub/trRosetta/training_set.tar.gz"
 
 MSA_PAIRFORMER_TOOL: str = "msa-pairformer@1.0.2"
 DATASCIENCE_TOOL: str = "datascience@1.2.0"
@@ -141,26 +148,208 @@ def _has_staged_a3ms(directory: Path) -> bool:
     return any(directory.rglob("*.a3m")) or any(directory.rglob("*.a3m.gz"))
 
 
+def _validate_tar_member(member: tarfile.TarInfo, dest_resolved: Path) -> None:
+    """Reject symlinks, hardlinks, special files, and path-traversal tar members."""
+    if member.issym() or member.islnk():
+        raise ValueError(f"Unsafe tar link member: {member.name!r}")
+    if not (member.isfile() or member.isdir()):
+        raise ValueError(f"Unsafe tar member type: {member.name!r}")
+    if member.name.startswith("/"):
+        raise ValueError(f"Unsafe absolute tar member path: {member.name!r}")
+    member_path = Path(member.name)
+    if member_path.is_absolute() or ".." in member_path.parts:
+        raise ValueError(f"Unsafe tar member path: {member.name!r}")
+    target = (dest_resolved / member_path).resolve()
+    if target != dest_resolved and dest_resolved not in target.parents:
+        raise ValueError(f"Tar path traversal detected: {member.name!r}")
+
+
+@contextlib.contextmanager
+def _open_zstd_stream(archive_path: Path) -> Iterator[IO[bytes]]:
+    """Yield a decompressed binary stream for a ``.tar.zst`` archive."""
+    if importlib.util.find_spec("zstandard") is not None:
+        zstandard = importlib.import_module("zstandard")
+        dctx = zstandard.ZstdDecompressor()
+        with archive_path.open("rb") as raw_fh, dctx.stream_reader(raw_fh) as reader:
+            yield reader
+        return
+
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin is None:
+        raise RuntimeError(
+            f"Cannot extract {archive_path.name}: neither 'zstandard' package nor "
+            "'zstd' CLI binary is available"
+        )
+
+    proc = subprocess.Popen(
+        [zstd_bin, "-dc", "-q", str(archive_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    stream_broken = False
+    try:
+        yield proc.stdout
+    except BaseException:
+        stream_broken = True
+        proc.kill()
+        raise
+    finally:
+        proc.stdout.close()
+        stderr_bytes = proc.stderr.read()
+        proc.stderr.close()
+        rc = proc.wait()
+        if not stream_broken and rc != 0:
+            stderr_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(
+                f"zstd decompression failed for {archive_path} (exit={rc}): {stderr_msg}"
+            )
+
+
+def _extract_tar_zst(archive_path: Path, dest_dir: Path, dest_resolved: Path) -> None:
+    """Validate all members of a ``.tar.zst`` archive before streaming extraction."""
+    with _open_zstd_stream(archive_path) as stream, tarfile.open(fileobj=stream, mode="r|") as tf:
+        for member in tf:
+            _validate_tar_member(member, dest_resolved)
+
+    with _open_zstd_stream(archive_path) as stream, tarfile.open(fileobj=stream, mode="r|") as tf:
+        try:
+            tf.extractall(dest_dir, filter="data")
+        except TypeError:
+            tf.extractall(dest_dir)
+
+
 def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> None:
-    """Safely extract a ``.tar*`` or ``.zip`` archive into ``dest_dir``."""
+    """Safely extract a ``.tar*``, ``.tar.zst``, or ``.zip`` archive into ``dest_dir``."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest_dir.resolve()
     name = archive_path.name
     if name.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")):
         with tarfile.open(archive_path, "r:*") as tf:
+            for member in tf.getmembers():
+                _validate_tar_member(member, dest_resolved)
             try:
                 tf.extractall(dest_dir, filter="data")
             except TypeError:
                 tf.extractall(dest_dir)
+    elif name.endswith((".tar.zst", ".tzst")):
+        _extract_tar_zst(archive_path, dest_dir, dest_resolved)
     elif name.endswith(".zip"):
         with zipfile.ZipFile(archive_path) as zf:
-            dest_resolved = dest_dir.resolve()
             for member in zf.infolist():
+                if stat.S_ISLNK(member.external_attr >> 16):
+                    raise ValueError(f"Unsafe zip symlink member: {member.filename!r}")
                 member_path = Path(member.filename)
                 if member_path.is_absolute() or ".." in member_path.parts:
                     raise ValueError(f"Unsafe zip member path: {member.filename!r}")
-                target = (dest_dir / member_path).resolve()
+                target = (dest_resolved / member_path).resolve()
                 if target != dest_resolved and dest_resolved not in target.parents:
                     raise ValueError(f"Zip path traversal detected: {member.filename!r}")
             zf.extractall(dest_dir)
+    else:
+        raise ValueError(f"Unsupported archive format: {archive_path.name!r}")
+
+
+def _download_verified(
+    url: str,
+    dest: Path,
+    *,
+    timeout: float,
+    expected_size: int | None = None,
+    checksum: str | None = None,
+) -> None:
+    """Crash-safely download ``url`` to ``dest`` via a per-PID ``.part`` file."""
+    if _is_valid_cached_file(dest, expected_size=expected_size, checksum=checksum):
+        return
+
+    part_path = dest.with_name(f"{dest.name}.part.{os.getpid()}")
+    try:
+        with (
+            urllib.request.urlopen(url, timeout=timeout) as src,
+            part_path.open("wb") as dst,
+        ):
+            shutil.copyfileobj(src, dst, length=1024 * 1024)
+        if not _is_valid_cached_file(
+            part_path,
+            expected_size=expected_size,
+            checksum=checksum,
+        ):
+            raise RuntimeError(
+                f"Downloaded file {dest.name!r} failed size/checksum validation "
+                f"(expected size={expected_size!r}, checksum={checksum!r})"
+            )
+        part_path.replace(dest)
+    except BaseException:
+        part_path.unlink(missing_ok=True)
+        raise
+
+
+def split_trrosetta_a3ms(
+    raw_a3m_dir: Path,
+    test_family_ids: set[str],
+    out_dir: Path,
+) -> dict[str, int]:
+    """Split extracted TrRosetta ``.a3m``/``.a3m.gz`` files into ``train/`` and ``test/``.
+
+    Args:
+        raw_a3m_dir: Directory containing extracted raw TrRosetta ``.a3m`` / ``.a3m.gz`` files.
+        test_family_ids: Non-empty set of family ID stems assigned to ``out_dir / 'test'``.
+        out_dir: Output root directory where ``train/`` and ``test/`` subdirectories are populated.
+
+    Returns:
+        Counts dictionary ``{"train": n_train, "test": n_test, "total": n_total}``.
+    """
+    if not raw_a3m_dir.is_dir():
+        raise FileNotFoundError(f"raw_a3m_dir not found: {raw_a3m_dir}")
+    if not test_family_ids:
+        raise ValueError("test_family_ids must be non-empty")
+
+    a3m_paths = sorted(
+        p
+        for p in {*raw_a3m_dir.rglob("*.a3m"), *raw_a3m_dir.rglob("*.a3m.gz")}
+        if p.is_file() and not p.name.startswith(".")
+    )
+    if not a3m_paths:
+        raise FileNotFoundError(f"No .a3m or .a3m.gz files found in {raw_a3m_dir}")
+
+    train_dir = out_dir / "train"
+    test_dir = out_dir / "test"
+    train_dir.mkdir(parents=True, exist_ok=True)
+    test_dir.mkdir(parents=True, exist_ok=True)
+
+    train_count = 0
+    test_count = 0
+    seen_targets: set[Path] = set()
+
+    for src in a3m_paths:
+        family_id = src.name[:-7] if src.name.endswith(".a3m.gz") else src.stem
+        is_test = family_id in test_family_ids
+        dest_dir = test_dir if is_test else train_dir
+        dest = dest_dir / src.name
+        if dest in seen_targets:
+            raise ValueError(f"Duplicate TrRosetta A3M filename during split: {dest}")
+        seen_targets.add(dest)
+
+        part = dest.with_name(f".{dest.name}.part.{os.getpid()}")
+        try:
+            shutil.copy2(src, part)
+            part.replace(dest)
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
+
+        if is_test:
+            test_count += 1
+        else:
+            train_count += 1
+
+    if test_count == 0:
+        raise ValueError(f"None of test_family_ids matched A3Ms in {raw_a3m_dir}")
+    if train_count == 0:
+        raise ValueError(f"All A3Ms in {raw_a3m_dir} matched test_family_ids, leaving train/ empty")
+
+    return {"train": train_count, "test": test_count, "total": train_count + test_count}
 
 
 def stage_trrosetta_zenodo(
@@ -168,18 +357,33 @@ def stage_trrosetta_zenodo(
     *,
     record_id: str = TRROSETTA_ZENODO_RECORD,
     timeout: float = 60.0,
+    exclude_prefixes: tuple[str, ...] = ("peint_checkpoints",),
+    include_files: Sequence[str] | None = None,
+    training_set_url: str | None = TRROSETTA_TRAINING_SET_URL,
+    test_family_ids: set[str] | None = None,
 ) -> None:
     """Download and stage TrRosetta Zenodo ``train/`` and ``test/`` A3Ms crash-safely.
 
-    Downloads into per-PID ``.part`` temporary files with explicit socket timeouts,
-    verifies ``size`` and ``checksum`` (when provided by Zenodo) before atomically
-    renaming into ``.zenodo_download/``, extracts archives safely, and ensures both
-    ``trrosetta_dir/train`` and ``trrosetta_dir/test`` contain A3M files.
+    Downloads selected record files into per-PID ``.part`` temporary files with explicit
+    socket timeouts, verifies ``size`` and ``checksum`` (when provided by Zenodo) before
+    atomically renaming into ``.zenodo_download/``, extracts archives safely (including
+    ``.tar.zst``), and ensures both ``trrosetta_dir/train`` and ``trrosetta_dir/test``
+    contain A3M files. By default skips ``peint_checkpoints*`` archives. When
+    ``test_family_ids`` and ``training_set_url`` are supplied and A3Ms are not already
+    present in the Zenodo archives, downloads ``training_set_url`` and splits via
+    :func:`split_trrosetta_a3ms`.
 
     Args:
         trrosetta_dir: Target root directory for TrRosetta ``train/`` and ``test/``.
         record_id: Zenodo record identifier (default ``23315010``).
         timeout: Per-request socket timeout in seconds for ``urllib.request.urlopen``.
+        exclude_prefixes: Zenodo filename prefixes to skip (default ``("peint_checkpoints",)``).
+        include_files: Optional explicit allowlist of Zenodo filenames to download.
+        training_set_url: Optional URL for raw TrRosetta A3M tarball
+            (default :data:`TRROSETTA_TRAINING_SET_URL`), used if ``test_family_ids`` is given
+            and Zenodo archives do not contain ``train/`` and ``test/`` A3Ms.
+        test_family_ids: Optional set of test-split family IDs for splitting
+            ``training_set_url`` via :func:`split_trrosetta_a3ms`.
 
     Raises:
         RuntimeError: If a downloaded file fails size/checksum validation or required
@@ -187,6 +391,8 @@ def stage_trrosetta_zenodo(
     """
     if timeout <= 0:
         raise ValueError(f"timeout must be > 0, got {timeout!r}")
+    if test_family_ids is not None and not test_family_ids:
+        raise ValueError("test_family_ids must be non-empty when provided")
 
     if _has_staged_a3ms(trrosetta_dir / "test") and _has_staged_a3ms(trrosetta_dir / "train"):
         return
@@ -199,10 +405,16 @@ def stage_trrosetta_zenodo(
     with urllib.request.urlopen(record_url, timeout=timeout) as resp:
         meta = json.loads(resp.read().decode("utf-8"))
 
+    include_set = set(include_files) if include_files is not None else None
     for entry in meta.get("files", []):
         key = str(entry["key"])
         if Path(key).name != key or key in {".", ".."}:
             raise ValueError(f"Unsafe Zenodo filename: {key!r}")
+        if include_set is not None and key not in include_set:
+            continue
+        if any(key.startswith(prefix) for prefix in exclude_prefixes):
+            continue
+
         url = str(entry["links"]["self"])
         raw_size = entry.get("size")
         expected_size = int(raw_size) if raw_size is not None else None
@@ -210,28 +422,13 @@ def stage_trrosetta_zenodo(
         checksum = str(raw_checksum) if raw_checksum is not None else None
 
         dest = dl_dir / key
-        if not _is_valid_cached_file(dest, expected_size=expected_size, checksum=checksum):
-            part_path = dest.with_name(f"{dest.name}.part.{os.getpid()}")
-            try:
-                with (
-                    urllib.request.urlopen(url, timeout=timeout) as src,
-                    part_path.open("wb") as dst,
-                ):
-                    shutil.copyfileobj(src, dst, length=1024 * 1024)
-                if not _is_valid_cached_file(
-                    part_path,
-                    expected_size=expected_size,
-                    checksum=checksum,
-                ):
-                    raise RuntimeError(
-                        f"Downloaded Zenodo file {key!r} failed size/checksum validation "
-                        f"(expected size={expected_size!r}, checksum={checksum!r})"
-                    )
-                part_path.replace(dest)
-            except BaseException:
-                part_path.unlink(missing_ok=True)
-                raise
-
+        _download_verified(
+            url,
+            dest,
+            timeout=timeout,
+            expected_size=expected_size,
+            checksum=checksum,
+        )
         _safe_extract_archive(dest, trrosetta_dir)
 
     if not (trrosetta_dir / "test").is_dir() or not (trrosetta_dir / "train").is_dir():
@@ -243,10 +440,37 @@ def stage_trrosetta_zenodo(
                         shutil.move(str(sub / part), str(target))
                 break
 
+    if (
+        not (_has_staged_a3ms(trrosetta_dir / "test") and _has_staged_a3ms(trrosetta_dir / "train"))
+        and test_family_ids is not None
+        and training_set_url is not None
+    ):
+        url_name = Path(urllib.parse.urlparse(training_set_url).path).name
+        raw_name = url_name or "training_set.tar.gz"
+        if Path(raw_name).name != raw_name or raw_name in {".", ".."}:
+            raise ValueError(f"Unsafe training_set_url filename: {raw_name!r}")
+        raw_dest = dl_dir / raw_name
+        _download_verified(training_set_url, raw_dest, timeout=timeout)
+        raw_extract_dir = trrosetta_dir / f".raw_training_set.{os.getpid()}"
+        try:
+            _safe_extract_archive(raw_dest, raw_extract_dir)
+            split_trrosetta_a3ms(raw_extract_dir, test_family_ids, trrosetta_dir)
+        finally:
+            shutil.rmtree(raw_extract_dir, ignore_errors=True)
+
     if not _has_staged_a3ms(trrosetta_dir / "test"):
-        raise RuntimeError(f"Missing TrRosetta test A3Ms under {trrosetta_dir / 'test'}")
+        raise RuntimeError(
+            f"Missing TrRosetta test A3Ms under {trrosetta_dir / 'test'}. "
+            f"Zenodo record {record_id!r} distributes PEINT artifacts rather than raw A3Ms; "
+            f"download {TRROSETTA_TRAINING_SET_URL} and call split_trrosetta_a3ms(...) or "
+            "pass test_family_ids to stage_trrosetta_zenodo()."
+        )
     if not _has_staged_a3ms(trrosetta_dir / "train"):
-        raise RuntimeError(f"Missing TrRosetta train A3Ms under {trrosetta_dir / 'train'}")
+        raise RuntimeError(
+            f"Missing TrRosetta train A3Ms under {trrosetta_dir / 'train'}. "
+            f"Download {TRROSETTA_TRAINING_SET_URL} and call split_trrosetta_a3ms(...) or "
+            "pass test_family_ids to stage_trrosetta_zenodo()."
+        )
 
 
 def build_step0_cmd(
@@ -286,6 +510,8 @@ def build_step0_cmd(
         (
             f"if [ ! -d {q_tr_test} ] || [ ! -d {q_tr_train} ] || "
             f"[ -z \"$(find {q_tr_test} -maxdepth 3 \\( -name '*.a3m' -o -name '*.a3m.gz' \\) "
+            '-print -quit)" ] || '
+            f"[ -z \"$(find {q_tr_train} -maxdepth 3 \\( -name '*.a3m' -o -name '*.a3m.gz' \\) "
             '-print -quit)" ]; then'
         ),
         (
@@ -352,7 +578,8 @@ def build_trrosetta_pairs_cmd(
     q_mmseqs = shlex.quote(str(MMSEQS_BIN))
 
     body_lines = [
-        'python3 -c "import parasail" 2>/dev/null || pip install --no-cache-dir parasail',
+        'python3 -c "import parasail" 2>/dev/null || '
+        "python3 -m pip install --no-cache-dir parasail",
         "python3 - <<'PY'",
         "from tools.evo_data.alignment import align_pair",
         "from tools.evo_data.schemas import flip_cigar",
@@ -510,7 +737,8 @@ def build_gate1_cmd(corpus_dir: Path, *, include_envdb: bool) -> list[str]:
         "PY",
         'mkdir -p "$FLYLOFT_OUT"',
         f'cp {q_timing_json} "$FLYLOFT_OUT"/{q_timing_name}',
-        'python3 -c "import parasail" 2>/dev/null || pip install --no-cache-dir parasail',
+        'python3 -c "import parasail" 2>/dev/null || '
+        "python3 -m pip install --no-cache-dir parasail",
         " ".join(
             [
                 "python3 -m tools.evo_data.pair_extractor",

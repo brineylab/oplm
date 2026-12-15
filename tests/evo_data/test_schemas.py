@@ -237,6 +237,22 @@ def test_parse_a3m_and_unalign_preserves_lowercase_insertions() -> None:
         parse_a3m_text("ACDE\n>q1\nACDE\n")
 
 
+def test_parse_a3m_ignores_hash_metadata_and_comment_lines() -> None:
+    raw = (
+        "#A3M#\n"
+        "#100\t1\n"
+        ">q1 query\n"
+        "ACDE\n"
+        "# inline comment inside record\n"
+        "FGHI\n"
+        "# comment between records\n"
+        ">h1\n"
+        "ACdeFGHI\n"
+    )
+    assert parse_a3m_text(raw) == [("q1", "ACDEFGHI"), ("h1", "ACdeFGHI")]
+    assert parse_a3m_text("# only comments\n#100\t1\n") == []
+
+
 def test_divergence_bin_bounds() -> None:
     assert divergence_bin(0.01) == "short"
     assert divergence_bin(0.20) == "short"

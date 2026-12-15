@@ -267,7 +267,7 @@ def parse_a3m_text(text: str) -> list[tuple[str, str]]:
 
     for raw_line in cleaned.splitlines():
         stripped = raw_line.strip()
-        if not stripped:
+        if not stripped or stripped.startswith("#"):
             continue
         if stripped.startswith(">"):
             if current_id is not None:

@@ -624,7 +624,7 @@ def _bin_balanced_cap(
     return [records[idx] for idx in indices]
 
 
-def extract_pairs_from_msa(
+def _extract_pairs_with_stats(
     family_id: str,
     c30_cluster_id: str,
     source: str,
@@ -634,29 +634,15 @@ def extract_pairs_from_msa(
     max_retained: int,
     seed: int,
     align_backend: str = "auto",
-) -> list[dict[str, Any]]:
-    """Extract, align, filter, and canonicalize clean evolutionary pairs from one A3M MSA.
-
-    Args:
-        family_id: Source MSA query / family identifier.
-        c30_cluster_id: 30%-identity superfamily cluster identifier.
-        source: Source preset or canonical source name.
-        a3m_text: Raw A3M alignment text.
-        max_proposals: Maximum candidate pairs proposed before alignment.
-        max_retained: Maximum pairs retained per MSA after filtering.
-        seed: Random seed for deterministic proposal and capping.
-        align_backend: Alignment backend passed to :func:`align_pair`.
-
-    Returns:
-        List of dictionaries matching all columns of :data:`PAIR_SCHEMA`.
-    """
+) -> tuple[list[dict[str, Any]], int]:
+    """Extract clean evolutionary pairs from one A3M MSA and count aligned candidates."""
     canonical_source = _resolve_canonical_source(source)
     if max_proposals < 0:
         raise ValueError(f"max_proposals must be >= 0, got {max_proposals}")
     if max_retained < 0:
         raise ValueError(f"max_retained must be >= 0, got {max_retained}")
     if max_proposals == 0 or max_retained == 0:
-        return []
+        return [], 0
 
     c30_id = c30_cluster_id or family_id
     rng = _deterministic_rng(seed, f"propose:{family_id}")
@@ -667,12 +653,14 @@ def extract_pairs_from_msa(
         source=source,
     )
     if not candidates:
-        return []
+        return [], 0
 
     extracted: list[dict[str, Any]] = []
     seen_pair_ids: set[str] = set()
+    n_aligned = 0
 
     for _id_a, seq_a, _id_b, seq_b, db_source in candidates:
+        n_aligned += 1
         res = align_pair(seq_a, seq_b, backend=align_backend)
         stats = res.stats
         if stats.cov_a < MIN_RECIPROCAL_COV or stats.cov_b < MIN_RECIPROCAL_COV:
@@ -721,6 +709,45 @@ def extract_pairs_from_msa(
     if len(extracted) > max_retained:
         cap_rng = _deterministic_rng(seed, f"retain:{family_id}")
         extracted = _bin_balanced_cap(extracted, cap=max_retained, rng=cap_rng)
+    return extracted, n_aligned
+
+
+def extract_pairs_from_msa(
+    family_id: str,
+    c30_cluster_id: str,
+    source: str,
+    a3m_text: str,
+    *,
+    max_proposals: int,
+    max_retained: int,
+    seed: int,
+    align_backend: str = "auto",
+) -> list[dict[str, Any]]:
+    """Extract, align, filter, and canonicalize clean evolutionary pairs from one A3M MSA.
+
+    Args:
+        family_id: Source MSA query / family identifier.
+        c30_cluster_id: 30%-identity superfamily cluster identifier.
+        source: Source preset or canonical source name.
+        a3m_text: Raw A3M alignment text.
+        max_proposals: Maximum candidate pairs proposed before alignment.
+        max_retained: Maximum pairs retained per MSA after filtering.
+        seed: Random seed for deterministic proposal and capping.
+        align_backend: Alignment backend passed to :func:`align_pair`.
+
+    Returns:
+        List of dictionaries matching all columns of :data:`PAIR_SCHEMA`.
+    """
+    extracted, _ = _extract_pairs_with_stats(
+        family_id,
+        c30_cluster_id,
+        source,
+        a3m_text,
+        max_proposals=max_proposals,
+        max_retained=max_retained,
+        seed=seed,
+        align_backend=align_backend,
+    )
     return extracted
 
 
@@ -805,6 +832,21 @@ def filter_pairs_by_endpoint_hits(
     return kept
 
 
+def _has_nonempty_fasta_record(fasta_path: Path) -> bool:
+    """Return True if ``fasta_path`` contains at least one ``>`` header with sequence data."""
+    has_header = False
+    with fasta_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                has_header = True
+            elif has_header:
+                return True
+    return False
+
+
 def _validate_holdout_screens(
     holdout_dir: Path,
     *,
@@ -822,6 +864,10 @@ def _validate_holdout_screens(
         target_fa = holdout_dir / fname
         if not target_fa.is_file():
             raise FileNotFoundError(f"Required holdout FASTA not found: {target_fa}")
+        if not _has_nonempty_fasta_record(target_fa):
+            raise ValueError(
+                f"Required holdout FASTA is empty (no records with sequence): {target_fa}"
+            )
     return screens
 
 
@@ -887,6 +933,7 @@ def screen_pair_endpoints(
     mmseqs_bin: Path,
     threads: int,
     screen_bit3: bool = True,
+    tmp_parent: Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Screen all unique ``seq_a | seq_b`` endpoints against frozen Bits 0-3 holdout FASTAs.
 
@@ -896,6 +943,7 @@ def screen_pair_endpoints(
         mmseqs_bin: Path to the ``mmseqs`` executable.
         threads: CPU threads for MMseqs2 searches.
         screen_bit3: Whether to also screen against ``bit3_evo_{val,test}.fa``.
+        tmp_parent: Optional parent directory for scratch files.
 
     Returns:
         Tuple ``(kept_pairs, stats)`` with per-screen hit counts.
@@ -913,7 +961,9 @@ def screen_pair_endpoints(
             all_hits=set(),
         )
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="evo_endpoint_screen_"))
+    if tmp_parent is not None:
+        tmp_parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="evo_endpoint_screen_", dir=tmp_parent))
     with _sigterm_as_system_exit():
         try:
             query_fa = tmp_dir / "endpoints.fa"
@@ -1217,8 +1267,8 @@ def load_pair_ids_from_dirs(dirs: Sequence[Path]) -> set[str]:
 
 def _extract_msa_worker(
     task: tuple[str, str, str, str, int, int, int, str],
-) -> list[dict[str, Any]]:
-    """Picklable multiprocessing worker wrapper for :func:`extract_pairs_from_msa`."""
+) -> tuple[list[dict[str, Any]], int]:
+    """Picklable multiprocessing worker wrapper for :func:`_extract_pairs_with_stats`."""
     (
         family_id,
         c30_cluster_id,
@@ -1229,7 +1279,7 @@ def _extract_msa_worker(
         seed,
         align_backend,
     ) = task
-    return extract_pairs_from_msa(
+    return _extract_pairs_with_stats(
         family_id,
         c30_cluster_id,
         source,
@@ -1403,12 +1453,13 @@ def _extract_msas_to_pair_buckets(
     workers: int,
     num_buckets: int,
     flush_rows: int,
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     """Extract MSAs and spill rows into <= ``num_buckets`` persistent Parquet files."""
     pair_stage_dir.mkdir(parents=True, exist_ok=True)
     bucket_bufs: list[list[dict[str, Any]]] = [[] for _ in range(num_buckets)]
     buffered_rows = 0
     extracted_total = 0
+    pairs_aligned = 0
     n_msas = 0
 
     with _ArrowBucketWriters(
@@ -1447,18 +1498,18 @@ def _extract_msas_to_pair_buckets(
         if workers == 1:
             for family_id, c30_cluster_id, a3m_text in msa_iter:
                 n_msas += 1
-                _record_pairs(
-                    extract_pairs_from_msa(
-                        family_id,
-                        c30_cluster_id,
-                        source,
-                        a3m_text,
-                        max_proposals=max_proposals,
-                        max_retained=max_retained,
-                        seed=seed,
-                        align_backend=align_backend,
-                    )
+                result_pairs, n_aligned = _extract_pairs_with_stats(
+                    family_id,
+                    c30_cluster_id,
+                    source,
+                    a3m_text,
+                    max_proposals=max_proposals,
+                    max_retained=max_retained,
+                    seed=seed,
+                    align_backend=align_backend,
                 )
+                pairs_aligned += n_aligned
+                _record_pairs(result_pairs)
         else:
             ctx = mp.get_context("spawn")
             batch_size = max(64, workers * 16)
@@ -1480,7 +1531,10 @@ def _extract_msas_to_pair_buckets(
                         for family_id, c30_cluster_id, a3m_text in batch
                     ]
                     chunksize = max(1, len(tasks) // (workers * 4))
-                    for result_pairs in pool.map(_extract_msa_worker, tasks, chunksize=chunksize):
+                    for result_pairs, n_aligned in pool.map(
+                        _extract_msa_worker, tasks, chunksize=chunksize
+                    ):
+                        pairs_aligned += n_aligned
                         _record_pairs(result_pairs)
                 pool.close()
             except BaseException:
@@ -1492,7 +1546,7 @@ def _extract_msas_to_pair_buckets(
         for bucket_idx in range(num_buckets):
             _flush_dict_bucket(bucket_idx)
 
-    return extracted_total, n_msas
+    return extracted_total, pairs_aligned, n_msas
 
 
 def _select_spilled_exclusions(
@@ -2046,6 +2100,7 @@ def _run_spilled_pipeline(
     screen_bit3: bool,
     spill_buckets: int = 64,
     spill_flush_rows: int = 100_000,
+    tmp_parent: Path | None = None,
 ) -> dict[str, Any]:
     """Execute the full bounded-memory out-of-core extraction, dedup, screen, and shuffle."""
     if spill_buckets < 1:
@@ -2054,7 +2109,9 @@ def _run_spilled_pipeline(
         raise ValueError(f"spill_flush_rows must be >= 1, got {spill_flush_rows}")
 
     t_start = time.perf_counter()
-    work_dir = Path(tempfile.mkdtemp(prefix="evo_pairs_work_"))
+    if tmp_parent is not None:
+        tmp_parent.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(tempfile.mkdtemp(prefix="evo_pairs_work_", dir=tmp_parent))
     with _sigterm_as_system_exit():
         try:
             pair_stage_dir = work_dir / "pair_stage"
@@ -2063,7 +2120,7 @@ def _run_spilled_pipeline(
             bin_stage_dir = work_dir / "bin_stage"
             shard_stage_dir = work_dir / "shard_stage"
 
-            extracted_total, n_msas = _extract_msas_to_pair_buckets(
+            extracted_total, pairs_aligned, n_msas = _extract_msas_to_pair_buckets(
                 msa_iter,
                 pair_stage_dir,
                 source=source,
@@ -2075,7 +2132,10 @@ def _run_spilled_pipeline(
                 num_buckets=spill_buckets,
                 flush_rows=spill_flush_rows,
             )
-            _log(f"Extracted {extracted_total:,} raw filtered pairs across {n_msas:,} MSAs.")
+            _log(
+                f"Extracted {extracted_total:,} filtered pairs from {pairs_aligned:,} "
+                f"aligned candidates across {n_msas:,} MSAs."
+            )
 
             exclude_set, exclude_dir_rows = _select_spilled_exclusions(
                 exclude_pairs_dirs,
@@ -2155,6 +2215,9 @@ def _run_spilled_pipeline(
         "source_preset": source,
         "canonical_source": canonical_source,
         "msas_processed": n_msas,
+        "pairs_aligned": pairs_aligned,
+        "pairs_passed_filters": extracted_total,
+        "pairs_written": write_summary["total_rows"],
         "extracted_raw_pairs": extracted_total,
         "deduped_pairs": deduped_total,
         "max_proposals": max_proposals,
@@ -2205,6 +2268,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--c30-cap", type=int, default=None)
     parser.add_argument("--pairs-per-shard", type=int, default=250_000)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--tmp-dir", type=Path, default=None)
     return parser
 
 
@@ -2286,6 +2350,7 @@ def main(argv: list[str] | None = None) -> None:
         workers=args.workers,
         seed=args.seed,
         screen_bit3=screen_bit3,
+        tmp_parent=args.tmp_dir,
     )
     summary["input_dir"] = str(args.input_dir)
     summary["input_format"] = args.input_format

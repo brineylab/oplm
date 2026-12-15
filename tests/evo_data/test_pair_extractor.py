@@ -1269,3 +1269,117 @@ def test_spilled_pipeline_scratch_files_stay_bounded_across_many_flushes(
     assert any(p.name.startswith("s_") for p in by_stage["shard_stage"])
     for out_pq in sorted(out_dir.rglob("*.parquet")):
         assert pq.read_table(out_pq).schema.equals(PAIR_SCHEMA)
+
+
+def test_tmp_dir_cli_and_empty_holdout_fasta_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holdout_dir = tmp_path / "holdouts"
+    _make_holdout_bundle(holdout_dir, include_bit3=True)
+    mmseqs_bin = tmp_path / "mmseqs"
+    mmseqs_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    # 1. Empty or header-only Bit 0 FASTAs fail loudly instead of disabling screening.
+    (holdout_dir / "bit0_exemplars.fa").write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty"):
+        screen_pair_endpoints(
+            [{"pair_id": "p1", "seq_a": "A" * 60, "seq_b": "C" * 60}],
+            holdout_dir,
+            mmseqs_bin=mmseqs_bin,
+            threads=1,
+            screen_bit3=True,
+        )
+
+    tr_in = tmp_path / "tr_a3m"
+    tr_in.mkdir()
+    q = _sample_protein(601, 80)
+    h = _mutate_positions(q, list(range(4, 74, 10)), shift=1)
+    (tr_in / "fam0.a3m").write_text(f">fam0\n{q}\n>h0\n{h}\n", encoding="utf-8")
+
+    _make_holdout_bundle(holdout_dir, include_bit3=True)
+    (holdout_dir / "bit0_leaves95.fa").write_text(">only_header\n\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty"):
+        main(
+            [
+                "--source",
+                "trrosetta",
+                "--input-dir",
+                str(tr_in),
+                "--input-format",
+                "a3m-dir",
+                "--holdout-dir",
+                str(holdout_dir),
+                "--out-dir",
+                str(tmp_path / "pairs_err"),
+                "--mmseqs-bin",
+                str(mmseqs_bin),
+                "--align-backend",
+                "biopython",
+            ]
+        )
+
+    # 2. --tmp-dir / tmp_parent redirects all temporary spill & endpoint screen directories.
+    _make_holdout_bundle(holdout_dir, include_bit3=True)
+    observed_screen_tmp_dirs: list[Path] = []
+
+    def _spy_screen(
+        _mm_bin: Path,
+        _query_fa: Path,
+        _target_fa: Path,
+        screen_tmp: Path,
+        **_kwargs: Any,
+    ) -> set[str]:
+        observed_screen_tmp_dirs.append(screen_tmp)
+        return set()
+
+    import tools.evo_data.pair_extractor as pe_mod
+
+    monkeypatch.setattr(pe_mod, "run_mmseqs_screen", _spy_screen)
+
+    screen_parent = tmp_path / "screen_tmp_parent"
+    screen_pair_endpoints(
+        [{"pair_id": "p1", "seq_a": "A" * 60, "seq_b": "C" * 60}],
+        holdout_dir,
+        mmseqs_bin=mmseqs_bin,
+        threads=1,
+        screen_bit3=False,
+        tmp_parent=screen_parent,
+    )
+    assert screen_parent.is_dir()
+    assert len(observed_screen_tmp_dirs) == 4
+    assert all(p.is_relative_to(screen_parent) for p in observed_screen_tmp_dirs)
+    assert list(screen_parent.iterdir()) == []
+
+    observed_screen_tmp_dirs.clear()
+    cli_tmp_dir = tmp_path / "nested_cli_tmp" / "work"
+    cli_out_dir = tmp_path / "pairs_custom_tmp"
+    main(
+        [
+            "--source",
+            "trrosetta",
+            "--input-dir",
+            str(tr_in),
+            "--input-format",
+            "a3m-dir",
+            "--holdout-dir",
+            str(holdout_dir),
+            "--out-dir",
+            str(cli_out_dir),
+            "--workers",
+            "1",
+            "--mmseqs-bin",
+            str(mmseqs_bin),
+            "--align-backend",
+            "biopython",
+            "--tmp-dir",
+            str(cli_tmp_dir),
+        ]
+    )
+    assert cli_tmp_dir.is_dir()
+    assert len(observed_screen_tmp_dirs) == 6
+    assert all(p.is_relative_to(cli_tmp_dir) for p in observed_screen_tmp_dirs)
+    assert any(
+        part.startswith("evo_pairs_work_") for p in observed_screen_tmp_dirs for part in p.parts
+    )
+    assert list(cli_tmp_dir.iterdir()) == []
+    assert (cli_out_dir / "summary.json").is_file()
