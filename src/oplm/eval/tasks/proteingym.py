@@ -10,6 +10,7 @@ computed per assay and averaged across assays.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -24,6 +25,7 @@ from oplm.eval.tasks.variant_scoring import (
     VALID_SCORING,
     compute_variant_llrs,
     gather_objects,
+    resolved_max_position_embeddings,
     wildtype_fits,
 )
 
@@ -44,19 +46,20 @@ class ProteinGymTaskConfig:
 
     Attributes:
         scoring: Variant-scoring method, ``"masked_marginals"`` (mask each
-            mutated position; more accurate) or ``"wt_marginals"`` (one wild-type
-            forward pass; cheaper).
+            mutated position; more accurate), ``"wt_marginals"`` (one wild-type
+            forward pass; cheaper), or ``"ctmc"`` (bidirectional CTMC rate ratio).
         max_assays: Optional cap on the number of assays (CSV files) loaded.
-        mask_batch_size: Masked sequences per forward pass (``masked_marginals``
-            only).
+        mask_batch_size: Sequences per forward pass (``masked_marginals`` / ``ctmc``).
         top_k_fraction: Top fraction (by experimental score) for the
             ``top_k_precision`` metric. Default ``0.1`` (top 10%).
+        t_vep: Probe evolutionary time used when ``scoring == "ctmc"``. Default ``0.05``.
     """
 
     scoring: str = "masked_marginals"
     max_assays: int | None = None
     mask_batch_size: int = 64
     top_k_fraction: float = 0.1
+    t_vep: float = 0.05
 
     @classmethod
     def from_extra(cls, extra: dict[str, Any]) -> ProteinGymTaskConfig:
@@ -64,8 +67,9 @@ class ProteinGymTaskConfig:
         cfg = cls(
             scoring=str(extra.get("scoring", "masked_marginals")),
             max_assays=int(extra["max_assays"]) if "max_assays" in extra else None,
-            mask_batch_size=int(extra.get("mask_batch_size", 64)),
+            mask_batch_size=int(extra.get("mask_batch_size", extra.get("batch_size", 64))),
             top_k_fraction=float(extra.get("top_k_fraction", 0.1)),
+            t_vep=float(extra.get("t_vep", 0.05)),
         )
         if cfg.scoring not in VALID_SCORING:
             raise ValueError(f"scoring must be one of {VALID_SCORING}, got {cfg.scoring!r}")
@@ -75,6 +79,8 @@ class ProteinGymTaskConfig:
             raise ValueError("mask_batch_size must be in [1, 1024]")
         if not 0.0 < cfg.top_k_fraction <= 1.0:
             raise ValueError("top_k_fraction must be in (0, 1]")
+        if not math.isfinite(cfg.t_vep) or cfg.t_vep <= 0.0:
+            raise ValueError(f"t_vep must be finite and > 0, got {cfg.t_vep}")
         return cfg
 
 
@@ -131,6 +137,9 @@ class ProteinGymEvalTask(EvalTask["OplmForMaskedLM"]):
         Returns:
             Dict of metric name to scalar value, restricted to requested metrics.
         """
+        if self.tcfg.scoring == "ctmc" and not getattr(model.config, "evo_enabled", False):
+            raise ValueError("ProteinGym scoring='ctmc' requires model.config.evo_enabled=True.")
+
         if self._assays is None:
             self._assays = load_variant_assays(self.path, max_assays=self.tcfg.max_assays)
         if self._tokenizer is None:
@@ -181,12 +190,13 @@ class ProteinGymEvalTask(EvalTask["OplmForMaskedLM"]):
         """
         assert self._tokenizer is not None
 
-        if not wildtype_fits(assay.wildtype, self.cfg.model.max_position_embeddings):
+        max_pos = resolved_max_position_embeddings(self.cfg.model.max_position_embeddings, model)
+        if not wildtype_fits(assay.wildtype, max_pos):
             logger.debug(
                 "Skipping %s: wild-type length %d exceeds max context %d",
                 assay.name,
                 len(assay.wildtype),
-                self.cfg.model.max_position_embeddings - 2,
+                max_pos - 2,
             )
             return None
 
@@ -198,6 +208,7 @@ class ProteinGymEvalTask(EvalTask["OplmForMaskedLM"]):
                 device,
                 scoring=self.tcfg.scoring,
                 mask_batch_size=self.tcfg.mask_batch_size,
+                t_vep=self.tcfg.t_vep,
             )
         except ValueError as err:
             logger.warning("[%s] skipping: %s", assay.name, err)
