@@ -1,7 +1,10 @@
 # Stage 1 Arm B2 (also A1-A3 checkpoint-origin comparison base via train.init_from):
 # 90% Evo + 10% MLM (t=None) anchor on alava 170M (~30.2B tokens).
-# Run A1 (stable), A2 (batch-ramped), and A3 (post-distillation) by overriding:
-#   train.init_from=<checkpoint>/hf train.wandb_run_name=170m-a{1,2,3}-mlm-anchor
+# Run A1 (stable), A2 (batch-ramped), and A3 (post-distillation) with explicit overrides
+# (train.wandb_run_name and train.output_dir are set in this YAML, so --name does not override them):
+#   train.init_from=<checkpoint>/hf \
+#   train.wandb_run_name=170m-a{1,2,3}-mlm-anchor \
+#   train.output_dir=/mnt/data/briney/oplm-runs/evo/170m-a{1,2,3}-mlm-anchor
 
 model:
   hidden_size: 768

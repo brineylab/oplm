@@ -72,15 +72,20 @@ train.max_steps`).
 ### Stage 1 and Stage 2 training (`alava`)
 
 Run Stage 1 `A1`–`A3` checkpoint-origin trials from the `hf/` export of each candidate
-checkpoint, then launch `B1`–`B3`, `C2`–`C3`, and Stage 2 Gate 2:
+checkpoint, then launch `B1`–`B3`, `C2`–`C3`, and Stage 2 Gate 2. Because the Stage 1–2
+YAMLs set `train.wandb_run_name` and `train.output_dir` (and `train.auto_resume=true`),
+pass explicit `train.wandb_run_name=...` and `train.output_dir=...` overrides when reusing
+a YAML across runs so `--name` is not ignored and runs do not collide or auto-resume each
+other:
 
 ```bash
-# Stage 1 A1-A3 (override train.init_from per checkpoint origin)
+# Stage 1 A1-A3 (override train.init_from, wandb_run_name, and output_dir per origin)
 accelerate launch -m oplm.train --config configs/evo/170m_b2_mlm_anchor.yaml \
   train.init_from=/path/to/alava-170m-a1/hf \
-  --name 170m-a1-mlm-anchor
+  train.wandb_run_name=170m-a1-mlm-anchor \
+  train.output_dir=/mnt/data/briney/oplm-runs/evo/170m-a1-mlm-anchor
 
-# Stage 1 B1 / B3 / C2 / C3 / Stage 2 Gate 2
+# Stage 1 B1 / B3 / C2 / C3 / Stage 2 Gate 2 (override output_dir / wandb_run_name if running variants)
 accelerate launch -m oplm.train --config configs/evo/170m_b1_pure_evo.yaml \
   train.init_from=/path/to/winning-ckpt/hf
 accelerate launch -m oplm.train --config configs/evo/170m_b3_distill_anchor.yaml \
