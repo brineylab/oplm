@@ -12,6 +12,7 @@ import pytest
 import yaml
 from tools.evo_data.gate1_probe import (
     FULL_SCALE_CLUSTERS,
+    _load_uniref_member_counts,
     compute_gate1_report,
     sample_gate1_manifest,
 )
@@ -701,3 +702,105 @@ def test_clis_smoke(tmp_path: Path) -> None:
     )
     assert json.loads(l2_summary.read_text(encoding="utf-8"))["total_rows"] == 6
     assert "config_name: uniref50" in l2_card.read_text(encoding="utf-8")
+
+
+def test_verify_layer2_rejects_missing_or_empty_exclude_dir(tmp_path: Path) -> None:
+    pdir = _write_synth_pairs(tmp_path / "u50", n_deep=3, n_short=0, source="uniref50")
+
+    missing_excl = tmp_path / "does_not_exist"
+    with pytest.raises(FileNotFoundError, match="not found"):
+        verify_layer2(pdir, source="uniref50", exclude_pair_ids_dirs=[missing_excl])
+
+    empty_excl = tmp_path / "empty_excl"
+    empty_excl.mkdir()
+    with pytest.raises(AssertionError, match="No shard-"):
+        verify_layer2(pdir, source="uniref50", exclude_pair_ids_dirs=[empty_excl])
+
+
+def test_load_uniref_member_counts_and_cli_uniref_train_dir(tmp_path: Path) -> None:
+    # 1. String-encoded delimited / JSON / numeric members column.
+    str_dir = tmp_path / "uniref_str"
+    str_dir.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "sequence_id": ["q0", "q1", "q2", "q3", "q4"],
+                "members": ["a,b,c", '["x", "y"]', "15", "", None],
+            }
+        ),
+        str_dir / "part-0.parquet",
+    )
+    counts_str = _load_uniref_member_counts(str_dir)
+    assert counts_str == {"q0": 3, "q1": 2, "q2": 15, "q3": 1, "q4": 1}
+
+    # 2. List-encoded members column and missing-members fallback.
+    list_dir = tmp_path / "uniref_list"
+    list_dir.mkdir()
+    pq.write_table(
+        pa.table({"sequence_id": ["q0", "q1"], "members": [["m1", "m2", "m3", "m4"], []]}),
+        list_dir / "part-0.parquet",
+    )
+    assert _load_uniref_member_counts(list_dir) == {"q0": 4, "q1": 1}
+
+    no_mem_dir = tmp_path / "uniref_nomem"
+    no_mem_dir.mkdir()
+    pq.write_table(
+        pa.table({"sequence_id": ["q0", "q1"]}),
+        no_mem_dir / "part-0.parquet",
+    )
+    assert _load_uniref_member_counts(no_mem_dir) == {"q0": 1, "q1": 1}
+
+    # 3. Unsupported member type raises TypeError explicitly.
+    bad_dir = tmp_path / "uniref_bad"
+    bad_dir.mkdir()
+    pq.write_table(
+        pa.table({"sequence_id": ["q0"], "members": [True]}),
+        bad_dir / "part-0.parquet",
+    )
+    with pytest.raises(TypeError, match="Unsupported member"):
+        _load_uniref_member_counts(bad_dir)
+
+    # 4. End-to-end CLI exercise of --uniref-train-dir with n_members stratification.
+    manifest_dir = tmp_path / "manifest"
+    manifest_dir.mkdir()
+    mrows = [
+        {"sequence_id": f"q{i}", "sequence": "A" * (100 if i < 6 else 1200), "holdout_flags": 0}
+        for i in range(12)
+    ]
+    pq.write_table(
+        pa.Table.from_pylist(mrows, schema=MANIFEST_SCHEMA),
+        manifest_dir / "shard-00000.parquet",
+    )
+    uniref_dir = tmp_path / "uniref_train"
+    uniref_dir.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "sequence_id": [f"q{i}" for i in range(12)],
+                "members": [
+                    "m1" if i % 3 == 0 else ("m1,m2,m3" if i % 3 == 1 else "12") for i in range(12)
+                ],
+            }
+        ),
+        uniref_dir / "train-00000.parquet",
+    )
+    out_shard = tmp_path / "gate1_with_members.parquet"
+    gate1_main(
+        [
+            "--mode",
+            "sample",
+            "--manifest-dir",
+            str(manifest_dir),
+            "--uniref-train-dir",
+            str(uniref_dir),
+            "--out-shard",
+            str(out_shard),
+            "--n-queries",
+            "6",
+            "--seed",
+            "42",
+        ]
+    )
+    tbl = pq.read_table(out_shard)
+    assert tbl.num_rows == 6
+    assert tbl.schema.equals(MANIFEST_SCHEMA)

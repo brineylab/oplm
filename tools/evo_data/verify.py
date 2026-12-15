@@ -463,6 +463,20 @@ def verify_layer2(
             f"No shard-*.parquet files found under {DIVERGENCE_BINS} in {pairs_dir}"
         )
 
+    excl_shard_groups: list[tuple[Path, list[Path]]] = []
+    for excl_dir in exclude_pair_ids_dirs:
+        if not excl_dir.is_dir():
+            raise FileNotFoundError(f"Excluded pairs directory not found: {excl_dir}")
+        excl_entries = _collect_pair_shards(excl_dir)
+        excl_paths = [p for _, p in excl_entries]
+        if not excl_paths:
+            excl_paths = sorted(excl_dir.glob("shard-*.parquet"))
+        if not excl_paths:
+            raise AssertionError(
+                f"No shard-*.parquet files found in excluded pairs directory {excl_dir}"
+            )
+        excl_shard_groups.append((excl_dir, excl_paths))
+
     total_rows = 0
     id_chunks: list[np.ndarray] = []
     bin_counts: dict[str, int] = {b: 0 for b in DIVERGENCE_BINS}
@@ -590,11 +604,7 @@ def verify_layer2(
         raise AssertionError(f"Found duplicate pair_id(s) within {pairs_dir}")
 
     # Streaming disjointness check against excluded Layer 2 directories.
-    for excl_dir in exclude_pair_ids_dirs:
-        excl_entries = _collect_pair_shards(excl_dir)
-        excl_paths = [p for _, p in excl_entries]
-        if not excl_paths:
-            excl_paths = sorted(excl_dir.glob("shard-*.parquet"))
+    for excl_dir, excl_paths in excl_shard_groups:
         for excl_path in excl_paths:
             epf = pq.ParquetFile(excl_path)
             for batch in epf.iter_batches(batch_size=50_000, columns=["pair_id"]):

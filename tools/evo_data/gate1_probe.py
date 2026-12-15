@@ -85,8 +85,38 @@ def _all_strata(with_members: bool) -> list[str]:
     return [f"{lb}__{nb}" for lb in len_bins for nb in nm_bins]
 
 
+def _parse_member_count(mem_val: object) -> int:
+    """Parse ``n_members`` / ``cluster_size`` / ``members`` cell values into a positive count."""
+    if mem_val is None:
+        return 1
+    if isinstance(mem_val, (list, tuple, set, frozenset)):
+        return max(1, len(mem_val))
+    if isinstance(mem_val, (int, float)) and not isinstance(mem_val, bool):
+        return max(1, int(mem_val))
+    if isinstance(mem_val, str):
+        stripped = mem_val.strip()
+        if not stripped:
+            return 1
+        try:
+            return max(1, int(stripped))
+        except ValueError:
+            pass
+        if stripped.startswith("[") and stripped.endswith("]"):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list):
+                return max(1, len(parsed))
+        parts = [tok for tok in re.split(r"[,;\s|]+", stripped) if tok]
+        return max(1, len(parts))
+    raise TypeError(f"Unsupported member count/list value type {type(mem_val).__name__}")
+
+
 def _load_uniref_member_counts(uniref_train_dir: Path) -> dict[str, int]:
     """Stream UniRef50 training shards and extract ``sequence_id -> n_members``."""
+    if not uniref_train_dir.is_dir():
+        raise FileNotFoundError(f"uniref_train_dir not found: {uniref_train_dir}")
     shards = sorted(uniref_train_dir.glob("*.parquet"))
     if not shards:
         raise FileNotFoundError(f"No Parquet shards found in {uniref_train_dir}")
@@ -112,12 +142,7 @@ def _load_uniref_member_counts(uniref_train_dir: Path) -> dict[str, int]:
                 for sid, mem_val in zip(sids, mems, strict=True):
                     if sid is None:
                         continue
-                    if isinstance(mem_val, (list, tuple)):
-                        counts[str(sid)] = max(1, len(mem_val))
-                    elif mem_val is None:
-                        counts[str(sid)] = 1
-                    else:
-                        counts[str(sid)] = max(1, int(mem_val))
+                    counts[str(sid)] = _parse_member_count(mem_val)
     return counts
 
 
