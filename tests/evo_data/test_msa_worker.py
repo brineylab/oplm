@@ -17,6 +17,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from tools.evo_data import msa_worker
 from tools.evo_data.msa_worker import (
     LocalGpuServer,
     assemble_final_shard,
@@ -598,9 +599,52 @@ def test_main_single_manifest_and_shard_mode_mocked(tmp_path: Path) -> None:
                 str(mmseqs_bin),
                 "--num-gpus",
                 "1",
+                "--tmp-dir",
+                str(tmp_path / "work_auto"),
             ]
         )
     assert (out_dir_auto / "shard-00000.parquet").is_file()
+
+    # Default --tmp-dir resolves $TMPDIR dynamically at parse/run time
+    custom_tmpdir = tmp_path / "custom_env_tmp"
+    custom_tmpdir.mkdir()
+    with pytest.MonkeyPatch.context() as mp_ctx:
+        mp_ctx.setenv("TMPDIR", str(custom_tmpdir))
+        parsed_default = msa_worker._build_arg_parser().parse_args([])
+        assert parsed_default.tmp_dir == custom_tmpdir / "evo_msa_work"
+
+        out_dir_env_tmp = tmp_path / "msa_shards_env_tmp"
+        seen_work_bases: list[Path] = []
+        orig_gpu_worker_main = msa_worker.gpu_worker_main
+
+        def _spy_gpu_worker_main(**kwargs: Any) -> dict[str, Any]:
+            seen_work_bases.append(kwargs["tmp_dir"])
+            return orig_gpu_worker_main(**kwargs)
+
+        with (
+            patch("tools.evo_data.msa_worker.LocalGpuServer", _NoopGpuServer),
+            patch("tools.evo_data.msa_worker.subprocess.run", side_effect=_fake_subprocess_run),
+            patch("tools.evo_data.msa_worker.stage_dbs_to_shm", return_value=(db_dir, 0)),
+            patch("tools.evo_data.msa_worker.gpu_worker_main", side_effect=_spy_gpu_worker_main),
+        ):
+            main(
+                [
+                    "--manifest-dir",
+                    str(manifest_dir),
+                    "--out-dir",
+                    str(out_dir_env_tmp),
+                    "--shards",
+                    "0",
+                    "--db-dir",
+                    str(db_dir),
+                    "--mmseqs-bin",
+                    str(mmseqs_bin),
+                    "--num-gpus",
+                    "1",
+                ]
+            )
+        assert seen_work_bases == [custom_tmpdir / "evo_msa_work"]
+        assert (out_dir_env_tmp / "shard-00000.parquet").is_file()
 
 
 def test_edge_case_validations(tmp_path: Path) -> None:

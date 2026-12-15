@@ -489,6 +489,9 @@ def extract_trrosetta_test_fastas(
     Returns:
         Tuple ``(exemplars_fa, leaves95_fa, stats)``.
     """
+    if not a3m_paths:
+        raise ValueError("No TrRosetta test .a3m or .a3m.gz files provided")
+
     out_dir.mkdir(parents=True, exist_ok=True)
     exemplars_fa = out_dir / "bit0_exemplars.fa"
     leaves95_fa = out_dir / "bit0_leaves95.fa"
@@ -520,7 +523,12 @@ def extract_trrosetta_test_fastas(
                 header = f"{fam_id}__{idx}_{rec_id}" if rec_id else f"{fam_id}__{idx}"
                 unique_leaves.append((header, seq))
 
+    if not exemplar_records:
+        raise ValueError("No TrRosetta test exemplar sequences extracted from A3M files")
+
     n_exemplars = _write_fasta_records(exemplars_fa, exemplar_records)
+    if n_exemplars == 0:
+        raise ValueError("No TrRosetta test exemplar sequences written")
 
     linclust_used = bool(unique_leaves and mmseqs_bin is not None)
     if not linclust_used:
@@ -558,6 +566,9 @@ def extract_trrosetta_test_fastas(
             n_leaves95 = _count_fasta_records(leaves95_fa)
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
+
+    if n_leaves95 == 0:
+        raise ValueError("No TrRosetta test leaf sequences written")
 
     stats: dict[str, int] = {
         "a3m_files": len(a3m_paths),

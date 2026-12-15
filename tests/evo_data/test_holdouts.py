@@ -169,6 +169,42 @@ def test_extract_trrosetta_test_fastas_gz_dedup_and_mmseqs(
     assert f">rep0\n{seq1}\n" == lf_clustered.read_text()
 
 
+def test_extract_trrosetta_test_fastas_rejects_empty_inputs(tmp_path: Path) -> None:
+    out_empty_list = tmp_path / "out_empty_list"
+    with pytest.raises(ValueError, match="No TrRosetta test"):
+        extract_trrosetta_test_fastas([], out_empty_list)
+    assert not (out_empty_list / "bit0_exemplars.fa").exists()
+
+    empty_a3m = tmp_path / "empty.a3m"
+    empty_a3m.write_text("#A3M#\n\n", encoding="utf-8")
+    out_empty_records = tmp_path / "out_empty_records"
+    with pytest.raises(ValueError, match="exemplar"):
+        extract_trrosetta_test_fastas([empty_a3m], out_empty_records)
+    assert not (out_empty_records / "bit0_exemplars.fa").exists()
+
+    empty_tr_dir = tmp_path / "empty_tr_dir"
+    empty_tr_dir.mkdir()
+    struct_dir = tmp_path / "struct"
+    struct_dir.mkdir()
+    uniref_dir = tmp_path / "uniref"
+    uniref_dir.mkdir()
+    with pytest.raises(ValueError, match="No TrRosetta test"):
+        main(
+            [
+                "--mode",
+                "freeze-only",
+                "--trrosetta-test-dir",
+                str(empty_tr_dir),
+                "--struct-eval-dir",
+                str(struct_dir),
+                "--uniref-eval-dir",
+                str(uniref_dir),
+                "--out-dir",
+                str(tmp_path / "out_cli_empty"),
+            ]
+        )
+
+
 def test_parse_pdb_seqres_chains_multichain_and_atom_fallback() -> None:
     pdb_text = (
         "SEQRES   1 A    4  ALA CYS ASP GLU\n"

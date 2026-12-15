@@ -35,6 +35,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -1045,6 +1046,13 @@ def _write_table_atomic(
         raise
 
 
+def _default_tmp_dir() -> Path:
+    """Resolve ephemeral scratch root from ``$TMPDIR`` or ``tempfile.gettempdir()``."""
+    env_tmp = os.environ.get("TMPDIR") or os.environ.get("TEMP") or os.environ.get("TMP")
+    base = Path(env_tmp) if env_tmp else Path(tempfile.gettempdir())
+    return base / "evo_msa_work"
+
+
 def gpu_worker_main(
     *,
     worker_idx: int,
@@ -1061,7 +1069,7 @@ def gpu_worker_main(
     max_seqs: int = 2000,
     max_seq_id: float = 0.99,
     diff: int = 512,
-    tmp_dir: Path = Path("/tmp/evo_msa_work"),
+    tmp_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run resident ``gpuserver``(s) for one GPU and extract full-A3M micro-batches.
 
@@ -1081,7 +1089,7 @@ def gpu_worker_main(
         max_seqs: MMseqs2 ``--max-seqs`` setting.
         max_seq_id: Identity ceiling for ``expandaln`` and ``result2msa``.
         diff: Diversity target for ``result2msa``.
-        tmp_dir: Ephemeral local scratch root (e.g. RAM-disk ``/tmp``).
+        tmp_dir: Ephemeral local scratch root (defaults to ``$TMPDIR/evo_msa_work``).
 
     Returns:
         Summary statistics dictionary for this GPU worker.
@@ -1089,11 +1097,12 @@ def gpu_worker_main(
     if include_envdb and envdb_dir is None:
         raise ValueError("envdb_dir must be provided when include_envdb=True")
 
+    resolved_tmp_dir = _default_tmp_dir() if tmp_dir is None else tmp_dir
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = gpu_id
     env["MMSEQS_CALL_DEPTH"] = "1"
 
-    tmp_base = tmp_dir / f"evo_msa_g{gpu_id}_{os.getpid()}"
+    tmp_base = resolved_tmp_dir / f"evo_msa_g{gpu_id}_{os.getpid()}"
     tmp_base.mkdir(parents=True, exist_ok=True)
 
     stats: dict[str, Any] = {
@@ -1434,7 +1443,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--batch-size", type=int, default=2500)
     parser.add_argument("--num-gpus", type=int, default=8)
     parser.add_argument("--threads-per-gpu", type=int, default=16)
-    parser.add_argument("--tmp-dir", type=Path, default=Path("/tmp/evo_msa_work"))
+    parser.add_argument("--tmp-dir", type=Path, default=_default_tmp_dir())
     return parser
 
 

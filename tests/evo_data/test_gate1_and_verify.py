@@ -10,6 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import yaml
+from tools.evo_data import pair_extractor
 from tools.evo_data.gate1_probe import (
     FULL_SCALE_CLUSTERS,
     _load_uniref_member_counts,
@@ -804,3 +805,136 @@ def test_load_uniref_member_counts_and_cli_uniref_train_dir(tmp_path: Path) -> N
     tbl = pq.read_table(out_shard)
     assert tbl.num_rows == 6
     assert tbl.schema.equals(MANIFEST_SCHEMA)
+
+
+def test_pair_extractor_to_gate1_report_survival_rate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    holdout_dir = tmp_path / "holdouts"
+    holdout_dir.mkdir()
+    for fname in (
+        "bit0_exemplars.fa",
+        "bit0_leaves95.fa",
+        "bit1_struct.fa",
+        "bit2_uniref.fa",
+        "bit3_evo_val.fa",
+        "bit3_evo_test.fa",
+    ):
+        (holdout_dir / fname).write_text(f">{fname}\n{'G' * 60}\n", encoding="utf-8")
+
+    mmseqs_bin = tmp_path / "mmseqs"
+    mmseqs_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    monkeypatch.setattr(pair_extractor, "run_mmseqs_screen", lambda *_a, **_kw: set())
+
+    aas = "ACDEFGHIKLMNPQRSTVWY"
+    q_base = "".join(aas[(i * 7) % 20] for i in range(80))
+
+    def _mutate(seq: str, idxs: list[int], shift: int) -> str:
+        chars = list(seq)
+        for idx in idxs:
+            chars[idx] = aas[(aas.index(chars[idx]) + shift) % 20]
+        return "".join(chars)
+
+    # Query with 2 valid homologs + 1 fragment failing reciprocal coverage (50/80 < 0.80)
+    h1 = _mutate(q_base, [2, 12, 22, 32, 42, 52], 1)
+    h2 = _mutate(q_base, [5, 15, 25, 35, 45, 55], 2)
+    h_frag = q_base[:50] + "-" * 30
+
+    def _write_msa_dir(name: str, depths: list[int]) -> Path:
+        msa_dir = tmp_path / f"msa_{name}"
+        msa_dir.mkdir()
+        rows = []
+        for idx, depth in enumerate(depths):
+            qid = f"q{idx}"
+            if idx == 0:
+                a3m = f">{qid}\n{q_base}\n>h1\n{h1}\n>h2\n{h2}\n>frag\n{h_frag}\n"
+            else:
+                h_alt = _mutate(q_base, [idx + 1, idx + 11, idx + 21, idx + 31], 3)
+                a3m = f">{qid}\n{q_base}\n>h_alt\n{h_alt}\n"
+            rows.append(
+                {
+                    "sequence_id": qid,
+                    "sequence": q_base,
+                    "msa_a3m": a3m,
+                    "msa_depth": depth,
+                    "neff": float(depth),
+                    "neff_sqrt_l": float(depth) / math.sqrt(len(q_base)),
+                    "n_insert_seqs": 0,
+                    "n_uniref30_hits": depth - 1,
+                    "n_envdb_hits": 0,
+                    "c30_cluster_id": f"c_{idx}",
+                    "holdout_flags": 0,
+                }
+            )
+        pq_path = msa_dir / "shard-00000.parquet"
+        pq.write_table(pa.Table.from_pylist(rows, schema=MSA_SCHEMA), pq_path)
+        return pq_path
+
+    u30_pq = _write_msa_dir("u30", [2, 2, 2])
+    full_pq = _write_msa_dir("full", [15, 15, 2])
+
+    u30_pairs = tmp_path / "pairs_u30"
+    full_pairs = tmp_path / "pairs_full"
+    for in_dir, out_dir in ((u30_pq.parent, u30_pairs), (full_pq.parent, full_pairs)):
+        pair_extractor.main(
+            [
+                "--source",
+                "uniref50_pilot",
+                "--input-dir",
+                str(in_dir),
+                "--input-format",
+                "parquet",
+                "--holdout-dir",
+                str(holdout_dir),
+                "--out-dir",
+                str(out_dir),
+                "--workers",
+                "1",
+                "--mmseqs-bin",
+                str(mmseqs_bin),
+                "--align-backend",
+                "biopython",
+            ]
+        )
+
+    u30_summary = json.loads((u30_pairs / "summary.json").read_text(encoding="utf-8"))
+    full_summary = json.loads((full_pairs / "summary.json").read_text(encoding="utf-8"))
+    for meta in (u30_summary, full_summary):
+        assert meta["pairs_aligned"] > 0
+        assert meta["pairs_passed_filters"] == meta["extracted_raw_pairs"]
+        assert meta["pairs_written"] == meta["write_summary"]["total_rows"]
+        assert meta["pairs_written"] < meta["pairs_aligned"]
+
+    report = compute_gate1_report(
+        u30_pq,
+        full_pq,
+        u30_pairs,
+        full_pairs,
+        None,
+        timing={"u30_sec": 50.0, "full_sec": 120.0},
+    )
+    for arm_name, meta in (("u30", u30_summary), ("full", full_summary)):
+        arm = report["arms"][arm_name]
+        assert isinstance(arm["survival_rate"], float)
+        assert 0.0 < arm["survival_rate"] <= 1.0
+        assert arm["survival_rate"] == pytest.approx(meta["pairs_written"] / meta["pairs_aligned"])
+        assert isinstance(arm["filter_survival_rate"], float)
+        assert arm["filter_survival_rate"] == pytest.approx(
+            meta["pairs_passed_filters"] / meta["pairs_aligned"]
+        )
+
+    # Graceful fallback when summary.json omits top-level pairs_written but has write_summary
+    fallback_summary = {k: v for k, v in u30_summary.items() if k != "pairs_written"}
+    (u30_pairs / "summary.json").write_text(json.dumps(fallback_summary), encoding="utf-8")
+    report_fb = compute_gate1_report(
+        u30_pq,
+        full_pq,
+        u30_pairs,
+        full_pairs,
+        None,
+        timing={"u30_sec": 50.0, "full_sec": 120.0},
+    )
+    assert report_fb["arms"]["u30"]["survival_rate"] == pytest.approx(
+        u30_summary["pairs_written"] / u30_summary["pairs_aligned"]
+    )

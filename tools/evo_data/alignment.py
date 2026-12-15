@@ -12,11 +12,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from Bio.Align import PairwiseAligner, substitution_matrices
 from tools.evo_data.schemas import CigarStats, apply_cigar, flip_cigar
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from Bio.Align import PairwiseAligner
 
 LG_ALPHABET: str = "ARNDCQEGHILKMFPSTWYV"
 _AA_TO_IDX: dict[str, int] = {aa: idx for idx, aa in enumerate(LG_ALPHABET)}
@@ -309,7 +310,8 @@ _EDIT_CIGAR_RE = re.compile(r"(\d+)([=XID])")
 _PARASAIL_CIGAR_RE = re.compile(r"(\d+)([=XIDM])")
 _GAP_OPEN = 11
 _GAP_EXTEND = 1
-_BLOSUM62 = substitution_matrices.load("BLOSUM62")
+_BLOSUM62_LOCK = threading.Lock()
+_BLOSUM62: Any = None
 _THREAD_LOCAL = threading.local()
 _PARASAIL_SPEC_AVAILABLE: bool = importlib.util.find_spec("parasail") is not None
 
@@ -552,8 +554,15 @@ def compute_lg_distance(
 
 def _get_biopython_aligner() -> PairwiseAligner:
     """Return a thread-local Bio.Align.PairwiseAligner configured for global BLOSUM62 NW."""
+    global _BLOSUM62
     aligner = getattr(_THREAD_LOCAL, "biopython_aligner", None)
     if aligner is None:
+        from Bio.Align import PairwiseAligner, substitution_matrices
+
+        if _BLOSUM62 is None:
+            with _BLOSUM62_LOCK:
+                if _BLOSUM62 is None:
+                    _BLOSUM62 = substitution_matrices.load("BLOSUM62")
         aligner = PairwiseAligner(
             mode="global",
             substitution_matrix=_BLOSUM62,

@@ -361,20 +361,31 @@ def _analyze_pairs_dir(
     terminal_gap_rate = terminal_gap_pairs / total_pairs if total_pairs > 0 else 0.0
 
     survival_rate: float | None = None
+    filter_survival_rate: float | None = None
     summary_path = pairs_dir / "summary.json"
     if summary_path.is_file():
         try:
             meta = json.loads(summary_path.read_text(encoding="utf-8"))
-            aligned = meta.get("pairs_aligned")
-            written = meta.get("pairs_written")
-            if (
-                isinstance(aligned, (int, float))
-                and aligned > 0
-                and isinstance(written, (int, float))
-            ):
-                survival_rate = float(written) / float(aligned)
+            if isinstance(meta, dict):
+                aligned = meta.get("pairs_aligned")
+                written = meta.get("pairs_written")
+                if written is None:
+                    write_summary = meta.get("write_summary")
+                    if isinstance(write_summary, dict):
+                        written = write_summary.get("total_rows")
+                passed = meta.get("pairs_passed_filters")
+                if (
+                    isinstance(aligned, (int, float))
+                    and not isinstance(aligned, bool)
+                    and aligned > 0
+                ):
+                    if isinstance(written, (int, float)) and not isinstance(written, bool):
+                        survival_rate = float(written) / float(aligned)
+                    if isinstance(passed, (int, float)) and not isinstance(passed, bool):
+                        filter_survival_rate = float(passed) / float(aligned)
         except (OSError, ValueError):
             survival_rate = None
+            filter_survival_rate = None
 
     return {
         "pairs_dir": str(pairs_dir),
@@ -386,6 +397,7 @@ def _analyze_pairs_dir(
         "deep_pairs_per_query": deep_pairs_per_query,
         "unique_families": len(family_digests),
         "survival_rate": survival_rate,
+        "filter_survival_rate": filter_survival_rate,
         "indel_length_histogram": indel_hist,
         "indel_length_distribution": indel_hist_norm,
         "total_indels": total_indels,
