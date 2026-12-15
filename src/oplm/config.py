@@ -561,6 +561,10 @@ class DataConfig:
     # Parsed at runtime via oplm.data.config.parse_eval_configs().
     eval: Any = None
 
+    # Optional anchor dataset(s) for EvoTask (MLM or 1D+2D distillation anchor).
+    # Accepts the same str/dict shapes as data.train or a list of {path, fraction?, ...} dicts.
+    anchor_train: Any = None
+
     # Sequence masking (see docs/data.md, Masking)
     mask_prob: float = 0.15  # fraction of eligible positions selected for masking
     mask_token_prob: float = 0.8  # of masked positions -> <mask>
@@ -816,6 +820,84 @@ class DistillConfig:
             )
 
 
+_VALID_EVO_ANCHOR_MODES = ("none", "mlm", "distill")
+
+
+@dataclass
+class EvoRunConfig:
+    """The ``evo:`` block for continuous-time CTMC evolutionary annealing."""
+
+    anchor_mode: str = "none"
+    anchor_fraction: float = 0.0
+    anchor_loss_weight: float = 1.0
+    evo_head_lr_mult: float = 2.0
+    distill_aux_init_from: str | None = None
+    p_flip: float = 0.5
+    p_drop_budget: float = 0.50
+    p_indel_only_budget: float = 0.15
+    p_lock: float = 0.50
+    t_min: float = 0.005
+    eps_u: float = 0.02
+
+    def __post_init__(self) -> None:
+        """Validate evolutionary annealing and bridge-sampling settings."""
+        if self.anchor_mode not in _VALID_EVO_ANCHOR_MODES:
+            raise ValueError(
+                f"evo.anchor_mode must be one of {_VALID_EVO_ANCHOR_MODES}, "
+                f"got {self.anchor_mode!r}"
+            )
+        if (
+            isinstance(self.anchor_fraction, bool)
+            or not math.isfinite(self.anchor_fraction)
+            or not (0.0 <= self.anchor_fraction < 1.0)
+        ):
+            raise ValueError(
+                f"evo.anchor_fraction must be finite and in [0, 1), got {self.anchor_fraction!r}"
+            )
+        if (
+            isinstance(self.anchor_loss_weight, bool)
+            or not math.isfinite(self.anchor_loss_weight)
+            or self.anchor_loss_weight < 0.0
+        ):
+            raise ValueError(
+                f"evo.anchor_loss_weight must be finite and >= 0, got {self.anchor_loss_weight!r}"
+            )
+        if (
+            isinstance(self.evo_head_lr_mult, bool)
+            or not math.isfinite(self.evo_head_lr_mult)
+            or self.evo_head_lr_mult <= 0.0
+        ):
+            raise ValueError(
+                f"evo.evo_head_lr_mult must be finite and > 0, got {self.evo_head_lr_mult!r}"
+            )
+        if self.distill_aux_init_from is not None and (
+            not isinstance(self.distill_aux_init_from, str)
+            or not self.distill_aux_init_from.strip()
+        ):
+            raise ValueError(
+                "evo.distill_aux_init_from must be a non-empty path string or null, "
+                f"got {self.distill_aux_init_from!r}"
+            )
+        for name in ("p_flip", "p_drop_budget", "p_indel_only_budget", "p_lock"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not math.isfinite(val) or not (0.0 <= val <= 1.0):
+                raise ValueError(f"evo.{name} must be finite and in [0, 1], got {val!r}")
+        if self.p_drop_budget + self.p_indel_only_budget > 1.0 + 1e-9:
+            raise ValueError(
+                "evo.p_drop_budget + evo.p_indel_only_budget must be <= 1.0, got "
+                f"{self.p_drop_budget} + {self.p_indel_only_budget} = "
+                f"{self.p_drop_budget + self.p_indel_only_budget}"
+            )
+        if isinstance(self.t_min, bool) or not math.isfinite(self.t_min) or self.t_min <= 0.0:
+            raise ValueError(f"evo.t_min must be finite and > 0, got {self.t_min!r}")
+        if (
+            isinstance(self.eps_u, bool)
+            or not math.isfinite(self.eps_u)
+            or not (0.0 < self.eps_u < 1.0)
+        ):
+            raise ValueError(f"evo.eps_u must be finite and in (0, 1), got {self.eps_u!r}")
+
+
 @dataclass
 class OplmConfig:
     """Root configuration composing model, training, and data configs."""
@@ -828,6 +910,7 @@ class OplmConfig:
     data: DataConfig = field(default_factory=DataConfig)
     fold: FoldRunConfig | None = None
     distill: DistillConfig | None = None
+    evo: EvoRunConfig | None = None
 
 
 def validate_distill_compat(cfg: OplmConfig) -> None:
@@ -907,6 +990,47 @@ def validate_fold_compat(cfg: OplmConfig) -> None:
             "fold runs do not support token mode (train.batch_tokens); "
             "size batches with train.batch_size and fold.crop_size instead"
         )
+
+
+def validate_evo_compat(cfg: OplmConfig) -> None:
+    """Reject cross-section config combinations that OPLM.evo runs do not support.
+
+    Called from :func:`load_config` and again in ``Trainer.__init__``, mirroring
+    :func:`validate_distill_compat` and :func:`validate_fold_compat`. A no-op when
+    ``cfg.evo is None``.
+
+    Raises:
+        ValueError: ``cfg.evo`` is combined with ``cfg.fold``, ``model.evo_enabled`` is
+            false, ``anchor_mode`` and ``anchor_fraction`` disagree,
+            ``anchor_fraction > 0`` lacks ``data.anchor_train``, or
+            ``anchor_mode == "distill"`` lacks ``cfg.distill``.
+    """
+    if cfg.evo is None:
+        return
+    if cfg.fold is not None:
+        raise ValueError("evo and fold cannot be set together")
+    model = cfg.model
+    evo_enabled = (
+        bool(model.get("evo_enabled", False))
+        if isinstance(model, dict)
+        else bool(getattr(model, "evo_enabled", False))
+    )
+    if not evo_enabled:
+        raise ValueError("evo runs require model.evo_enabled=true")
+    if cfg.evo.anchor_mode == "none" and cfg.evo.anchor_fraction > 0.0:
+        raise ValueError("evo.anchor_fraction > 0 requires evo.anchor_mode != 'none' (got 'none')")
+    if cfg.evo.anchor_mode != "none" and cfg.evo.anchor_fraction <= 0.0:
+        raise ValueError(
+            f"evo.anchor_mode={cfg.evo.anchor_mode!r} requires evo.anchor_fraction > 0 "
+            f"(got {cfg.evo.anchor_fraction})"
+        )
+    if cfg.evo.anchor_fraction > 0.0:
+        from oplm.data.config import parse_anchor_train_configs
+
+        if not parse_anchor_train_configs(cfg.data.anchor_train):
+            raise ValueError("evo.anchor_fraction > 0 requires data.anchor_train to be configured")
+    if cfg.evo.anchor_mode == "distill" and cfg.distill is None:
+        raise ValueError("evo.anchor_mode='distill' requires the distill: config block")
 
 
 def validate_parallelism_compat(cfg: OplmConfig) -> None:
@@ -1356,6 +1480,8 @@ def load_config(argv: list[str]) -> OplmConfig:
         cfg.fold = FoldRunConfig(**cast("dict[str, Any]", cfg.fold))
     if isinstance(cfg.distill, dict):
         cfg.distill = DistillConfig(**cast("dict[str, Any]", cfg.distill))
+    if isinstance(cfg.evo, dict):
+        cfg.evo = EvoRunConfig(**cast("dict[str, Any]", cfg.evo))
 
     # Instantiate the HF model config from the merged `model` subtree. HF owns
     # derivation (head_dim, intermediate_size, rope_dim/nope_dim) and validation.
@@ -1408,6 +1534,7 @@ def load_config(argv: list[str]) -> OplmConfig:
     validate_parallelism_compat(cfg)
     validate_distill_compat(cfg)
     validate_fold_compat(cfg)
+    validate_evo_compat(cfg)
     validate_token_batching(cfg)
 
     cfg.train.config_path = config_path
@@ -1463,4 +1590,6 @@ def serialize_config(cfg: OplmConfig, *, gradient_checkpointing: bool | None = N
         config_dict["fold"] = asdict(cfg.fold)
     if cfg.distill is not None:
         config_dict["distill"] = asdict(cfg.distill)
+    if cfg.evo is not None:
+        config_dict["evo"] = asdict(cfg.evo)
     return OmegaConf.to_yaml(OmegaConf.create(config_dict))

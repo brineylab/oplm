@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from omegaconf import OmegaConf
+
 from oplm.config import EvalDatasetEntry, ScheduleSpec, TrainDatasetEntry, parse_schedule_block
 from oplm.data.sequence.dataset import SAMPLE_MEMBERS_MODES
 
@@ -65,6 +67,36 @@ def parse_train_configs(raw: Any) -> list[TrainDatasetEntry]:
         f"data.train must be a path string or a {{name: {{path, fraction}}}} "
         f"mapping, got {type(raw).__name__}"
     )
+
+
+def normalize_anchor_train(raw: Any) -> Any:
+    """Normalize ``data.anchor_train`` (``str``, ``dict``, or ``list[dict]``) for parsing."""
+    if raw is None:
+        return None
+    if OmegaConf.is_config(raw):
+        raw = OmegaConf.to_container(raw, resolve=True)
+    if isinstance(raw, (list, tuple)):
+        if not raw:
+            return {}
+        mapped: dict[str, Any] = {}
+        for idx, item in enumerate(raw):
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"data.anchor_train[{idx}] must be a mapping with 'path', "
+                    f"got {type(item).__name__}"
+                )
+            entry = dict(item)
+            name = str(entry.pop("name", f"anchor_{idx}"))
+            if name in mapped:
+                raise ValueError(f"data.anchor_train has duplicate entry name {name!r}")
+            mapped[name] = entry
+        return mapped
+    return raw
+
+
+def parse_anchor_train_configs(raw: Any) -> list[TrainDatasetEntry]:
+    """Normalize ``data.anchor_train`` into :class:`~oplm.config.TrainDatasetEntry` objects."""
+    return parse_train_configs(normalize_anchor_train(raw))
 
 
 def _parse_train_mapping(raw: dict[Any, Any]) -> list[TrainDatasetEntry]:
