@@ -25,6 +25,7 @@ import argparse
 import collections
 import concurrent.futures
 import contextlib
+import ctypes
 import json
 import math
 import multiprocessing as mp
@@ -33,6 +34,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -48,7 +50,7 @@ from tools.evo_data.schemas import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
 UNIREF30_DB_NAME: str = "uniref30_2302_db"
 ENVDB_DB_NAME: str = "colabfold_envdb_202108_db"
@@ -61,6 +63,7 @@ CGROUP_MIN_GB_FULL: float = 900.0
 _ALPHABET: str = "ARNDCEQGHILKMFPSTWYV"
 _AA_TO_INDEX: dict[str, int] = {aa: idx for idx, aa in enumerate(_ALPHABET)}
 _SHARD_FILE_RE = re.compile(r"^shard-(\d+)\.parquet$")
+_PR_SET_PDEATHSIG: int = 1
 
 _MMSEQS_DB_SUFFIXES: tuple[str, ...] = (
     "",
@@ -821,6 +824,56 @@ def stage_dbs_to_shm(
     return shm_dir, 2
 
 
+def _make_pdeathsig_preexec(sig: int = signal.SIGTERM) -> Callable[[], None] | None:
+    """Return a Linux ``preexec_fn`` setting ``PR_SET_PDEATHSIG``, or ``None``."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        prctl = libc.prctl
+        prctl.argtypes = [
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+        ]
+        prctl.restype = ctypes.c_int
+    except (OSError, AttributeError):
+        return None
+
+    def _set_pdeathsig() -> None:
+        if prctl(_PR_SET_PDEATHSIG, sig, 0, 0, 0) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+
+    return _set_pdeathsig
+
+
+@contextlib.contextmanager
+def _sigterm_as_system_exit() -> Iterator[None]:
+    """Translate the first ``SIGTERM`` on the main thread into ``SystemExit``."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    terminating = False
+    prev_handler = signal.getsignal(signal.SIGTERM)
+
+    def _handle_sigterm(signum: int, _frame: Any) -> None:
+        nonlocal terminating
+        if terminating:
+            return
+        terminating = True
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev_handler)
+
+
 class LocalGpuServer:
     """Context manager managing one resident ``mmseqs gpuserver`` subprocess."""
 
@@ -895,6 +948,7 @@ class LocalGpuServer:
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            preexec_fn=_make_pdeathsig_preexec(),
         )
         self._reader = threading.Thread(target=self._drain, daemon=True)
         self._reader.start()
@@ -1052,138 +1106,139 @@ def gpu_worker_main(
         "assemble_s": 0.0,
     }
 
-    try:
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(
-                LocalGpuServer(
-                    mmseqs_bin,
-                    uniref30_dir / UNIREF30_DB_NAME,
-                    gpu_id,
-                    max_seqs=max_seqs,
-                    db_load_mode=uniref30_load_mode,
-                )
-            )
-            if include_envdb and envdb_dir is not None:
+    with _sigterm_as_system_exit():
+        try:
+            with contextlib.ExitStack() as stack:
                 stack.enter_context(
                     LocalGpuServer(
                         mmseqs_bin,
-                        envdb_dir / ENVDB_DB_NAME,
+                        uniref30_dir / UNIREF30_DB_NAME,
                         gpu_id,
                         max_seqs=max_seqs,
-                        db_load_mode=envdb_load_mode,
+                        db_load_mode=uniref30_load_mode,
                     )
                 )
-
-            for shard_id, records, shard_tmp_dir in shard_tasks:
-                shard_tmp_dir.mkdir(parents=True, exist_ok=True)
-                n_batches = math.ceil(len(records) / batch_size)
-
-                for bi in range(n_batches):
-                    out_msa_pq = shard_tmp_dir / f"msa_g{worker_idx}_b{bi:03d}.parquet"
-                    if out_msa_pq.is_file() and out_msa_pq.stat().st_size > 0:
-                        stats["batches_skipped"] += 1
-                        continue
-
-                    lo = bi * batch_size
-                    hi = min(len(records), (bi + 1) * batch_size)
-                    batch_recs = records[lo:hi]
-                    b_tmp = tmp_base / f"s{shard_id:05d}_b{bi:03d}"
-                    b_tmp.mkdir(parents=True, exist_ok=True)
-
-                    try:
-                        t_mm = time.perf_counter()
-                        fa = b_tmp / "q.fasta"
-                        with fa.open("w", encoding="utf-8") as fh:
-                            for local_idx, (_, _, seq, _) in enumerate(batch_recs):
-                                fh.write(f">{local_idx}\n{seq}\n")
-
-                        u30_work = b_tmp / "mm_u30"
-                        u30_work.mkdir(parents=True, exist_ok=True)
-                        u30_cmds = build_uniref30_commands(
+                if include_envdb and envdb_dir is not None:
+                    stack.enter_context(
+                        LocalGpuServer(
                             mmseqs_bin,
-                            fa,
-                            uniref30_dir,
-                            u30_work,
-                            threads=threads,
-                            db_load_mode=uniref30_load_mode,
+                            envdb_dir / ENVDB_DB_NAME,
+                            gpu_id,
                             max_seqs=max_seqs,
-                            max_seq_id=max_seq_id,
-                            diff=diff,
+                            db_load_mode=envdb_load_mode,
                         )
-                        _run_mmseqs_steps(u30_cmds, env=env, gpu_id=gpu_id)
-                        qid_to_idx = _read_qdb_lookup(u30_work / "qdb")
-                        u30_hom_map = parse_a3m_db_to_rows(u30_work / "out.a3m", qid_to_idx)
-                        top_c30_map = parse_top_c30_hits(u30_work / "c30_hits.tsv")
+                    )
 
-                        env_hom_map_raw: dict[str, list[tuple[str, str]]] = {}
-                        if include_envdb and envdb_dir is not None:
-                            env_work = b_tmp / "mm_envdb"
-                            env_work.mkdir(parents=True, exist_ok=True)
-                            env_cmds = build_envdb_commands(
+                for shard_id, records, shard_tmp_dir in shard_tasks:
+                    shard_tmp_dir.mkdir(parents=True, exist_ok=True)
+                    n_batches = math.ceil(len(records) / batch_size)
+
+                    for bi in range(n_batches):
+                        out_msa_pq = shard_tmp_dir / f"msa_g{worker_idx}_b{bi:03d}.parquet"
+                        if out_msa_pq.is_file() and out_msa_pq.stat().st_size > 0:
+                            stats["batches_skipped"] += 1
+                            continue
+
+                        lo = bi * batch_size
+                        hi = min(len(records), (bi + 1) * batch_size)
+                        batch_recs = records[lo:hi]
+                        b_tmp = tmp_base / f"s{shard_id:05d}_b{bi:03d}"
+                        b_tmp.mkdir(parents=True, exist_ok=True)
+
+                        try:
+                            t_mm = time.perf_counter()
+                            fa = b_tmp / "q.fasta"
+                            with fa.open("w", encoding="utf-8") as fh:
+                                for local_idx, (_, _, seq, _) in enumerate(batch_recs):
+                                    fh.write(f">{local_idx}\n{seq}\n")
+
+                            u30_work = b_tmp / "mm_u30"
+                            u30_work.mkdir(parents=True, exist_ok=True)
+                            u30_cmds = build_uniref30_commands(
                                 mmseqs_bin,
-                                u30_work / "qdb",
-                                u30_work / "prof_res",
-                                envdb_dir,
-                                env_work,
+                                fa,
+                                uniref30_dir,
+                                u30_work,
                                 threads=threads,
-                                db_load_mode=envdb_load_mode,
+                                db_load_mode=uniref30_load_mode,
                                 max_seqs=max_seqs,
                                 max_seq_id=max_seq_id,
                                 diff=diff,
                             )
-                            _run_mmseqs_steps(env_cmds, env=env, gpu_id=gpu_id)
-                            env_hom_map_raw = parse_a3m_db_to_rows(
-                                env_work / "envdb.a3m", qid_to_idx
+                            _run_mmseqs_steps(u30_cmds, env=env, gpu_id=gpu_id)
+                            qid_to_idx = _read_qdb_lookup(u30_work / "qdb")
+                            u30_hom_map = parse_a3m_db_to_rows(u30_work / "out.a3m", qid_to_idx)
+                            top_c30_map = parse_top_c30_hits(u30_work / "c30_hits.tsv")
+
+                            env_hom_map_raw: dict[str, list[tuple[str, str]]] = {}
+                            if include_envdb and envdb_dir is not None:
+                                env_work = b_tmp / "mm_envdb"
+                                env_work.mkdir(parents=True, exist_ok=True)
+                                env_cmds = build_envdb_commands(
+                                    mmseqs_bin,
+                                    u30_work / "qdb",
+                                    u30_work / "prof_res",
+                                    envdb_dir,
+                                    env_work,
+                                    threads=threads,
+                                    db_load_mode=envdb_load_mode,
+                                    max_seqs=max_seqs,
+                                    max_seq_id=max_seq_id,
+                                    diff=diff,
+                                )
+                                _run_mmseqs_steps(env_cmds, env=env, gpu_id=gpu_id)
+                                env_hom_map_raw = parse_a3m_db_to_rows(
+                                    env_work / "envdb.a3m", qid_to_idx
+                                )
+                                shutil.rmtree(env_work, ignore_errors=True)
+
+                            shutil.rmtree(u30_work, ignore_errors=True)
+                            dt_mm = time.perf_counter() - t_mm
+                            stats["mmseqs_s"] += dt_mm
+
+                            t_asm = time.perf_counter()
+                            batch_rows: list[dict[str, Any]] = []
+                            for local_idx, (row_idx, seq_id, seq, holdout_flags) in enumerate(
+                                batch_recs
+                            ):
+                                key = str(local_idx)
+                                u30_hits = u30_hom_map.get(key, [])
+                                env_raw = env_hom_map_raw.get(key, [])
+                                env_hits = (
+                                    filter_envdb_hits(env_raw, len(seq), min_cov=0.50)
+                                    if env_raw
+                                    else []
+                                )
+                                row = assemble_msa_row(
+                                    seq_id,
+                                    seq,
+                                    holdout_flags,
+                                    u30_hits,
+                                    env_hits,
+                                    top_c30_map.get(key),
+                                )
+                                batch_rows.append({"row_idx": row_idx, **row})
+
+                            msa_tbl = pa.Table.from_pylist(batch_rows, schema=MSA_TMP_SCHEMA)
+                            _write_table_atomic(
+                                msa_tbl,
+                                out_msa_pq,
+                                row_group_size=min(max(len(batch_rows), 1), 2500),
                             )
-                            shutil.rmtree(env_work, ignore_errors=True)
+                            dt_asm = time.perf_counter() - t_asm
+                            stats["assemble_s"] += dt_asm
+                            stats["batches_done"] += 1
 
-                        shutil.rmtree(u30_work, ignore_errors=True)
-                        dt_mm = time.perf_counter() - t_mm
-                        stats["mmseqs_s"] += dt_mm
-
-                        t_asm = time.perf_counter()
-                        batch_rows: list[dict[str, Any]] = []
-                        for local_idx, (row_idx, seq_id, seq, holdout_flags) in enumerate(
-                            batch_recs
-                        ):
-                            key = str(local_idx)
-                            u30_hits = u30_hom_map.get(key, [])
-                            env_raw = env_hom_map_raw.get(key, [])
-                            env_hits = (
-                                filter_envdb_hits(env_raw, len(seq), min_cov=0.50)
-                                if env_raw
-                                else []
+                            rate = len(batch_recs) / max(dt_mm + dt_asm, 1e-3)
+                            _log(
+                                f"[shard={shard_id:05d} gpu={gpu_id}] batch {bi + 1}/{n_batches} "
+                                f"({len(batch_recs)} rows): mmseqs={dt_mm:.1f}s, "
+                                f"asm={dt_asm:.1f}s ({rate:.2f} seq/s)"
                             )
-                            row = assemble_msa_row(
-                                seq_id,
-                                seq,
-                                holdout_flags,
-                                u30_hits,
-                                env_hits,
-                                top_c30_map.get(key),
-                            )
-                            batch_rows.append({"row_idx": row_idx, **row})
-
-                        msa_tbl = pa.Table.from_pylist(batch_rows, schema=MSA_TMP_SCHEMA)
-                        _write_table_atomic(
-                            msa_tbl,
-                            out_msa_pq,
-                            row_group_size=min(max(len(batch_rows), 1), 2500),
-                        )
-                        dt_asm = time.perf_counter() - t_asm
-                        stats["assemble_s"] += dt_asm
-                        stats["batches_done"] += 1
-
-                        _log(
-                            f"[shard={shard_id:05d} gpu={gpu_id}] batch {bi + 1}/{n_batches} "
-                            f"({len(batch_recs)} rows): mmseqs={dt_mm:.1f}s, "
-                            f"asm={dt_asm:.1f}s ({len(batch_recs) / max(dt_mm + dt_asm, 1e-3):.2f} "
-                            f"seq/s)"
-                        )
-                    finally:
-                        shutil.rmtree(b_tmp, ignore_errors=True)
-    finally:
-        shutil.rmtree(tmp_base, ignore_errors=True)
+                        finally:
+                            shutil.rmtree(b_tmp, ignore_errors=True)
+        finally:
+            shutil.rmtree(tmp_base, ignore_errors=True)
 
     return stats
 
@@ -1493,55 +1548,63 @@ def main(argv: list[str] | None = None) -> None:
 
     shm_dir = Path(f"/dev/shm/evo_msa_u30_{os.getpid()}")
     t_start = time.perf_counter()
-    try:
-        target_dir, db_load_mode = stage_dbs_to_shm(
-            args.db_dir,
-            shm_dir,
-            include_envdb=args.include_envdb,
-        )
-        u30_dir, u30_load_mode = target_dir, db_load_mode
-        if args.include_envdb:
-            env_staged = (target_dir / f"{ENVDB_DB_NAME}.dbtype").is_file() or (
-                target_dir / ENVDB_DB_NAME
-            ).is_file()
-            env_dir = target_dir if env_staged else args.db_dir
-            env_load_mode = db_load_mode if env_staged else 0
-        else:
-            env_dir = args.db_dir
-            env_load_mode = 0
+    with _sigterm_as_system_exit():
+        try:
+            target_dir, db_load_mode = stage_dbs_to_shm(
+                args.db_dir,
+                shm_dir,
+                include_envdb=args.include_envdb,
+            )
+            u30_dir, u30_load_mode = target_dir, db_load_mode
+            if args.include_envdb:
+                env_staged = (target_dir / f"{ENVDB_DB_NAME}.dbtype").is_file() or (
+                    target_dir / ENVDB_DB_NAME
+                ).is_file()
+                env_dir = target_dir if env_staged else args.db_dir
+                env_load_mode = db_load_mode if env_staged else 0
+            else:
+                env_dir = args.db_dir
+                env_load_mode = 0
 
-        worker_args = [
-            {
-                "worker_idx": idx,
-                "gpu_id": gpu_ids[idx],
-                "shard_tasks": per_gpu_tasks[idx],
-                "mmseqs_bin": args.mmseqs_bin,
-                "uniref30_dir": u30_dir,
-                "uniref30_load_mode": u30_load_mode,
-                "envdb_dir": env_dir,
-                "envdb_load_mode": env_load_mode,
-                "include_envdb": args.include_envdb,
-                "batch_size": args.batch_size,
-                "threads": args.threads_per_gpu,
-                "max_seqs": args.max_seqs,
-                "max_seq_id": args.max_seq_id,
-                "diff": args.diff,
-                "tmp_dir": args.tmp_dir,
-            }
-            for idx in range(active_gpus)
-            if per_gpu_tasks[idx]
-        ]
+            worker_args = [
+                {
+                    "worker_idx": idx,
+                    "gpu_id": gpu_ids[idx],
+                    "shard_tasks": per_gpu_tasks[idx],
+                    "mmseqs_bin": args.mmseqs_bin,
+                    "uniref30_dir": u30_dir,
+                    "uniref30_load_mode": u30_load_mode,
+                    "envdb_dir": env_dir,
+                    "envdb_load_mode": env_load_mode,
+                    "include_envdb": args.include_envdb,
+                    "batch_size": args.batch_size,
+                    "threads": args.threads_per_gpu,
+                    "max_seqs": args.max_seqs,
+                    "max_seq_id": args.max_seq_id,
+                    "diff": args.diff,
+                    "tmp_dir": args.tmp_dir,
+                }
+                for idx in range(active_gpus)
+                if per_gpu_tasks[idx]
+            ]
 
-        if len(worker_args) == 1:
-            worker_stats = [_worker_entry(worker_args[0])]
-        elif len(worker_args) > 1:
-            ctx = mp.get_context("spawn")
-            with ctx.Pool(processes=len(worker_args)) as pool:
-                worker_stats = pool.map(_worker_entry, worker_args)
-        else:
-            worker_stats = []
-    finally:
-        shutil.rmtree(shm_dir, ignore_errors=True)
+            if len(worker_args) == 1:
+                worker_stats = [_worker_entry(worker_args[0])]
+            elif len(worker_args) > 1:
+                ctx = mp.get_context("spawn")
+                pool = ctx.Pool(processes=len(worker_args))
+                try:
+                    worker_stats = pool.map(_worker_entry, worker_args)
+                    pool.close()
+                except BaseException:
+                    pool.terminate()
+                    raise
+                finally:
+                    pool.join()
+            else:
+                worker_stats = []
+        finally:
+            shutil.rmtree(shm_dir, ignore_errors=True)
 
     for sid, _, out_pq, tmp_batches in pending:
         tmp_parquets = sorted(tmp_batches.glob("msa_g*_b*.parquet"))

@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import math
+import os
+import shlex
+import signal
 import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -621,3 +626,195 @@ def test_edge_case_validations(tmp_path: Path) -> None:
         )
     with pytest.raises(ValueError, match="batch-size"):
         main(["--batch-size", "0"])
+
+
+def _write_fake_mmseqs_wrapper(tmp_path: Path, state_dir: Path) -> Path:
+    """Create an executable ``sh -> sys.executable`` fake mmseqs binary for process tests."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    py_script = tmp_path / "fake_mmseqs_proc.py"
+    py_script.write_text(
+        "import os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "state_dir = Path(os.environ['FAKE_MMSEQS_STATE_DIR'])\n"
+        "subcmd = sys.argv[1]\n"
+        "if subcmd == 'gpuserver':\n"
+        "    db_name = Path(sys.argv[2]).name\n"
+        "    def _on_term(_sig, _frame):\n"
+        "        (state_dir / f'{db_name}.sigterm').write_text('1', encoding='utf-8')\n"
+        "        sys.exit(0)\n"
+        "    signal.signal(signal.SIGTERM, _on_term)\n"
+        "    (state_dir / f'{db_name}.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+        "    print('1234567890', flush=True)\n"
+        "    while True:\n"
+        "        time.sleep(0.05)\n"
+        "elif subcmd == 'createdb':\n"
+        "    (state_dir / 'createdb.started').write_text('1', encoding='utf-8')\n"
+        "    while True:\n"
+        "        time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "fake_mmseqs.sh"
+    wrapper.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(py_script))} "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    return wrapper
+
+
+def _wait_until(predicate: Any, timeout_s: float = 15.0, err_msg: str = "timed out") -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError(err_msg)
+
+
+def _pid_exited_or_zombie(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        stat_txt = stat_path.read_text(encoding="utf-8", errors="replace")
+        rparen = stat_txt.rfind(")")
+        if rparen != -1 and len(stat_txt) > rparen + 2 and stat_txt[rparen + 2] == "Z":
+            return True
+    return False
+
+
+def test_gpu_worker_sigterm_cleans_up_child_servers_and_tmp_dir(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    mmseqs_bin = _write_fake_mmseqs_wrapper(tmp_path, state_dir)
+    db_dir = tmp_path / "db"
+    db_dir.mkdir()
+    work_tmp = tmp_path / "work_tmp"
+    shard_tmp = tmp_path / "shard_tmp"
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env["FAKE_MMSEQS_STATE_DIR"] = str(state_dir)
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(repo_root)
+    )
+
+    driver = (
+        "from pathlib import Path\n"
+        "from tools.evo_data.msa_worker import gpu_worker_main\n"
+        f"gpu_worker_main(worker_idx=0, gpu_id='0', "
+        f"shard_tasks=[(0, [(0, 'q0', {'A' * 60!r}, 0)], Path({str(shard_tmp)!r}))], "
+        f"mmseqs_bin=Path({str(mmseqs_bin)!r}), "
+        f"uniref30_dir=Path({str(db_dir)!r}), uniref30_load_mode=0, "
+        f"envdb_dir=Path({str(db_dir)!r}), envdb_load_mode=0, include_envdb=True, "
+        f"tmp_dir=Path({str(work_tmp)!r}))\n"
+    )
+    worker_proc = subprocess.Popen(
+        [sys.executable, "-c", driver],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        u30_pid_file = state_dir / "uniref30_2302_db.pid"
+        env_pid_file = state_dir / "colabfold_envdb_202108_db.pid"
+        createdb_marker = state_dir / "createdb.started"
+        tmp_base = work_tmp / f"evo_msa_g0_{worker_proc.pid}"
+
+        def _ready() -> bool:
+            if worker_proc.poll() is not None:
+                out = worker_proc.stdout.read() if worker_proc.stdout else ""
+                raise AssertionError(f"worker exited early rc={worker_proc.returncode}:\n{out}")
+            return (
+                u30_pid_file.is_file()
+                and env_pid_file.is_file()
+                and createdb_marker.is_file()
+                and tmp_base.is_dir()
+            )
+
+        _wait_until(_ready, timeout_s=15.0, err_msg="worker never reached active mmseqs step")
+
+        u30_pid = int(u30_pid_file.read_text(encoding="utf-8").strip())
+        env_pid = int(env_pid_file.read_text(encoding="utf-8").strip())
+
+        # Simulate mp.Pool.terminate() sending SIGTERM to sibling worker
+        worker_proc.terminate()
+        rc = worker_proc.wait(timeout=15)
+        assert rc != 0
+
+        assert (state_dir / "uniref30_2302_db.sigterm").is_file()
+        assert (state_dir / "colabfold_envdb_202108_db.sigterm").is_file()
+        for child_pid in (u30_pid, env_pid):
+            with pytest.raises(ProcessLookupError):
+                os.kill(child_pid, 0)
+        assert not tmp_base.exists()
+    finally:
+        if worker_proc.poll() is None:
+            worker_proc.kill()
+            worker_proc.wait(timeout=5)
+        if worker_proc.stdout is not None:
+            worker_proc.stdout.close()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG is Linux-only")
+def test_local_gpu_server_pdeathsig_kills_child_on_parent_sigkill(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    mmseqs_bin = _write_fake_mmseqs_wrapper(tmp_path, state_dir)
+    db_path = tmp_path / "uniref30_2302_db"
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env["FAKE_MMSEQS_STATE_DIR"] = str(state_dir)
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else str(repo_root)
+    )
+
+    driver = (
+        "import time\n"
+        "from pathlib import Path\n"
+        "from tools.evo_data.msa_worker import LocalGpuServer\n"
+        f"with LocalGpuServer(Path({str(mmseqs_bin)!r}), Path({str(db_path)!r}), "
+        "'0', max_seqs=2000, db_load_mode=0):\n"
+        f"    Path({str(state_dir / 'parent.ready')!r}).write_text('1', encoding='utf-8')\n"
+        "    while True:\n"
+        "        time.sleep(0.1)\n"
+    )
+    parent_proc = subprocess.Popen(
+        [sys.executable, "-c", driver],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        pid_file = state_dir / "uniref30_2302_db.pid"
+        ready_file = state_dir / "parent.ready"
+
+        def _ready() -> bool:
+            if parent_proc.poll() is not None:
+                out = parent_proc.stdout.read() if parent_proc.stdout else ""
+                raise AssertionError(f"parent exited early rc={parent_proc.returncode}:\n{out}")
+            return pid_file.is_file() and ready_file.is_file()
+
+        _wait_until(_ready, timeout_s=15.0, err_msg="LocalGpuServer did not become ready")
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+        os.kill(parent_proc.pid, signal.SIGKILL)
+        parent_proc.wait(timeout=5)
+
+        _wait_until(
+            lambda: (
+                (state_dir / "uniref30_2302_db.sigterm").is_file()
+                and _pid_exited_or_zombie(child_pid)
+            ),
+            timeout_s=5.0,
+            err_msg="gpuserver child was not terminated by PR_SET_PDEATHSIG on parent SIGKILL",
+        )
+    finally:
+        if parent_proc.poll() is None:
+            parent_proc.kill()
+            parent_proc.wait(timeout=5)
+        if parent_proc.stdout is not None:
+            parent_proc.stdout.close()
