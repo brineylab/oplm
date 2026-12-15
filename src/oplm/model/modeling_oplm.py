@@ -34,6 +34,16 @@ from .canon_kernel import TRITON_AVAILABLE
 from .configuration_oplm import _VALID_GRADIENT_CHECKPOINTING_MODES, OplmConfig
 from .conv import CanonConv
 from .embedding import cls_pool, mean_pool
+from .evo_modules import (
+    EVO_AA_ORDER,
+    EVO_AA_TO_INDEX,
+    EVO_AA_TOKEN_IDS,
+    EvoBlockModulator,
+    EvoConditioner,
+    EvoCTMCHead,
+    EvoRateOutputs,
+    inverse_softplus,
+)
 from .ffn import GEGLU, SwiGLU
 from .loop_modules import LoopCycleGate, LoopInputInjector, LoopStepConditioner
 from .looping import (
@@ -63,6 +73,11 @@ _REMOTE_CODE_DEPS = (
     GEGLU,
     prepare_attention_mask,
     RotaryEmbedding,
+    EVO_AA_ORDER,
+    EVO_AA_TO_INDEX,
+    EVO_AA_TOKEN_IDS,
+    EvoBlockModulator,
+    inverse_softplus,
 )
 
 if TYPE_CHECKING:
@@ -74,6 +89,7 @@ __all__ = [
     "OplmPreTrainedModel",
     "OplmBaseModelOutput",
     "OplmMaskedLMOutput",
+    "OplmEvoOutput",
     "OplmModel",
     "OplmForMaskedLM",
     "OplmForSequenceClassification",
@@ -95,6 +111,13 @@ class OplmMaskedLMOutput(MaskedLMOutput):
     """MaskedLMOutput carrying optional post-RoPE ``(q, k)`` pairs for selected layers."""
 
     qk_states: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
+
+
+@dataclass
+class OplmEvoOutput(OplmMaskedLMOutput):
+    """OplmMaskedLMOutput carrying optional CTMC rate predictions from ``EvoCTMCHead``."""
+
+    evo_rates: EvoRateOutputs | None = None
 
 
 _MLM_HEAD_ACTIVATIONS = {"gelu": F.gelu, "silu": F.silu, "relu": F.relu}
@@ -158,10 +181,11 @@ class OplmPreTrainedModel(PreTrainedModel):
         std = self.config.initializer_range
 
         if isinstance(module, nn.Linear):
+            init_bias = float(getattr(module, "_init_bias", 0.0))
             if getattr(module, "_init_zero", False):
                 nn.init.zeros_(module.weight)
                 if module.bias is not None:
-                    nn.init.zeros_(module.bias)
+                    nn.init.constant_(module.bias, init_bias)
                 return
             if getattr(module, "_is_readout", False):
                 # μP readout: width-independent init, no 1/sqrt(m_W) factor.
@@ -176,7 +200,7 @@ class OplmPreTrainedModel(PreTrainedModel):
                 module.weight, mean=0.0, std=module_std, a=-2 * module_std, b=2 * module_std
             )
             if module.bias is not None:
-                nn.init.zeros_(module.bias)
+                nn.init.constant_(module.bias, init_bias)
         elif isinstance(module, nn.Embedding):
             nn.init.trunc_normal_(module.weight, mean=0.0, std=std, a=-2 * std, b=2 * std)
             # HF convention: do NOT zero the <pad> row.
@@ -192,6 +216,28 @@ class OplmPreTrainedModel(PreTrainedModel):
                 nn.init.zeros_(module.bias)  # ty: ignore[invalid-argument-type]
         elif isinstance(module, LoopInputInjector):
             module.reset_parameters()
+        elif isinstance(module, EvoConditioner):
+            for param in (module.null_sub_embed, module.null_indel_embed):
+                if not getattr(param, "_is_hf_initialized", False):
+                    nn.init.normal_(param, mean=0.0, std=std)
+        elif isinstance(module, OplmStack):
+            if module.evo_lock_embed is not None and not getattr(
+                module.evo_lock_embed, "_is_hf_initialized", False
+            ):
+                nn.init.zeros_(module.evo_lock_embed)
+        elif isinstance(module, EvoCTMCHead):
+            if not module._aa_token_ids.is_meta:
+                with torch.no_grad():
+                    device = module._aa_token_ids.device
+                    module._aa_token_ids.copy_(
+                        torch.tensor(module.aa_token_ids, dtype=torch.long, device=device)
+                    )
+                    token_to_aa = torch.full(
+                        (module._token_to_aa_idx.numel(),), -1, dtype=torch.long, device=device
+                    )
+                    for idx, tid in enumerate(module.aa_token_ids):
+                        token_to_aa[tid] = idx
+                    module._token_to_aa_idx.copy_(token_to_aa)
         elif isinstance(module, nn.ParameterList):
             init_const = getattr(module, "_init_const", None)
             if init_const is not None:
@@ -376,6 +422,12 @@ class OplmModel(OplmPreTrainedModel, EsmcCompatMixin):
         return_qk_layers: tuple[int, ...] | None = None,
         return_hidden_layers: tuple[int, ...] | None = None,
         cu_seqlens: torch.Tensor | None = None,
+        evo_time: torch.Tensor | None = None,
+        sub_budget: torch.Tensor | None = None,
+        has_sub_budget: torch.Tensor | None = None,
+        indel_budget: torch.Tensor | None = None,
+        has_indel_budget: torch.Tensor | None = None,
+        locked_mask: torch.Tensor | None = None,
     ) -> BaseModelOutput | tuple:
         output_attentions = (
             output_attentions if output_attentions is not None else self.config.output_attentions
@@ -397,6 +449,12 @@ class OplmModel(OplmPreTrainedModel, EsmcCompatMixin):
             return_qk_layers=return_qk_layers,
             return_hidden_layers=return_hidden_layers,
             cu_seqlens=cu_seqlens,
+            evo_time=evo_time,
+            sub_budget=sub_budget,
+            has_sub_budget=has_sub_budget,
+            indel_budget=indel_budget,
+            has_indel_budget=has_indel_budget,
+            locked_mask=locked_mask,
         )
         if return_qk_layers is not None:
             last_hidden, hidden_states, attentions, qk_states = backbone_out
@@ -458,6 +516,7 @@ class OplmForMaskedLM(OplmPreTrainedModel, EsmcCompatMixin):
         super().__init__(config)
         self.oplm = OplmModel(config)
         self.lm_head = OplmMLMHead(config)
+        self.evo_head: EvoCTMCHead | None = EvoCTMCHead(config) if config.evo_enabled else None
         self.tokenizer = None
         self.post_init()
 
@@ -486,10 +545,28 @@ class OplmForMaskedLM(OplmPreTrainedModel, EsmcCompatMixin):
         return_qk_layers: tuple[int, ...] | None = None,
         return_hidden_layers: tuple[int, ...] | None = None,
         cu_seqlens: torch.Tensor | None = None,
+        evo_time: torch.Tensor | None = None,
+        sub_budget: torch.Tensor | None = None,
+        has_sub_budget: torch.Tensor | None = None,
+        indel_budget: torch.Tensor | None = None,
+        has_indel_budget: torch.Tensor | None = None,
+        locked_mask: torch.Tensor | None = None,
+        return_evo_rates: bool = False,
     ) -> MaskedLMOutput | tuple:
         # segment_ids: (B, T) for a packed batch (several sequences per row): 1..n per
         # sequence, 0 at pads. Each sequence then sees only itself, as if it had its own row.
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+
+        want_evo_rates = evo_time is not None or return_evo_rates
+        if want_evo_rates:
+            if self.evo_head is None:
+                raise ValueError(
+                    "evo_time and return_evo_rates require evo_enabled=True on OplmConfig."
+                )
+            if input_ids is None:
+                raise ValueError(
+                    "evo_time and return_evo_rates require input_ids for self-substitution masking."
+                )
 
         outputs = self.oplm(
             input_ids=input_ids,
@@ -502,6 +579,12 @@ class OplmForMaskedLM(OplmPreTrainedModel, EsmcCompatMixin):
             return_qk_layers=return_qk_layers,
             return_hidden_layers=return_hidden_layers,
             cu_seqlens=cu_seqlens,
+            evo_time=evo_time,
+            sub_budget=sub_budget,
+            has_sub_budget=has_sub_budget,
+            indel_budget=indel_budget,
+            has_indel_budget=has_indel_budget,
+            locked_mask=locked_mask,
         )
         logits = self.lm_head(outputs.last_hidden_state).float()
 
@@ -511,6 +594,24 @@ class OplmForMaskedLM(OplmPreTrainedModel, EsmcCompatMixin):
                 logits.view(-1, self.config.vocab_size),
                 labels.view(-1),
                 ignore_index=-100,
+            )
+
+        if want_evo_rates:
+            assert self.evo_head is not None
+            assert input_ids is not None
+            evo_rates = self.evo_head(outputs.last_hidden_state, logits, input_ids)
+            qk_states = getattr(outputs, "qk_states", None)
+            if not return_dict:
+                output = (logits, outputs.hidden_states, outputs.attentions, qk_states, evo_rates)
+                output = tuple(v for v in output if v is not None)
+                return ((loss,) + output) if loss is not None else output
+            return OplmEvoOutput(
+                loss=loss,  # ty: ignore[invalid-argument-type]
+                logits=logits,
+                hidden_states=outputs.hidden_states,
+                attentions=outputs.attentions,
+                qk_states=qk_states,
+                evo_rates=evo_rates,
             )
 
         if return_qk_layers is not None:
