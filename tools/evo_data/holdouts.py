@@ -33,7 +33,7 @@ from tools.evo_data.schemas import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 AA3_TO_1: dict[str, str] = {
     "ALA": "A",
@@ -119,31 +119,42 @@ def _count_fasta_records(path: Path) -> int:
     return count
 
 
-def parse_pdb_seqres(text: str) -> str:
-    """Parse protein sequence from PDB ``SEQRES`` records, falling back to ``ATOM`` C-alpha."""
-    seq_3: list[str] = []
+def parse_pdb_seqres_chains(text: str) -> list[tuple[str, str]]:
+    """Parse protein chains separately from PDB ``SEQRES`` records, or ``ATOM`` C-alpha."""
+    has_seqres = False
+    seqres_chains: dict[str, list[str]] = {}
     for line in text.splitlines():
         if line.startswith("SEQRES"):
-            seq_3.extend(line[19:].split())
-    if seq_3:
-        return "".join(AA3_TO_1.get(res, "X") for res in seq_3)
+            has_seqres = True
+            chain_id = line[11].strip() if len(line) > 11 else ""
+            seqres_chains.setdefault(chain_id or "0", []).extend(line[19:].split())
+    if has_seqres:
+        return [
+            (cid, "".join(AA3_TO_1.get(res, "X") for res in residues))
+            for cid, residues in seqres_chains.items()
+            if any(res in AA3_TO_1 for res in residues)
+        ]
 
     seen_res: set[tuple[str, str]] = set()
-    ca_seq: list[str] = []
+    atom_chains: dict[str, list[str]] = {}
     for line in text.splitlines():
         if not line.startswith("ATOM  ") or len(line) < 27:
             continue
         if line[12:16].strip() != "CA":
             continue
-        chain_id = line[21]
+        chain_id = line[21].strip() or "0"
         res_seq = line[22:27]
         key = (chain_id, res_seq)
         if key in seen_res:
             continue
         seen_res.add(key)
         res_name = line[17:20].strip()
-        ca_seq.append(AA3_TO_1.get(res_name, "X"))
-    return "".join(ca_seq)
+        atom_chains.setdefault(chain_id, []).append(res_name)
+    return [
+        (cid, "".join(AA3_TO_1.get(res, "X") for res in residues))
+        for cid, residues in atom_chains.items()
+        if any(res in AA3_TO_1 for res in residues)
+    ]
 
 
 def _clean_cif_one_letter(raw: str) -> str:
@@ -151,85 +162,196 @@ def _clean_cif_one_letter(raw: str) -> str:
     return "".join(ch for ch in cleaned.upper() if ch.isalpha())
 
 
-def parse_mmcif_seq(text: str) -> str:
-    """Parse canonical one-letter sequence from mmCIF ``_entity_poly`` or ``_entity_poly_seq``."""
+def _iter_cif_tokens(text: str) -> Iterator[tuple[str, bool]]:
+    """Yield ``(token, is_bare)`` pairs from mmCIF/STAR text.
+
+    ``is_bare`` is True only for unquoted, non-multiline tokens so quoted values or
+    ``;``-delimited multiline strings are never mistaken for CIF keywords or tags.
+    """
     lines = text.splitlines()
     n = len(lines)
     i = 0
-    target_tags = (
-        "_entity_poly.pdbx_seq_one_letter_code_can",
-        "_entity_poly.pdbx_seq_one_letter_code",
-    )
-
-    # Single-value tag outside a loop
-    for tag in target_tags:
-        i = 0
-        while i < n:
-            stripped = lines[i].strip()
-            if stripped == tag:
-                i += 1
-                while i < n and not lines[i].strip():
-                    i += 1
-                if i < n and lines[i].startswith(";"):
-                    chunks = [lines[i][1:]]
-                    i += 1
-                    while i < n and not lines[i].startswith(";"):
-                        chunks.append(lines[i])
-                        i += 1
-                    seq = _clean_cif_one_letter("".join(chunks))
-                    if seq:
-                        return seq
-                elif i < n:
-                    val = lines[i].strip().strip("'\"")
-                    if val not in ("?", "."):
-                        seq = _clean_cif_one_letter(val)
-                        if seq:
-                            return seq
-                break
-            if stripped.startswith(tag + " "):
-                val = stripped[len(tag) :].strip().strip("'\"")
-                if val not in ("?", "."):
-                    seq = _clean_cif_one_letter(val)
-                    if seq:
-                        return seq
-                break
-            i += 1
-
-    # Fallback: loop_ over _entity_poly_seq.mon_id
-    i = 0
     while i < n:
-        if lines[i].strip() == "loop_":
+        line = lines[i]
+        if line.startswith(";"):
+            chunks = [line[1:]]
             i += 1
-            headers: list[str] = []
-            while i < n and lines[i].strip().startswith("_"):
-                headers.append(lines[i].strip())
+            while i < n and not lines[i].startswith(";"):
+                chunks.append(lines[i])
                 i += 1
-            if "_entity_poly_seq.mon_id" in headers:
-                mon_idx = headers.index("_entity_poly_seq.mon_id")
-                seq_3: list[str] = []
-                while i < n:
-                    s = lines[i].strip()
-                    if not s or s.startswith(("#", "loop_", "_")):
-                        break
-                    parts = s.split()
-                    if len(parts) > mon_idx:
-                        seq_3.append(parts[mon_idx])
-                    i += 1
-                if seq_3:
-                    return "".join(AA3_TO_1.get(res, "X") for res in seq_3)
+            if i < n:
+                i += 1
+            yield "\n".join(chunks), False
+            continue
+
+        j = 0
+        m = len(line)
+        while j < m:
+            ch = line[j]
+            if ch.isspace():
+                j += 1
                 continue
+            if ch == "#":
+                break
+            if ch in ("'", '"'):
+                quote = ch
+                j += 1
+                start = j
+                while j < m:
+                    if line[j] == quote and (j + 1 == m or line[j + 1].isspace()):
+                        break
+                    j += 1
+                yield line[start:j], False
+                if j < m:
+                    j += 1
+            else:
+                start = j
+                while j < m and not line[j].isspace():
+                    j += 1
+                yield line[start:j], True
         i += 1
 
-    return ""
+
+def _is_cif_delimiter(tok: str, is_bare: bool) -> bool:
+    if not is_bare:
+        return False
+    lower = tok.lower()
+    return (
+        lower == "loop_"
+        or tok.startswith("_")
+        or lower.startswith(("data_", "save_", "stop_", "global_"))
+    )
 
 
-def _parse_structure_text(filename: str, text: str) -> str:
+def parse_mmcif_chains(text: str) -> list[tuple[str, str]]:
+    """Parse protein entity chains from mmCIF ``_entity_poly`` or ``_entity_poly_seq``."""
+    tokens = list(_iter_cif_tokens(text))
+    n = len(tokens)
+    i = 0
+
+    poly_chains: list[tuple[str, str]] = []
+    poly_seq_entities: dict[str, list[str]] = {}
+    seen_poly_seq_pos: set[tuple[str, str]] = set()
+    single_tags: dict[str, str] = {}
+
+    can_tag = "_entity_poly.pdbx_seq_one_letter_code_can"
+    raw_tag = "_entity_poly.pdbx_seq_one_letter_code"
+
+    while i < n:
+        tok, is_bare = tokens[i]
+        if is_bare and tok.lower() == "loop_":
+            i += 1
+            headers: list[str] = []
+            while i < n and tokens[i][1] and tokens[i][0].startswith("_"):
+                headers.append(tokens[i][0])
+                i += 1
+            values: list[str] = []
+            while i < n and not _is_cif_delimiter(tokens[i][0], tokens[i][1]):
+                values.append(tokens[i][0])
+                i += 1
+
+            ncols = len(headers)
+            if ncols > 0 and (can_tag in headers or raw_tag in headers):
+                can_idx = headers.index(can_tag) if can_tag in headers else None
+                raw_idx = headers.index(raw_tag) if raw_tag in headers else None
+                type_idx = (
+                    headers.index("_entity_poly.type") if "_entity_poly.type" in headers else None
+                )
+                ent_idx = (
+                    headers.index("_entity_poly.entity_id")
+                    if "_entity_poly.entity_id" in headers
+                    else None
+                )
+                strand_idx = (
+                    headers.index("_entity_poly.pdbx_strand_id")
+                    if "_entity_poly.pdbx_strand_id" in headers
+                    else None
+                )
+                for row_start in range(0, len(values) - ncols + 1, ncols):
+                    row = values[row_start : row_start + ncols]
+                    if type_idx is not None and not row[type_idx].lower().startswith("polypeptide"):
+                        continue
+                    raw_seq = ""
+                    if can_idx is not None and row[can_idx] not in ("?", "."):
+                        raw_seq = row[can_idx]
+                    elif raw_idx is not None and row[raw_idx] not in ("?", "."):
+                        raw_seq = row[raw_idx]
+                    seq = _clean_cif_one_letter(raw_seq)
+                    if not seq:
+                        continue
+                    cid = ""
+                    if ent_idx is not None and row[ent_idx] not in ("?", "."):
+                        cid = row[ent_idx]
+                    elif strand_idx is not None and row[strand_idx] not in ("?", "."):
+                        cid = row[strand_idx]
+                    else:
+                        cid = str(len(poly_chains))
+                    poly_chains.append((cid, seq))
+            elif ncols > 0 and "_entity_poly_seq.mon_id" in headers:
+                mon_idx = headers.index("_entity_poly_seq.mon_id")
+                ent_idx = (
+                    headers.index("_entity_poly_seq.entity_id")
+                    if "_entity_poly_seq.entity_id" in headers
+                    else None
+                )
+                num_idx = (
+                    headers.index("_entity_poly_seq.num")
+                    if "_entity_poly_seq.num" in headers
+                    else None
+                )
+                for row_start in range(0, len(values) - ncols + 1, ncols):
+                    row = values[row_start : row_start + ncols]
+                    eid = row[ent_idx] if ent_idx is not None else "1"
+                    if num_idx is not None:
+                        pos_key = (eid, row[num_idx])
+                        if pos_key in seen_poly_seq_pos:
+                            continue
+                        seen_poly_seq_pos.add(pos_key)
+                    poly_seq_entities.setdefault(eid, []).append(row[mon_idx])
+            continue
+
+        if (
+            is_bare
+            and tok.startswith("_")
+            and i + 1 < n
+            and not _is_cif_delimiter(tokens[i + 1][0], tokens[i + 1][1])
+        ):
+            single_tags[tok] = tokens[i + 1][0]
+            i += 2
+            continue
+        i += 1
+
+    if poly_chains:
+        return poly_chains
+
+    if can_tag in single_tags or raw_tag in single_tags:
+        poly_type = single_tags.get("_entity_poly.type")
+        if poly_type is None or poly_type.lower().startswith("polypeptide"):
+            raw_seq = single_tags.get(can_tag, "")
+            if raw_seq in ("", "?", "."):
+                raw_seq = single_tags.get(raw_tag, "")
+            if raw_seq not in ("", "?", "."):
+                seq = _clean_cif_one_letter(raw_seq)
+                if seq:
+                    eid = single_tags.get("_entity_poly.entity_id", "1")
+                    if eid in ("?", "."):
+                        eid = single_tags.get("_entity_poly.pdbx_strand_id", "1")
+                    return [(eid, seq)]
+
+    return [
+        (eid, "".join(AA3_TO_1.get(res, "X") for res in mons))
+        for eid, mons in poly_seq_entities.items()
+        if any(res in AA3_TO_1 for res in mons)
+    ]
+
+
+def _parse_structure_chains(filename: str, text: str) -> list[tuple[str, str]]:
     lower = filename.lower()
     if lower.endswith(".pdb"):
-        return parse_pdb_seqres(text)
+        return parse_pdb_seqres_chains(text)
     if lower.endswith((".cif", ".mmcif")):
-        return parse_mmcif_seq(text)
-    return ""
+        return parse_mmcif_chains(text)
+    return []
 
 
 def run_mmseqs_screen(
@@ -400,9 +522,11 @@ def extract_trrosetta_test_fastas(
 
     n_exemplars = _write_fasta_records(exemplars_fa, exemplar_records)
 
-    if not unique_leaves or mmseqs_bin is None:
+    linclust_used = bool(unique_leaves and mmseqs_bin is not None)
+    if not linclust_used:
         n_leaves95 = _write_fasta_records(leaves95_fa, unique_leaves)
     else:
+        assert mmseqs_bin is not None
         work_dir = Path(tempfile.mkdtemp(prefix="trrosetta_linclust_", dir=out_dir))
         try:
             raw_fa = work_dir / "leaves_unique.fa"
@@ -435,12 +559,13 @@ def extract_trrosetta_test_fastas(
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 
-    stats = {
+    stats: dict[str, int] = {
         "a3m_files": len(a3m_paths),
         "exemplars": n_exemplars,
         "leaves_raw": leaves_raw,
         "leaves_unique": len(unique_leaves),
         "leaves_95": n_leaves95,
+        "linclust_used": linclust_used,
     }
     return exemplars_fa, leaves95_fa, stats
 
@@ -449,13 +574,16 @@ def _iter_structure_split_records(struct_eval_dir: Path, split: str) -> Iterable
     split_dir = struct_eval_dir / split
     if split_dir.is_dir():
         files = sorted(
-            p for p in split_dir.iterdir() if p.is_file() and p.suffix.lower() in _STRUCTURE_EXTS
+            p for p in split_dir.rglob("*") if p.is_file() and p.suffix.lower() in _STRUCTURE_EXTS
         )
         if files:
             for p in files:
-                seq = _parse_structure_text(p.name, p.read_text(encoding="utf-8", errors="replace"))
-                if seq:
-                    yield f"{split}__{p.stem}", seq
+                rel_stem = "_".join(p.relative_to(split_dir).with_suffix("").parts)
+                chains = _parse_structure_chains(
+                    p.name, p.read_text(encoding="utf-8", errors="replace")
+                )
+                for cid, seq in chains:
+                    yield f"{split}__{rel_stem}__{cid}", seq
             return
 
     tgz_path = struct_eval_dir / f"{split}.tar.gz"
@@ -470,9 +598,10 @@ def _iter_structure_split_records(struct_eval_dir: Path, split: str) -> Iterable
                 if fh is None:
                     continue
                 text = fh.read().decode("utf-8", errors="replace")
-                seq = _parse_structure_text(member.name, text)
-                if seq:
-                    yield f"{split}__{Path(member.name).stem}", seq
+                chains = _parse_structure_chains(member.name, text)
+                stem = Path(member.name).stem
+                for cid, seq in chains:
+                    yield f"{split}__{stem}__{cid}", seq
 
 
 def extract_structure_and_uniref_fastas(
@@ -494,6 +623,11 @@ def extract_structure_and_uniref_fastas(
     Returns:
         Tuple ``(bit1_struct_fa, bit2_uniref_fa, counts)``.
     """
+    if not struct_eval_dir.is_dir():
+        raise FileNotFoundError(f"struct-eval-dir not found: {struct_eval_dir}")
+    if not uniref_root.is_dir():
+        raise FileNotFoundError(f"uniref-eval-dir not found: {uniref_root}")
+
     out_dir.mkdir(parents=True, exist_ok=True)
     bit1_fa = out_dir / "bit1_struct.fa"
     bit2_fa = out_dir / "bit2_uniref.fa"
@@ -505,6 +639,8 @@ def extract_structure_and_uniref_fastas(
         counts[split] = len(split_recs)
         bit1_records.extend(split_recs)
     counts["bit1_total"] = _write_fasta_records(bit1_fa, bit1_records)
+    if counts["bit1_total"] == 0:
+        raise ValueError(f"No structure sequences extracted from {struct_eval_dir}")
 
     bit2_records: list[tuple[str, str]] = []
     for split in ("eval", "test"):
@@ -523,6 +659,8 @@ def extract_structure_and_uniref_fastas(
                 n_split += 1
         counts[f"uniref_{split}"] = n_split
     counts["bit2_total"] = _write_fasta_records(bit2_fa, bit2_records)
+    if counts["bit2_total"] == 0:
+        raise ValueError(f"No UniRef eval/test sequences extracted from {uniref_root}")
 
     return bit1_fa, bit2_fa, counts
 
@@ -561,31 +699,31 @@ def select_bit3_valtest(
         raise ValueError(f"n_val and n_test must be non-negative, got ({n_val}, {n_test})")
 
     seen_ids: set[str] = set()
-    dedup_rows: list[tuple[str, str, int]] = []
-    for seq_id, seq, n_members in clean_rows:
-        if seq_id not in seen_ids:
-            seen_ids.add(seq_id)
-            dedup_rows.append((seq_id, seq, n_members))
+    strata: list[list[tuple[str, int]]] = [[] for _ in range(9)]
+    unique_count = 0
+    for idx, (seq_id, seq, n_members) in enumerate(clean_rows):
+        if seq_id in seen_ids:
+            continue
+        seen_ids.add(seq_id)
+        unique_count += 1
+        strata[_stratum_index(len(seq), n_members)].append((seq_id, idx))
+    seen_ids.clear()
 
     total_needed = n_val + n_test
-    if total_needed > len(dedup_rows):
+    if total_needed > unique_count:
         raise ValueError(
             f"Requested n_val + n_test ({total_needed}) exceeds available clean_rows "
-            f"({len(dedup_rows)})"
+            f"({unique_count})"
         )
     if total_needed == 0:
         return [], []
 
     rng = random.Random(seed)
-    strata: list[list[tuple[str, str]]] = [[] for _ in range(9)]
-    for seq_id, seq, n_members in dedup_rows:
-        strata[_stratum_index(len(seq), n_members)].append((seq_id, seq))
-
     for bucket in strata:
         bucket.sort(key=lambda item: item[0])
         rng.shuffle(bucket)
 
-    picked_by_stratum: list[list[tuple[str, str]]] = [[] for _ in range(9)]
+    picked_by_stratum: list[list[tuple[str, int]]] = [[] for _ in range(9)]
     cursors = [0] * 9
     total_picked = 0
     while total_picked < total_needed:
@@ -600,18 +738,20 @@ def select_bit3_valtest(
                     break
         if not made_progress:
             break
+    strata.clear()
 
     ordered = [item for bucket in picked_by_stratum for item in bucket]
     val: list[tuple[str, str]] = []
     test: list[tuple[str, str]] = []
     val_assigned = 0
-    for idx, item in enumerate(ordered):
-        target_val = ((idx + 1) * n_val) // total_needed
+    for pos, (seq_id, row_idx) in enumerate(ordered):
+        target_val = ((pos + 1) * n_val) // total_needed
+        pair = (seq_id, clean_rows[row_idx][1])
         if val_assigned < target_val:
-            val.append(item)
+            val.append(pair)
             val_assigned += 1
         else:
-            test.append(item)
+            test.append(pair)
 
     rng.shuffle(val)
     rng.shuffle(test)
@@ -675,7 +815,7 @@ def write_shuffled_manifest(
         raise ValueError(f"num_shards must be >= 1, got {num_shards}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    buckets: list[list[tuple[bytes, str, str, int]]] = [[] for _ in range(num_shards)]
+    buckets: list[list[tuple[bytes, int]]] = [[] for _ in range(num_shards)]
 
     flagged_rows = 0
     bit_counts = {
@@ -685,11 +825,11 @@ def write_shuffled_manifest(
         "bit3_evo_valtest": 0,
     }
 
-    for seq_id, seq, flags in rows:
+    for idx, (seq_id, _seq, flags) in enumerate(rows):
         if flags < 0 or flags > 0xFFFF:
             raise ValueError(f"holdout_flags must fit in uint16 [0, 65535], got {flags}")
         bucket, digest = shard_bucket(seq_id, num_shards, seed=seed)
-        buckets[bucket].append((digest, seq_id, seq, flags))
+        buckets[bucket].append((digest, idx))
         if flags:
             flagged_rows += 1
             if flags & BIT_TRROSETTA:
@@ -703,14 +843,14 @@ def write_shuffled_manifest(
 
     shard_counts: list[int] = []
     for bucket_idx in range(num_shards):
-        bucket_rows = buckets[bucket_idx]
-        bucket_rows.sort(key=lambda r: (r[0], r[1]))
+        bucket_refs = buckets[bucket_idx]
+        bucket_refs.sort(key=lambda r: (r[0], rows[r[1]][0]))
 
         table = pa.table(
             {
-                "sequence_id": pa.array([r[1] for r in bucket_rows], type=pa.string()),
-                "sequence": pa.array([r[2] for r in bucket_rows], type=pa.string()),
-                "holdout_flags": pa.array([r[3] for r in bucket_rows], type=pa.uint16()),
+                "sequence_id": pa.array([rows[r[1]][0] for r in bucket_refs], type=pa.string()),
+                "sequence": pa.array([rows[r[1]][1] for r in bucket_refs], type=pa.string()),
+                "holdout_flags": pa.array([rows[r[1]][2] for r in bucket_refs], type=pa.uint16()),
             },
             schema=MANIFEST_SCHEMA,
         )
@@ -729,7 +869,7 @@ def write_shuffled_manifest(
             tmp_path.unlink(missing_ok=True)
             raise
 
-        shard_counts.append(len(bucket_rows))
+        shard_counts.append(len(bucket_refs))
         buckets[bucket_idx].clear()
 
     total_rows = len(rows)
@@ -852,6 +992,25 @@ def main(argv: list[str] | None = None) -> None:
     args = _build_arg_parser().parse_args(argv)
     if not args.trrosetta_test_dir.is_dir():
         raise FileNotFoundError(f"trrosetta-test-dir not found: {args.trrosetta_test_dir}")
+    if not args.struct_eval_dir.is_dir():
+        raise FileNotFoundError(f"struct-eval-dir not found: {args.struct_eval_dir}")
+    if not args.uniref_eval_dir.is_dir():
+        raise FileNotFoundError(f"uniref-eval-dir not found: {args.uniref_eval_dir}")
+
+    if args.mode == "freeze-and-manifest":
+        if not args.mmseqs_bin.is_file():
+            raise FileNotFoundError(f"mmseqs binary not found: {args.mmseqs_bin}")
+        if not args.uniref_train_dir.is_dir():
+            raise FileNotFoundError(f"uniref-train-dir not found: {args.uniref_train_dir}")
+        mmseqs_for_linclust: Path | None = args.mmseqs_bin
+    elif args.mmseqs_bin.is_file():
+        mmseqs_for_linclust = args.mmseqs_bin
+    else:
+        _log(
+            f"WARN: mmseqs binary not found at {args.mmseqs_bin}; falling back to "
+            "exact-sequence deduplication for bit0_leaves95.fa"
+        )
+        mmseqs_for_linclust = None
 
     holdouts_dir = args.out_dir / "holdouts"
     holdouts_dir.mkdir(parents=True, exist_ok=True)
@@ -862,7 +1021,6 @@ def main(argv: list[str] | None = None) -> None:
             *args.trrosetta_test_dir.rglob("*.a3m.gz"),
         }
     )
-    mmseqs_for_linclust = args.mmseqs_bin if args.mmseqs_bin.is_file() else None
     _log(f"Extracting Bit 0 TrRosetta test FASTAs from {len(a3m_paths)} A3M files...")
     bit0_ex_fa, bit0_lf_fa, bit0_stats = extract_trrosetta_test_fastas(
         a3m_paths,
@@ -892,9 +1050,6 @@ def main(argv: list[str] | None = None) -> None:
         )
         _log("Step 0a freeze-only complete.")
         return
-
-    if not args.mmseqs_bin.is_file():
-        raise FileNotFoundError(f"mmseqs binary not found: {args.mmseqs_bin}")
 
     _log(f"Loading UniRef50 train representatives from {args.uniref_train_dir}...")
     candidates, load_stats = _load_uniref_train_candidates(args.uniref_train_dir)
@@ -965,6 +1120,7 @@ def main(argv: list[str] | None = None) -> None:
             n_test=args.n_test,
             seed=args.seed,
         )
+        del clean_for_bit3
         bit3_val_fa = holdouts_dir / "bit3_evo_val.fa"
         bit3_test_fa = holdouts_dir / "bit3_evo_test.fa"
         _write_fasta_records(bit3_val_fa, val_rows)
@@ -974,6 +1130,7 @@ def main(argv: list[str] | None = None) -> None:
             "val": [seq_id for seq_id, _ in val_rows],
             "test": [seq_id for seq_id, _ in test_rows],
         }
+        del val_rows, test_rows
         _atomic_write_text(
             holdouts_dir / "bit3_split.json",
             json.dumps(bit3_split, indent=2) + "\n",
@@ -1003,28 +1160,6 @@ def main(argv: list[str] | None = None) -> None:
         reserved_bit3 = set(bit3_split["val"]) | set(bit3_split["test"])
         bit3_hits = bit3_val_hits | bit3_test_hits | reserved_bit3
 
-        flags = accumulate_holdout_flags(
-            [row[0] for row in candidates],
-            {
-                BIT_TRROSETTA: bit0_hits,
-                BIT_STRUCTURE: bit1_hits,
-                BIT_UNIREF_EVAL: bit2_hits,
-                BIT_EVO_VALTEST: bit3_hits,
-            },
-        )
-        manifest_rows = [
-            (seq_id, seq, flag) for (seq_id, seq, _), flag in zip(candidates, flags, strict=True)
-        ]
-
-        manifest_dir = args.out_dir / ".work" / "manifest"
-        _log(f"Writing {len(manifest_rows):,} rows to {args.num_shards} shuffled shards...")
-        manifest_summary = write_shuffled_manifest(
-            manifest_rows,
-            manifest_dir,
-            num_shards=args.num_shards,
-            seed=args.seed,
-        )
-
         summary["screen_hits"] = {
             "bit0_exemplars": len(bit0_ex_hits),
             "bit0_leaves95": len(bit0_lf_hits),
@@ -1036,6 +1171,45 @@ def main(argv: list[str] | None = None) -> None:
             "bit3_reserved": len(reserved_bit3),
             "bit3_union": len(bit3_hits),
         }
+
+        flags = accumulate_holdout_flags(
+            [row[0] for row in candidates],
+            {
+                BIT_TRROSETTA: bit0_hits,
+                BIT_STRUCTURE: bit1_hits,
+                BIT_UNIREF_EVAL: bit2_hits,
+                BIT_EVO_VALTEST: bit3_hits,
+            },
+        )
+        del (
+            bit0_ex_hits,
+            bit0_lf_hits,
+            bit0_hits,
+            bit1_hits,
+            bit2_hits,
+            bit3_val_hits,
+            bit3_test_hits,
+            bit3_hits,
+            reserved_bit3,
+            pre_flagged,
+        )
+
+        manifest_rows = [
+            (seq_id, seq, flag) for (seq_id, seq, _), flag in zip(candidates, flags, strict=True)
+        ]
+        candidates.clear()
+        del candidates, flags
+
+        manifest_dir = args.out_dir / ".work" / "manifest"
+        _log(f"Writing {len(manifest_rows):,} rows to {args.num_shards} shuffled shards...")
+        manifest_summary = write_shuffled_manifest(
+            manifest_rows,
+            manifest_dir,
+            num_shards=args.num_shards,
+            seed=args.seed,
+        )
+        del manifest_rows
+
         summary["manifest_summary"] = manifest_summary
         _atomic_write_text(
             holdouts_dir / "holdout_summary.json",
