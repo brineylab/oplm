@@ -645,10 +645,42 @@ def extract_structure_and_uniref_fastas(
 
     counts: dict[str, int] = {}
     bit1_records: list[tuple[str, str]] = []
-    for split in ("casp15_16", "cameo", "pdb40"):
-        split_recs = list(_iter_structure_split_records(struct_eval_dir, split))
-        counts[split] = len(split_recs)
-        bit1_records.extend(split_recs)
+    manifest_pq = struct_eval_dir / "manifest.parquet"
+    if manifest_pq.is_file():
+        tbl = pq.read_table(manifest_pq)
+        cols = set(tbl.column_names)
+        if "sequence" not in cols:
+            raise ValueError(f"{manifest_pq} is missing required 'sequence' column")
+        set_col = tbl["set"].to_pylist() if "set" in cols else ["struct"] * tbl.num_rows
+        name_col = tbl["name"].to_pylist() if "name" in cols else [None] * tbl.num_rows
+        seq_col = tbl["sequence"].to_pylist()
+        seen_seqs: set[str] = set()
+        for idx, (split_val, name_val, raw_seq) in enumerate(
+            zip(set_col, name_col, seq_col, strict=True)
+        ):
+            if raw_seq is None:
+                continue
+            seq = str(raw_seq).strip().rstrip("*").upper()
+            if not seq:
+                continue
+            split_key = str(split_val) if split_val is not None else "struct"
+            counts[split_key] = counts.get(split_key, 0) + 1
+            if seq in seen_seqs:
+                continue
+            seen_seqs.add(seq)
+            rec_name = str(name_val).strip() if name_val else f"{idx}"
+            bit1_records.append((f"{split_key}__{rec_name}", seq))
+    else:
+        seen_seqs = set()
+        for split in ("casp15_16", "cameo", "cameo_256", "pdb40", "pdb40_2048", "pdb40_256"):
+            split_recs = list(_iter_structure_split_records(struct_eval_dir, split))
+            if split in ("casp15_16", "cameo", "pdb40") or split_recs:
+                counts[split] = len(split_recs)
+            for rec_id, seq in split_recs:
+                if seq in seen_seqs:
+                    continue
+                seen_seqs.add(seq)
+                bit1_records.append((rec_id, seq))
     counts["bit1_total"] = _write_fasta_records(bit1_fa, bit1_records)
     if counts["bit1_total"] == 0:
         raise ValueError(f"No structure sequences extracted from {struct_eval_dir}")
@@ -1134,8 +1166,10 @@ def main(argv: list[str] | None = None) -> None:
         del clean_for_bit3
         bit3_val_fa = holdouts_dir / "bit3_evo_val.fa"
         bit3_test_fa = holdouts_dir / "bit3_evo_test.fa"
+        bit3_all_fa = tmp_root / "bit3_evo_all.fa"
         _write_fasta_records(bit3_val_fa, val_rows)
         _write_fasta_records(bit3_test_fa, test_rows)
+        _write_fasta_records(bit3_all_fa, [*val_rows, *test_rows])
 
         bit3_split = {
             "val": [seq_id for seq_id, _ in val_rows],
@@ -1147,21 +1181,11 @@ def main(argv: list[str] | None = None) -> None:
             json.dumps(bit3_split, indent=2) + "\n",
         )
 
-        _log("Screening candidates against Bit 3 (evo val/test)...")
-        bit3_val_hits = run_mmseqs_screen(
+        _log("Screening candidates against Bit 3 (evo val+test combined)...")
+        bit3_screen_hits = run_mmseqs_screen(
             args.mmseqs_bin,
             candidates_fa,
-            bit3_val_fa,
-            tmp_root,
-            min_seq_id=0.30,
-            cov=0.50,
-            cov_mode=1,
-            threads=args.threads,
-        )
-        bit3_test_hits = run_mmseqs_screen(
-            args.mmseqs_bin,
-            candidates_fa,
-            bit3_test_fa,
+            bit3_all_fa,
             tmp_root,
             min_seq_id=0.30,
             cov=0.50,
@@ -1169,7 +1193,7 @@ def main(argv: list[str] | None = None) -> None:
             threads=args.threads,
         )
         reserved_bit3 = set(bit3_split["val"]) | set(bit3_split["test"])
-        bit3_hits = bit3_val_hits | bit3_test_hits | reserved_bit3
+        bit3_hits = bit3_screen_hits | reserved_bit3
 
         summary["screen_hits"] = {
             "bit0_exemplars": len(bit0_ex_hits),
@@ -1177,8 +1201,7 @@ def main(argv: list[str] | None = None) -> None:
             "bit0_union": len(bit0_hits),
             "bit1_structure": len(bit1_hits),
             "bit2_uniref_eval": len(bit2_hits),
-            "bit3_val_hits": len(bit3_val_hits),
-            "bit3_test_hits": len(bit3_test_hits),
+            "bit3_screen_hits": len(bit3_screen_hits),
             "bit3_reserved": len(reserved_bit3),
             "bit3_union": len(bit3_hits),
         }
@@ -1198,8 +1221,7 @@ def main(argv: list[str] | None = None) -> None:
             bit0_hits,
             bit1_hits,
             bit2_hits,
-            bit3_val_hits,
-            bit3_test_hits,
+            bit3_screen_hits,
             bit3_hits,
             reserved_bit3,
             pre_flagged,
