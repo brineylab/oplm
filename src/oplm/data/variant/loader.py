@@ -860,6 +860,20 @@ def load_indel_variant_assays(
     else:
         raise FileNotFoundError(f"expected a CSV file or directory of CSVs, got {resolved}")
 
+    # Also check ProteinGym's standard sibling/parent ``reference_files/`` directory
+    # (e.g. ``ProteinGym/DMS/indels`` -> ``ProteinGym/reference_files/DMS_indels.csv``).
+    for candidate_dir in (
+        search_dir.parent / "reference_files",
+        search_dir.parent.parent / "reference_files",
+    ):
+        if not candidate_dir.is_dir():
+            continue
+        for ref_csv in _discover_variant_files(candidate_dir):
+            cols = pa_csv.open_csv(str(ref_csv)).schema.names
+            if _is_reference_csv(ref_csv, cols, score_column=score_column):
+                for key, seq in _read_reference_csv(ref_csv).items():
+                    ref_wildtypes.setdefault(key, seq)
+
     if max_assays is not None:
         assay_files = assay_files[:max_assays]
     if not assay_files:

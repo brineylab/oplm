@@ -1,14 +1,14 @@
-# Stage 1 Arm C3: 3-phase wsd_linear + batch-size ramp during decay (~4.2M -> 8.4M -> 16.8M tok/step)
-# at fixed peak lr=0.002 on alava 170M (~30.2B total tokens).
+# Stage 1 Arm C3: 3-phase wsd_linear + batch-size ramp during decay (4.19M -> 8.39M -> 16.78M tok/step)
+# at fixed peak lr=0.002 on alava 170M (~30.20B total tokens).
 # Defaults to the 10% MLM anchor; override evo.* if B1 or B3 wins.
 
 model:
   hidden_size: 768
   num_hidden_layers: 24
   num_attention_heads: 12
-  norm_strategy: pre
-  max_position_embeddings: 2049
-  packed_attention: varlen
+  norm_strategy: sandwich
+  max_position_embeddings: 2048
+  packed_attention: flex
   residual_gate: none
   mup_enable: true
   mup_base_width: 768
@@ -37,27 +37,31 @@ train:
   weight_decay_to_init: 0.1
   embedding_weight_decay: 0.01
   ema_decay: 0.999
-  # Exact multiples of batch_tokens (65,568 = 32 * 2049):
-  #   4,196,352 (64x) -> 8,392,704 (128x) -> 16,785,408 (256x)
-  # 5,040 steps @ 4.2M (~21.1B tok) + 540 steps @ 8.4M (~4.5B tok) + 270 steps @ 16.8M (~4.5B tok)
-  # = 5,850 steps (~30.2B total tokens).
-  tokens_per_step: 4196352
-  batch_tokens: 65568
+  ddp_bucket_cap_mb: 256
+  gc_collect_every: 500
+  # Exact multiples of batch_tokens (32,768 = 16 * 2048):
+  #   4,194,304 (128x) -> 8,388,608 (256x) -> 16,777,216 (512x)
+  # 5,040 steps @ 4.19M (~21.14B tok) + 540 steps @ 8.39M (~4.53B tok) + 270 steps @ 16.78M (~4.53B tok)
+  # = 5,850 steps (30,198,988,800 total tokens, identical to 7,200 fixed steps).
+  tokens_per_step: 4194304
+  batch_tokens: 32768
   batch_schedule:
-    - {tokens: 21149614080, tokens_per_step: 8392704}
-    - {tokens: 25681674240, tokens_per_step: 16785408}
+    - {tokens: 21139292160, tokens_per_step: 8388608}
+    - {tokens: 25669140480, tokens_per_step: 16777216}
   scheduler: wsd_linear
   max_steps: 5850
   warmup_steps: 360
   stable_steps: 4680
-  eval_every: {steps: 500}
+  eval_every: {steps: 1000}
   save_every: 1000
+  save_total_limit: 2
   keep_every_n_steps: 2000
+  save_final: true
   auto_resume: true
   init_from: null
   parallelism: ddp
   compile: true
-  compile_mode: max-autotune-no-cudagraphs
+  compile_mode: default
   compile_dynamic: false
   wandb_project: oplm-evo
   wandb_run_name: 170m-c3-batch-ramp
@@ -67,46 +71,53 @@ data:
   pack_sequences: true
   train:
     trrosetta_short:
-      path: /mnt/data/oplm-evo-data/pairs/trrosetta/short
+      path: /mnt/data/briney/oplm-data/oplm-evo-data/pairs/trrosetta_peint/short
       fraction: 0.30
     trrosetta_medium:
-      path: /mnt/data/oplm-evo-data/pairs/trrosetta/medium
+      path: /mnt/data/briney/oplm-data/oplm-evo-data/pairs/trrosetta_peint/medium
       fraction: 0.40
     trrosetta_deep:
-      path: /mnt/data/oplm-evo-data/pairs/trrosetta/deep
+      path: /mnt/data/briney/oplm-data/oplm-evo-data/pairs/trrosetta_peint/deep
       fraction: 0.30
   anchor_train:
-    uniref50:
-      path: /mnt/data/briney/oplm-data/uniref50/train
+    uniref:
+      path: /mnt/data/datasets/plm-training-data/uniref/train
       fraction: 1.0
+      sample_members: subcluster
   eval:
     evo_bridge_val:
-      path: /mnt/data/oplm-evo-data/pairs/uniref50_val
+      path: /mnt/data/briney/oplm-data/oplm-evo-data/pairs/uniref50_val
       type: evo_bridge
-      every: {steps: 500, at_start: true}
+      every: {steps: 1000, at_start: true, at_end: true}
       max_pairs: 2000
       batch_size: 32
       ck_num_sequences: 256
       ck_dt_max: 0.05
     proteingym_indels:
-      path: /mnt/data/briney/oplm-eval/proteingym_indels
+      path: /mnt/data/datasets/plm-training-data/ProteinGym/DMS/indels
       type: proteingym_indels
-      every: {steps: 1000, at_start: true}
+      every: {steps: 1000, at_start: true, at_end: true}
       t_vep: 0.05
-      batch_size: 32
+      batch_size: 128
       top_k_fraction: 0.1
     proteingym_subs:
-      path: /mnt/data/briney/oplm-eval/proteingym_substitutions
+      path: /mnt/data/datasets/plm-training-data/ProteinGym/DMS/substitutions
       type: proteingym
-      every: {steps: 1000, at_start: true}
+      every: {steps: 1000, at_start: true, at_end: true}
       scoring: wt_marginals
       mask_batch_size: 64
       top_k_fraction: 0.1
     pdb40:
-      path: /mnt/data/briney/oplm-structure-evals/pdb40_256
+      path: /mnt/data/datasets/plm-training-data/structure-evals/2026-10-12/pdb40_256
       type: structure
-      every: {steps: 1000, at_start: true}
+      coevolution: /mnt/data/briney/oplm-data/hf/oplm-structure-evals/2026-10-12/coevolution
+      every: {steps: 1000, at_start: true, at_end: true}
     cameo:
-      path: /mnt/data/briney/oplm-structure-evals/cameo_256
+      path: /mnt/data/datasets/plm-training-data/structure-evals/2026-10-12/cameo_256
       type: structure
-      every: {steps: 1000, at_start: true}
+      coevolution: /mnt/data/briney/oplm-data/hf/oplm-structure-evals/2026-10-12/coevolution
+      every: {steps: 1000, at_start: true, at_end: true}
+    uniref:
+      path: /mnt/data/datasets/plm-training-data/uniref/eval.parquet
+      type: sequence
+      every: {steps: 1000, at_start: true, at_end: true}

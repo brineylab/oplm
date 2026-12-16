@@ -18,6 +18,8 @@ from oplm.config import (
 )
 from oplm.data.config import parse_anchor_train_configs, parse_eval_configs, parse_train_configs
 from oplm.eval import Evaluator
+from oplm.model import OplmConfig as OplmModelConfig
+from oplm.training.initialization import validate_initialization_config
 
 REPO = Path(__file__).resolve().parents[2]
 EVO_CONFIG_DIR = REPO / "configs" / "evo"
@@ -39,7 +41,7 @@ def test_expected_evo_configs_exist() -> None:
 
 
 @pytest.mark.parametrize("cfg_name", EXPECTED_EVO_CONFIGS)
-def test_evo_configs_load_and_validate(cfg_name: str) -> None:
+def test_evo_configs_load_and_validate(cfg_name: str, tmp_path: Path) -> None:
     cfg_path = EVO_CONFIG_DIR / cfg_name
     cfg = load_config(["--config", str(cfg_path)])
 
@@ -48,10 +50,39 @@ def test_evo_configs_load_and_validate(cfg_name: str) -> None:
     assert cfg.model.num_hidden_layers == 24
     assert cfg.model.num_attention_heads == 12
     assert cfg.model.evo_enabled is True
-    assert cfg.model.norm_strategy == "pre"
-    assert cfg.model.max_position_embeddings == 2049
-    assert cfg.model.packed_attention == "varlen"
+    assert cfg.model.norm_strategy == "sandwich"
+    assert cfg.model.max_position_embeddings == 2048
+    assert cfg.model.packed_attention == "flex"
     assert cfg.model.mup_enable is True
+
+    # Must pass strict weights-only init validation against the real alava 170M checkpoint geometry.
+    alava_170m_source = OplmModelConfig(
+        hidden_size=768,
+        num_hidden_layers=24,
+        num_attention_heads=12,
+        intermediate_size=2048,
+        max_position_embeddings=2048,
+        norm_strategy="sandwich",
+        norm_type="layernorm",
+        norm_eps=1e-6,
+        qk_norm=True,
+        qk_norm_mode="channel",
+        attn_output_gate="sigmoid",
+        value_residual="learnable",
+        residual_gate="none",
+        residual_scaling="sqrt_num_layers",
+        canon_enabled=True,
+        canon_positions=["A", "B", "C", "D"],
+        canon_kernel_sizes=7,
+        canon_residual=True,
+        ffn_activation="swiglu",
+        ffn_bias=False,
+        mup_enable=True,
+        mup_base_width=768,
+        packed_attention="flex",
+        evo_enabled=False,
+    )
+    validate_initialization_config(alava_170m_source, cfg.model)
 
     # Shared optimizer / EMA / token-mode invariants
     assert cfg.train.optimizer == "muon"
@@ -78,11 +109,22 @@ def test_evo_configs_load_and_validate(cfg_name: str) -> None:
     resolve_batch_schedule(cfg.train, world_size=8)
     resolve_batch_schedule(cfg.train, world_size=32)
 
-    # Tier-1 eval blocks construct cleanly without touching disk
-    evaluator = Evaluator(cfg)
+    # Tier-1 eval blocks construct cleanly (stub coevolution manifest locally since
+    # StructureEvalTask eagerly checks manifest.parquet on disk during __init__).
     entries = parse_eval_configs(cfg.data.eval, ScheduleSpec("steps", 1))
     eval_types = {e.type for e in entries}
-    assert {"evo_bridge", "proteingym_indels", "proteingym", "structure"}.issubset(eval_types)
+    assert {"evo_bridge", "proteingym_indels", "proteingym", "structure", "sequence"}.issubset(
+        eval_types
+    )
+    stub_coev = tmp_path / "coevolution"
+    stub_coev.mkdir()
+    (stub_coev / "manifest.parquet").write_bytes(b"")
+    for name in ("pdb40", "cameo"):
+        assert cfg.data.eval[name]["coevolution"] == (
+            "/mnt/data/briney/oplm-data/hf/oplm-structure-evals/2026-10-12/coevolution"
+        )
+        cfg.data.eval[name]["coevolution"] = str(stub_coev)
+    evaluator = Evaluator(cfg)
     assert len(evaluator.tasks) == len(entries)
 
 
@@ -98,7 +140,10 @@ def test_stage1_trrosetta_weights_and_schedule() -> None:
         assert len(entries) == 3
         for bin_name, expected_frac in (("short", 0.30), ("medium", 0.40), ("deep", 0.30)):
             key = f"trrosetta_{bin_name}"
-            assert entries[key].path == f"/mnt/data/oplm-evo-data/pairs/trrosetta/{bin_name}"
+            assert (
+                entries[key].path
+                == f"/mnt/data/briney/oplm-data/oplm-evo-data/pairs/trrosetta_peint/{bin_name}"
+            )
             assert entries[key].fraction == pytest.approx(expected_frac)
 
         assert cfg.train.scheduler == "wsd_linear"
@@ -131,7 +176,7 @@ def test_b2_mlm_anchor_and_init_from_override() -> None:
     assert cfg.train.init_from == "/mnt/data/checkpoints/alava-170m-a1/hf"
     anchors = parse_anchor_train_configs(cfg.data.anchor_train)
     assert len(anchors) >= 1
-    assert any("uniref50" in a.path for a in anchors)
+    assert any("uniref" in a.path for a in anchors)
 
 
 def test_b3_distill_anchor_settings() -> None:
@@ -141,10 +186,11 @@ def test_b3_distill_anchor_settings() -> None:
     assert cfg.evo.anchor_fraction == pytest.approx(0.20)
     assert cfg.evo.anchor_loss_weight == pytest.approx(1.0)
     anchors = parse_anchor_train_configs(cfg.data.anchor_train)
-    assert [a.path for a in anchors] == ["/mnt/data/briney/oplm-data/uniref-distillation/"]
+    assert [a.path for a in anchors] == ["/mnt/data/briney/oplm-data/uniref-distillation/train"]
     assert cfg.distill is not None
     assert cfg.distill.contact_head == "attention"
-    assert cfg.distill.contact_weight == pytest.approx(0.25)
+    assert cfg.distill.contact_weight == pytest.approx(4.0)
+    assert cfg.distill.temperature == pytest.approx(1.0)
     assert cfg.distill.alpha == pytest.approx(0.5)
 
 
@@ -160,29 +206,29 @@ def test_c3_batch_ramp_schedule() -> None:
     assert cfg.train.scheduler == "wsd_linear"
     assert cfg.train.batch_schedule is not None
     assert len(cfg.train.batch_schedule) == 2
-    assert cfg.train.tokens_per_step == 4_196_352
-    assert cfg.train.batch_schedule[0]["tokens_per_step"] == 8_392_704
-    assert cfg.train.batch_schedule[1]["tokens_per_step"] == 16_785_408
+    assert cfg.train.tokens_per_step == 4_194_304
+    assert cfg.train.batch_schedule[0]["tokens_per_step"] == 8_388_608
+    assert cfg.train.batch_schedule[1]["tokens_per_step"] == 16_777_216
     for stage in cfg.train.batch_schedule:
         assert stage["tokens_per_step"] % cfg.train.batch_tokens == 0
 
     cooldown_start_step = cfg.train.warmup_steps + cfg.train.stable_steps
     assert cooldown_start_step == 5_040
     milestone_1_tokens = cooldown_start_step * cfg.train.tokens_per_step
-    milestone_2_tokens = milestone_1_tokens + 540 * 8_392_704
-    assert cfg.train.batch_schedule[0]["tokens"] == milestone_1_tokens == 21_149_614_080
-    assert cfg.train.batch_schedule[1]["tokens"] == milestone_2_tokens == 25_681_674_240
+    milestone_2_tokens = milestone_1_tokens + 540 * 8_388_608
+    assert cfg.train.batch_schedule[0]["tokens"] == milestone_1_tokens == 21_139_292_160
+    assert cfg.train.batch_schedule[1]["tokens"] == milestone_2_tokens == 25_669_140_480
     remaining_decay_steps = cfg.train.max_steps - cooldown_start_step - 540
     assert remaining_decay_steps == 270
-    assert milestone_2_tokens + remaining_decay_steps * 16_785_408 == 30_213_734_400
+    assert milestone_2_tokens + remaining_decay_steps * 16_777_216 == 30_198_988_800
 
 
 def test_gate2_mix_50b_sources() -> None:
     cfg = load_config(["--config", str(EVO_CONFIG_DIR / "170m_gate2_mix.yaml")])
     entries = parse_train_configs(cfg.data.train)
     paths = [e.path for e in entries]
-    for source in ("trrosetta", "openproteinset", "uniref50_pilot"):
+    for source in ("trrosetta_peint", "openproteinset", "uniref50_pilot"):
         for bin_name in ("short", "medium", "deep"):
-            assert f"/mnt/data/oplm-evo-data/pairs/{source}/{bin_name}" in paths
+            assert f"/mnt/data/briney/oplm-data/oplm-evo-data/pairs/{source}/{bin_name}" in paths
     total_tokens = cfg.train.max_steps * cfg.train.tokens_per_step
     assert total_tokens >= 50_000_000_000
