@@ -14,6 +14,7 @@ import random
 import re
 import shutil
 import signal
+import subprocess
 import tempfile
 import threading
 import time
@@ -26,7 +27,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from tools.evo_data.alignment import align_pair, compute_lg_distance
-from tools.evo_data.holdouts import run_mmseqs_screen
+from tools.evo_data.holdouts import run_mmseqs_screen, run_mmseqs_screen_grouped
 from tools.evo_data.schemas import (
     BIT_STRUCTURE,
     BIT_TRROSETTA,
@@ -93,6 +94,9 @@ _BIT3_HOLDOUT_SCREENS: tuple[tuple[str, float, float, int], ...] = (
     ("bit3_evo_val.fa", 0.30, 0.50, 1),
     ("bit3_evo_test.fa", 0.30, 0.50, 1),
 )
+_DEFAULT_RUN_MMSEQS_SCREEN = run_mmseqs_screen
+_HIGH_ID_SENSITIVITY: float = 2.5
+_LOW_ID_SENSITIVITY: float = 5.7
 
 
 def _log(msg: str) -> None:
@@ -871,6 +875,11 @@ def _validate_holdout_screens(
     return screens
 
 
+def _screen_sensitivity(min_seq_id: float) -> float:
+    """Choose MMseqs2 search sensitivity based on identity threshold."""
+    return _HIGH_ID_SENSITIVITY if min_seq_id >= 0.70 else _LOW_ID_SENSITIVITY
+
+
 def _run_holdout_screens(
     *,
     mmseqs_bin: Path,
@@ -880,26 +889,76 @@ def _run_holdout_screens(
     screens: Sequence[tuple[str, float, float, int]],
     threads: int,
 ) -> tuple[dict[str, set[str]], set[str]]:
-    """Execute each holdout screen against ``query_fa`` in isolated ``screen_tmp`` subdirs."""
+    """Execute holdout screens against ``query_fa`` grouped by identical MMseqs2 thresholds."""
     hits_by_file: dict[str, set[str]] = {}
     all_hits: set[str] = set()
+    if not screens or not _has_nonempty_fasta_record(query_fa):
+        return {fname: set() for fname, _, _, _ in screens}, all_hits
+
+    if run_mmseqs_screen is not _DEFAULT_RUN_MMSEQS_SCREEN:
+        for fname, min_seq_id, cov, cov_mode in screens:
+            target_fa = holdout_dir / fname
+            screen_tmp = tmp_dir / Path(fname).stem
+            screen_tmp.mkdir(parents=True, exist_ok=True)
+            hits = run_mmseqs_screen(
+                mmseqs_bin,
+                query_fa,
+                target_fa,
+                screen_tmp,
+                min_seq_id=min_seq_id,
+                cov=cov,
+                cov_mode=cov_mode,
+                threads=threads,
+                sensitivity=_screen_sensitivity(min_seq_id),
+            )
+            hits_by_file[fname] = hits
+            all_hits |= hits
+        return hits_by_file, all_hits
+
+    groups: dict[tuple[float, float, int, float], dict[str, Path]] = {}
     for fname, min_seq_id, cov, cov_mode in screens:
-        target_fa = holdout_dir / fname
-        screen_tmp = tmp_dir / Path(fname).stem
-        screen_tmp.mkdir(parents=True, exist_ok=True)
-        hits = run_mmseqs_screen(
-            mmseqs_bin,
-            query_fa,
-            target_fa,
-            screen_tmp,
-            min_seq_id=min_seq_id,
-            cov=cov,
-            cov_mode=cov_mode,
-            threads=threads,
-            sensitivity=5.7,
+        sens = _screen_sensitivity(min_seq_id)
+        key = (min_seq_id, cov, cov_mode, sens)
+        groups.setdefault(key, {})[fname] = holdout_dir / fname
+
+    shared_qdb_dir = Path(tempfile.mkdtemp(prefix="mmseqs_qdb_", dir=tmp_dir))
+    try:
+        shared_query_db = shared_qdb_dir / "query_db"
+        subprocess.run(
+            [str(mmseqs_bin), "createdb", str(query_fa), str(shared_query_db)],
+            check=True,
         )
-        hits_by_file[fname] = hits
-        all_hits |= hits
+        for group_idx, ((min_seq_id, cov, cov_mode, sens), target_fastas) in enumerate(
+            groups.items()
+        ):
+            t0 = time.perf_counter()
+            group_tmp = tmp_dir / f"group_{group_idx}"
+            group_tmp.mkdir(parents=True, exist_ok=True)
+            group_hits = run_mmseqs_screen_grouped(
+                mmseqs_bin,
+                query_fa,
+                target_fastas,
+                group_tmp,
+                min_seq_id=min_seq_id,
+                cov=cov,
+                cov_mode=cov_mode,
+                threads=threads,
+                sensitivity=sens,
+                query_db=shared_query_db,
+            )
+            group_union: set[str] = set()
+            for fname, hits in group_hits.items():
+                hits_by_file[fname] = hits
+                group_union |= hits
+                all_hits |= hits
+            _log(
+                f"MMseqs2 group {group_idx + 1}/{len(groups)} "
+                f"(id>={min_seq_id:.2f}, c>={cov:.2f}, cov_mode={cov_mode}, -s {sens:.1f}, "
+                f"files={sorted(target_fastas)}): {len(group_union):,} hit endpoints "
+                f"in {time.perf_counter() - t0:.1f}s."
+            )
+    finally:
+        shutil.rmtree(shared_qdb_dir, ignore_errors=True)
     return hits_by_file, all_hits
 
 
@@ -1513,6 +1572,7 @@ def _extract_msas_to_pair_buckets(
         else:
             ctx = mp.get_context("spawn")
             batch_size = max(64, workers * 16)
+            next_progress_log = 250_000
             pool = ctx.Pool(processes=workers)
             try:
                 for batch in _iter_batches(msa_iter, batch_size):
@@ -1536,6 +1596,12 @@ def _extract_msas_to_pair_buckets(
                     ):
                         pairs_aligned += n_aligned
                         _record_pairs(result_pairs)
+                    if n_msas >= next_progress_log:
+                        _log(
+                            f"Extraction progress: {n_msas:,} MSAs, "
+                            f"{pairs_aligned:,} aligned, {extracted_total:,} filtered pairs."
+                        )
+                        next_progress_log += 250_000
                 pool.close()
             except BaseException:
                 pool.terminate()
