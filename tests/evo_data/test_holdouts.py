@@ -447,6 +447,84 @@ def test_run_mmseqs_screen_argv_and_cleanup(
     assert list(tmp_dir.iterdir()) == []
 
 
+def test_run_mmseqs_screen_grouped_and_pair_extractor_batching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools.evo_data import pair_extractor as pe_mod
+    from tools.evo_data.holdouts import run_mmseqs_screen_grouped
+
+    q_fa = tmp_path / "query.fa"
+    q_fa.write_text(">q0\n" + "A" * 60 + "\n>q1\n" + "C" * 60 + "\n>q2\n" + "D" * 60 + "\n")
+    holdout_dir = tmp_path / "holdouts"
+    holdout_dir.mkdir()
+    for fname in (
+        "bit0_exemplars.fa",
+        "bit0_leaves95.fa",
+        "bit1_struct.fa",
+        "bit2_uniref.fa",
+        "bit3_evo_val.fa",
+        "bit3_evo_test.fa",
+    ):
+        (holdout_dir / fname).write_text(f">shared_id desc\n{'A' * 60}\n")
+
+    mmseqs_bin = tmp_path / "mmseqs"
+    mmseqs_bin.write_text("#!/bin/sh\n")
+    tmp_dir = tmp_path / "scratch"
+    tmp_dir.mkdir()
+    cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], *, check: bool = True, **kwargs: Any) -> Any:
+        assert check is True
+        cmds.append(cmd)
+        if cmd[1] == "convertalis":
+            out_tsv = Path(cmd[5])
+            # Return hits against prefix 0 and prefix 1 to verify per-file attribution
+            out_tsv.write_text("q0\t0|shared_id\nq1\t1|shared_id\n")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # Direct grouped helper with prebuilt query_db skips query createdb
+    direct_hits = run_mmseqs_screen_grouped(
+        mmseqs_bin,
+        q_fa,
+        {"a.fa": holdout_dir / "bit0_exemplars.fa", "b.fa": holdout_dir / "bit1_struct.fa"},
+        tmp_dir,
+        min_seq_id=0.30,
+        cov=0.50,
+        cov_mode=1,
+        threads=8,
+        sensitivity=5.7,
+        query_db=tmp_path / "prebuilt_qdb",
+    )
+    assert direct_hits == {"a.fa": {"q0"}, "b.fa": {"q1"}}
+    assert [c[1] for c in cmds] == ["createdb", "search", "convertalis"]
+
+    # Full 6-screen pair_extractor batching: 1 shared query createdb + 2 grouped searches
+    cmds.clear()
+    screens = pe_mod._validate_holdout_screens(holdout_dir, screen_bit3=True)
+    hits_by_file, all_hits = pe_mod._run_holdout_screens(
+        mmseqs_bin=mmseqs_bin,
+        query_fa=q_fa,
+        holdout_dir=holdout_dir,
+        tmp_dir=tmp_dir,
+        screens=screens,
+        threads=16,
+    )
+    search_cmds = [c for c in cmds if c[1] == "search"]
+    assert len(search_cmds) == 2
+    createdb_cmds = [c for c in cmds if c[1] == "createdb"]
+    # 1 shared query createdb + 2 combined target createdb calls (vs 12 unbatched!)
+    assert len(createdb_cmds) == 3
+    sens_by_id = {c[c.index("--min-seq-id") + 1]: c[c.index("-s") + 1] for c in search_cmds}
+    assert sens_by_id == {"0.3": "5.7", "0.7": "2.5"}
+    assert hits_by_file["bit0_exemplars.fa"] == {"q0"}
+    assert hits_by_file["bit1_struct.fa"] == {"q1"}
+    assert hits_by_file["bit0_leaves95.fa"] == {"q0"}
+    assert hits_by_file["bit2_uniref.fa"] == {"q1"}
+    assert all_hits == {"q0", "q1"}
+
+
 def test_write_shuffled_manifest_preserves_all_rows_and_flags(tmp_path: Path) -> None:
     rows = [(f"id_{i}", "A" * (50 + (i % 500)), i % 16) for i in range(400)]
     summary = write_shuffled_manifest(rows, tmp_path / "manifest", num_shards=4, seed=42)

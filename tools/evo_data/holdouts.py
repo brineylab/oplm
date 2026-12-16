@@ -458,6 +458,157 @@ def run_mmseqs_screen(
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def run_mmseqs_screen_grouped(
+    mmseqs_bin: Path,
+    query_fa: Path,
+    target_fastas: Mapping[str, Path],
+    tmp_dir: Path,
+    *,
+    min_seq_id: float,
+    cov: float,
+    cov_mode: int,
+    threads: int,
+    sensitivity: float = 5.7,
+    query_db: Path | None = None,
+    max_seqs: int = 1000,
+) -> dict[str, set[str]]:
+    """Run one combined MMseqs2 screen across multiple target FASTAs sharing thresholds.
+
+    Each target header is prefixed with ``{group_idx}|`` in a combined temporary FASTA so
+    hits are attributed back to their exact originating target file key. When ``query_db``
+    is provided, the prebuilt MMseqs2 query database is reused directly.
+
+    Args:
+        mmseqs_bin: Path to the ``mmseqs`` executable.
+        query_fa: Query FASTA path (checked for non-emptiness if ``query_db`` is ``None``).
+        target_fastas: Mapping from logical key (e.g. filename) to target FASTA path.
+        tmp_dir: Scratch directory for temporary MMseqs2 databases and intermediate files.
+        min_seq_id: Minimum sequence identity threshold passed to ``--min-seq-id``.
+        cov: Coverage threshold passed to ``-c``.
+        cov_mode: MMseqs2 coverage mode passed to ``--cov-mode``.
+        threads: Number of CPU threads for ``search`` and ``convertalis``.
+        sensitivity: MMseqs2 search sensitivity passed to ``-s``.
+        query_db: Optional prebuilt MMseqs2 query database to reuse across screen groups.
+        max_seqs: Maximum target hits retained per query (``--max-seqs``).
+
+    Returns:
+        Mapping from each key in ``target_fastas`` to its set of hit query sequence IDs.
+    """
+    hits_by_key: dict[str, set[str]] = {key: set() for key in target_fastas}
+    if not target_fastas:
+        return hits_by_key
+    if query_db is None and not _fasta_has_records(query_fa):
+        return hits_by_key
+    if threads < 1:
+        raise ValueError(f"threads must be >= 1, got {threads}")
+    if not (0.0 <= min_seq_id <= 1.0):
+        raise ValueError(f"min_seq_id must be in [0, 1], got {min_seq_id}")
+    if not (0.0 <= cov <= 1.0):
+        raise ValueError(f"cov must be in [0, 1], got {cov}")
+    if max_seqs < 1:
+        raise ValueError(f"max_seqs must be >= 1, got {max_seqs}")
+
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = Path(tempfile.mkdtemp(prefix="mmseqs_group_", dir=tmp_dir))
+    try:
+        combined_target_fa = work_dir / "combined_targets.fa"
+        idx_to_key: dict[str, str] = {}
+        n_target_records = 0
+        with combined_target_fa.open("w", encoding="utf-8") as out_fh:
+            for idx, (key, target_fa) in enumerate(target_fastas.items()):
+                prefix = str(idx)
+                idx_to_key[prefix] = key
+                if not target_fa.is_file():
+                    continue
+                with target_fa.open("r", encoding="utf-8", errors="replace") as in_fh:
+                    for raw_line in in_fh:
+                        stripped = raw_line.strip()
+                        if not stripped:
+                            continue
+                        if stripped.startswith(">"):
+                            rec_id = stripped[1:].split(None, 1)[0]
+                            if not rec_id:
+                                rec_id = f"rec{n_target_records}"
+                            out_fh.write(f">{prefix}|{rec_id}\n")
+                            n_target_records += 1
+                        else:
+                            out_fh.write(f"{stripped}\n")
+
+        if n_target_records == 0:
+            return hits_by_key
+
+        effective_query_db = query_db if query_db is not None else (work_dir / "query_db")
+        target_db = work_dir / "target_db"
+        res_db = work_dir / "res_db"
+        mm_tmp = work_dir / "mm_tmp"
+        res_tsv = work_dir / "hits.tsv"
+
+        cmds: list[list[str]] = []
+        if query_db is None:
+            cmds.append([str(mmseqs_bin), "createdb", str(query_fa), str(effective_query_db)])
+        cmds.extend(
+            [
+                [str(mmseqs_bin), "createdb", str(combined_target_fa), str(target_db)],
+                [
+                    str(mmseqs_bin),
+                    "search",
+                    str(effective_query_db),
+                    str(target_db),
+                    str(res_db),
+                    str(mm_tmp),
+                    "--min-seq-id",
+                    str(min_seq_id),
+                    "-c",
+                    str(cov),
+                    "--cov-mode",
+                    str(cov_mode),
+                    "-s",
+                    str(sensitivity),
+                    "--max-seqs",
+                    str(max_seqs),
+                    "--db-load-mode",
+                    "0",
+                    "--threads",
+                    str(threads),
+                ],
+                [
+                    str(mmseqs_bin),
+                    "convertalis",
+                    str(effective_query_db),
+                    str(target_db),
+                    str(res_db),
+                    str(res_tsv),
+                    "--format-output",
+                    "query,target",
+                    "--threads",
+                    str(threads),
+                ],
+            ]
+        )
+        for cmd in cmds:
+            subprocess.run(cmd, check=True)
+
+        if res_tsv.is_file():
+            with res_tsv.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    parts = stripped.split("\t", 1)
+                    if len(parts) != 2:
+                        continue
+                    query_id, target_id = parts
+                    if not query_id or "|" not in target_id:
+                        continue
+                    prefix = target_id.split("|", 1)[0]
+                    key = idx_to_key.get(prefix)
+                    if key is not None:
+                        hits_by_key[key].add(query_id)
+        return hits_by_key
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def _read_a3m_file(path: Path) -> str:
     if path.name.endswith(".gz"):
         with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:

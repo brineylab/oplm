@@ -338,7 +338,8 @@ def test_screen_pair_endpoints_thresholds_and_bit3_toggle(
         threads: int,
         sensitivity: float = 5.7,
     ) -> set[str]:
-        assert sensitivity == pytest.approx(5.7)
+        expected_sens = 2.5 if min_seq_id >= 0.70 else 5.7
+        assert sensitivity == pytest.approx(expected_sens)
         observed_tmp_dirs.append(tmp_dir)
         recorded_calls[target_fa.name] = (min_seq_id, cov, cov_mode, threads)
         # Parse query fasta to locate sequence IDs for 'E'*60 and 'G'*60
