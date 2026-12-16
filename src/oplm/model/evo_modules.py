@@ -281,8 +281,8 @@ class EvoCTMCHead(nn.Module):
             and self._token_to_aa_idx.device == device
         ):
             return
-        aa_ids, token_to_aa = self._build_lookup_tables(device=device)
-        with torch.no_grad():
+        with torch.inference_mode(False), torch.no_grad():
+            aa_ids, token_to_aa = self._build_lookup_tables(device=device)
             if self._aa_token_ids.is_meta or self._aa_token_ids.device != device:
                 self._aa_token_ids = aa_ids
             else:

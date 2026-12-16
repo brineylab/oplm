@@ -1291,3 +1291,30 @@ def test_proteingym_indels_distributed_large_assay_sharding_exactness(
         assert small.name == "small_assay"
         for k, v in ref.items():
             assert out[k] == pytest.approx(v, abs=1e-6)
+
+
+def test_ema_buffer_sync_survives_inference_mode_lazy_cache_rebuild() -> None:
+    """Lazy RoPE/EvoCTMCHead buffer rebuilds under inference_mode must not break EMA sync."""
+    from oplm.training.ema import build_ema, sync_ema_buffers
+
+    model = _make_evo_model(evo_enabled=True, max_position_embeddings=64)
+    # Simulate HF meta-device fast-init where lazy caches rebuild on first real forward.
+    for block in model.oplm.backbone.layers:
+        block.attention.rotary._cache_initialized = False
+    assert model.evo_head is not None
+    model.evo_head._tables_initialized = False
+
+    ema = build_ema(model, decay=0.999)
+    input_ids = torch.tensor([[0, 4, 5, 6, 7, 2]], dtype=torch.long)
+    attention_mask = torch.ones_like(input_ids)
+    evo_time = torch.full_like(input_ids, 0.5, dtype=torch.float32)
+
+    with torch.inference_mode():
+        _ = ema.module(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            evo_time=evo_time,
+            return_evo_rates=True,
+        )
+    # Must succeed outside inference_mode (previously raised RuntimeError on inference tensors).
+    sync_ema_buffers(ema, model)

@@ -310,7 +310,7 @@ def _forward_rate_arrays(
         if device.type == "cuda" and torch.cuda.is_bf16_supported()
         else contextlib.nullcontext()
     )
-    with torch.inference_mode(), autocast_ctx:
+    with torch.no_grad(), autocast_ctx:
         outputs = model(
             input_ids=input_ids,
             attention_mask=attention_mask,

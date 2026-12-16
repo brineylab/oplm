@@ -368,7 +368,7 @@ def _forward_mode1b_rates(
         if device.type == "cuda" and torch.cuda.is_bf16_supported()
         else contextlib.nullcontext()
     )
-    with torch.inference_mode(), autocast_ctx:
+    with torch.no_grad(), autocast_ctx:
         outputs = model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -473,7 +473,7 @@ class EvoBridgeEvalTask(EvalTask["OplmForMaskedLM"]):
         for start in range(0, len(samples), self.tcfg.batch_size):
             chunk = samples[start : start + self.tcfg.batch_size]
             batch = collate_evo_batch(chunk, tokenizer, max_len=max_pos, pack=False)
-            with torch.inference_mode():
+            with torch.no_grad():
                 with autocast_ctx:
                     outputs = model(
                         input_ids=batch["input_ids"].to(device),

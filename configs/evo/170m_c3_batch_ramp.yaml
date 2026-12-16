@@ -111,12 +111,12 @@ data:
       path: /mnt/data/datasets/plm-training-data/structure-evals/2026-10-12/pdb40_256
       type: structure
       coevolution: /mnt/data/briney/oplm-data/hf/oplm-structure-evals/2026-10-12/coevolution
-      every: {steps: 1000, at_start: true, at_end: true}
+      every: {steps: 2000, at_start: true, at_end: true}
     cameo:
       path: /mnt/data/datasets/plm-training-data/structure-evals/2026-10-12/cameo_256
       type: structure
       coevolution: /mnt/data/briney/oplm-data/hf/oplm-structure-evals/2026-10-12/coevolution
-      every: {steps: 1000, at_start: true, at_end: true}
+      every: {steps: 2000, at_start: true, at_end: true}
     uniref:
       path: /mnt/data/datasets/plm-training-data/uniref/eval.parquet
       type: sequence
