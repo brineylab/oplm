@@ -480,7 +480,7 @@ def evolve_batch(
             if resolved_device.type == "cuda" and torch.cuda.is_bf16_supported()
             else contextlib.nullcontext()
         )
-        with torch.inference_mode():
+        with torch.no_grad():
             with autocast_ctx:
                 outputs = model(
                     input_ids=fwd_inputs["input_ids"],
