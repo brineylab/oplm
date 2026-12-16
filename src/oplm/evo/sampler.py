@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -474,18 +475,24 @@ def evolve_batch(
             active_states, tokenizer, cfg, eff_max_len, resolved_device
         )
 
+        autocast_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            if resolved_device.type == "cuda" and torch.cuda.is_bf16_supported()
+            else contextlib.nullcontext()
+        )
         with torch.inference_mode():
-            outputs = model(
-                input_ids=fwd_inputs["input_ids"],
-                attention_mask=fwd_inputs["attention_mask"],
-                evo_time=fwd_inputs["evo_time"],
-                sub_budget=fwd_inputs["sub_budget"],
-                has_sub_budget=fwd_inputs["has_sub_budget"],
-                indel_budget=fwd_inputs["indel_budget"],
-                has_indel_budget=fwd_inputs["has_indel_budget"],
-                locked_mask=fwd_inputs["locked_mask"],
-                return_evo_rates=True,
-            )
+            with autocast_ctx:
+                outputs = model(
+                    input_ids=fwd_inputs["input_ids"],
+                    attention_mask=fwd_inputs["attention_mask"],
+                    evo_time=fwd_inputs["evo_time"],
+                    sub_budget=fwd_inputs["sub_budget"],
+                    has_sub_budget=fwd_inputs["has_sub_budget"],
+                    indel_budget=fwd_inputs["indel_budget"],
+                    has_indel_budget=fwd_inputs["has_indel_budget"],
+                    locked_mask=fwd_inputs["locked_mask"],
+                    return_evo_rates=True,
+                )
             rates = _extract_evo_rates(outputs)
             inv_temp = 1.0 / cfg.temperature
             sub_probs_t = torch.softmax(rates.sub_log_probs * inv_temp, dim=-1)

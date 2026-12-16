@@ -39,6 +39,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Assays larger than this threshold (e.g. CAPSD_AAV2S ~226k indels) shard
+# mutant sequences across ranks so one rank does not stall multi-GPU evals.
+_SHARD_MUTANTS_THRESHOLD = 2048
+
 
 @dataclass(frozen=True)
 class ProteinGymIndelTaskConfig:
@@ -130,14 +134,29 @@ class ProteinGymIndelEvalTask(EvalTask["OplmForMaskedLM"]):
 
         rank = accelerator.process_index
         world_size = accelerator.num_processes
-        rank_assays = self._assays[rank::world_size]
-
         device = accelerator.device
+
+        if world_size > 1:
+            small_assays = [
+                a for a in self._assays if len(a.mutated_sequences) <= _SHARD_MUTANTS_THRESHOLD
+            ]
+            large_assays = [
+                a for a in self._assays if len(a.mutated_sequences) > _SHARD_MUTANTS_THRESHOLD
+            ]
+        else:
+            small_assays = self._assays
+            large_assays = []
+
+        rank_assays = small_assays[rank::world_size]
         local_results = [
             result
             for assay in rank_assays
             if (result := self._score_assay(assay, model, device)) is not None
         ]
+        for assay in large_assays:
+            result = self._score_large_assay_distributed(assay, model, accelerator)
+            if result is not None and rank == 0:
+                local_results.append(result)
 
         all_results = gather_objects(local_results, accelerator)
         if not all_results:
@@ -190,6 +209,60 @@ class ProteinGymIndelEvalTask(EvalTask["OplmForMaskedLM"]):
             logger.warning("[%s] skipping: %s", assay.name, err)
             return None
 
+        return self._metrics_from_llr(assay, llr)
+
+    def _score_large_assay_distributed(
+        self,
+        assay: IndelVariantAssay,
+        model: OplmForMaskedLM,
+        accelerator: Accelerator,
+    ) -> dict[str, float] | None:
+        """Shard a large assay's mutants across ranks and compute exact assay metrics."""
+        assert self._tokenizer is not None
+        max_pos = resolved_max_position_embeddings(self.cfg.model.max_position_embeddings, model)
+        if not wildtype_fits(assay.wildtype, max_pos):
+            logger.debug(
+                "Skipping %s: wild-type length %d exceeds max context %d",
+                assay.name,
+                len(assay.wildtype),
+                max_pos - 2,
+            )
+            return None
+
+        rank = accelerator.process_index
+        world_size = accelerator.num_processes
+        local_mutants = assay.mutated_sequences[rank::world_size]
+        local_ok = True
+        local_llr: np.ndarray | None = None
+        try:
+            local_llr = score_variants_ctmc(
+                assay.wildtype,
+                local_mutants,
+                model,
+                self._tokenizer,
+                accelerator.device,
+                t_vep=self.tcfg.t_vep,
+                batch_size=self.tcfg.batch_size,
+            )
+            if not np.all(np.isfinite(local_llr)):
+                raise ValueError("non-finite CTMC variant scores")
+        except ValueError as err:
+            logger.warning("[%s] skipping: %s", assay.name, err)
+            local_ok = False
+            local_llr = None
+
+        gathered = gather_objects([(rank, local_ok, local_llr)], accelerator)
+        if not all(ok and arr is not None for _, ok, arr in gathered):
+            return None
+
+        full_llr = np.empty(len(assay.mutated_sequences), dtype=np.float64)
+        for src_rank, _, arr in gathered:
+            assert arr is not None
+            full_llr[src_rank::world_size] = arr
+        return self._metrics_from_llr(assay, full_llr)
+
+    def _metrics_from_llr(self, assay: IndelVariantAssay, llr: np.ndarray) -> dict[str, float]:
+        """Compute requested Spearman / top-k / AUROC metrics from CTMC LLR scores."""
         # Higher LLR means more tolerated (higher DMS fitness, lower clinical pathogenicity).
         scores = -llr if self.tcfg.clinical else llr
         labels = np.asarray(assay.labels, dtype=np.float64)

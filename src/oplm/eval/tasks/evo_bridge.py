@@ -8,6 +8,7 @@ Chapman-Kolmogorov (0.6 vs 2 x 0.3) rollout consistency metrics.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 from dataclasses import dataclass
@@ -362,7 +363,12 @@ def _forward_mode1b_rates(
     input_ids = tok_batch["input_ids"].to(device=device, dtype=torch.long)
     attention_mask = tok_batch["attention_mask"].to(device=device, dtype=torch.long)
     evo_time = attention_mask.to(dtype=torch.float32) * float(t_val)
-    with torch.inference_mode():
+    autocast_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if device.type == "cuda" and torch.cuda.is_bf16_supported()
+        else contextlib.nullcontext()
+    )
+    with torch.inference_mode(), autocast_ctx:
         outputs = model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -459,21 +465,27 @@ class EvoBridgeEvalTask(EvalTask["OplmForMaskedLM"]):
                 )
             )
 
+        autocast_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            if device.type == "cuda" and torch.cuda.is_bf16_supported()
+            else contextlib.nullcontext()
+        )
         for start in range(0, len(samples), self.tcfg.batch_size):
             chunk = samples[start : start + self.tcfg.batch_size]
             batch = collate_evo_batch(chunk, tokenizer, max_len=max_pos, pack=False)
             with torch.inference_mode():
-                outputs = model(
-                    input_ids=batch["input_ids"].to(device),
-                    attention_mask=batch["attention_mask"].to(device),
-                    evo_time=batch["evo_time"].to(device),
-                    sub_budget=batch["sub_budget"].to(device),
-                    has_sub_budget=batch["has_sub_budget"].to(device),
-                    indel_budget=batch["indel_budget"].to(device),
-                    has_indel_budget=batch["has_indel_budget"].to(device),
-                    locked_mask=batch["locked_mask"].to(device),
-                    return_evo_rates=True,
-                )
+                with autocast_ctx:
+                    outputs = model(
+                        input_ids=batch["input_ids"].to(device),
+                        attention_mask=batch["attention_mask"].to(device),
+                        evo_time=batch["evo_time"].to(device),
+                        sub_budget=batch["sub_budget"].to(device),
+                        has_sub_budget=batch["has_sub_budget"].to(device),
+                        indel_budget=batch["indel_budget"].to(device),
+                        has_indel_budget=batch["has_indel_budget"].to(device),
+                        locked_mask=batch["locked_mask"].to(device),
+                        return_evo_rates=True,
+                    )
                 rates = _extract_evo_rates(outputs)
                 stats = _compute_batch_stats(rates, batch, chunk)
             for key, val in stats.items():

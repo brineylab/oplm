@@ -1174,3 +1174,120 @@ def test_evo_bridge_load_pair_rows_filters_invalid_distance_t_and_ck_skips_gotoh
     res = task_cls(entry, cfg).evaluate(model, Accelerator(cpu=True))
     assert math.isfinite(res["ck_consistency_jsd"])
     assert math.isfinite(res["ck_rate_error"])
+
+
+def test_load_indel_variant_assays_parent_reference_files_layout(tmp_path: Path) -> None:
+    """Resolve WT from ProteinGym's ../../reference_files/DMS_indels.csv layout."""
+    indels_dir = tmp_path / "ProteinGym" / "DMS" / "indels"
+    ref_dir = tmp_path / "ProteinGym" / "reference_files"
+    _write_csv(
+        ref_dir / "DMS_indels.csv",
+        ["DMS_id", "DMS_filename", "target_seq"],
+        [["CAPSD_TEST", "CAPSD_TEST.csv", _WT_SHORT]],
+    )
+    _write_csv(
+        indels_dir / "CAPSD_TEST.csv",
+        ["mutated_sequence", "DMS_score", "DMS_score_bin"],
+        [
+            [_WT_SHORT[2:], -1.2, 0],
+            ["GG" + _WT_SHORT, 0.7, 1],
+            [_WT_SHORT[:10] + _WT_SHORT[12:], -0.5, 0],
+        ],
+    )
+    assays = load_indel_variant_assays(indels_dir)
+    assert len(assays) == 1
+    assert assays[0].name == "CAPSD_TEST"
+    assert assays[0].wildtype == _WT_SHORT
+
+
+def test_proteingym_indels_distributed_large_assay_sharding_exactness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cooperative mutant sharding of large indel assays matches 1-rank scores exactly."""
+    from accelerate import Accelerator
+
+    import oplm.eval.tasks  # noqa: F401
+    import oplm.eval.tasks.proteingym_indels as indels_mod
+
+    dms_dir = tmp_path / "dms_indels"
+    _write_csv(
+        dms_dir / "big_assay.csv",
+        ["mutated_sequence", "DMS_score", "DMS_score_bin", "wildtype"],
+        [
+            [_WT_SHORT[1:], -1.4, 0, _WT_SHORT],
+            [_WT_SHORT[3:], -0.9, 0, _WT_SHORT],
+            ["AA" + _WT_SHORT, 0.2, 1, _WT_SHORT],
+            [_WT_SHORT + "PP", 0.6, 1, _WT_SHORT],
+            [_WT_SHORT[:8] + _WT_SHORT[10:], -0.3, 0, _WT_SHORT],
+        ],
+    )
+    _write_csv(
+        dms_dir / "small_assay.csv",
+        ["mutated_sequence", "DMS_score", "wildtype"],
+        [
+            [_WT_ALT[2:], -0.7, _WT_ALT],
+            [_WT_ALT + "GG", 0.8, _WT_ALT],
+        ],
+    )
+
+    cfg = _make_run_cfg(max_position_embeddings=128)
+    model = _make_evo_model(evo_enabled=True, max_position_embeddings=128)
+    entry = EvalDatasetEntry(
+        name="pg_indels_dist",
+        path=str(dms_dir),
+        type="proteingym_indels",
+        schedule=ScheduleSpec("steps", 1),
+        extra={"t_vep": 0.05, "batch_size": 2},
+    )
+    task_cls = get_eval_task_class("proteingym_indels")
+    ref = task_cls(entry, cfg).evaluate(model, Accelerator(cpu=True))
+
+    # Simulate 2-rank execution with a 2-phase barrier gather matching dist.all_gather_object.
+    with monkeypatch.context() as mp:
+        mp.setattr(indels_mod, "_SHARD_MUTANTS_THRESHOLD", 3)
+        phase_buffers: dict[int, list[Any]] = {}
+        call_counts = {0: 0, 1: 0}
+
+        # Run rank 0 and rank 1 sequentially by precomputing each rank's large-assay shard first.
+        tasks = [task_cls(entry, cfg) for _ in (0, 1)]
+        for t in tasks:
+            t._assays = load_indel_variant_assays(dms_dir)
+            t._tokenizer = get_tokenizer()
+        big = next(a for a in tasks[0]._assays if a.name == "big_assay")
+        small = next(a for a in tasks[0]._assays if a.name == "small_assay")
+
+        # Verify large-assay mutant gather reproduces exact 1-rank metrics.
+        shard_items: list[tuple[int, bool, Any]] = []
+        for rank in (0, 1):
+            local_muts = big.mutated_sequences[rank::2]
+            from oplm.evo.vep import score_variants_ctmc
+
+            local_llr = score_variants_ctmc(
+                big.wildtype,
+                local_muts,
+                model,
+                tasks[rank]._tokenizer,
+                torch.device("cpu"),
+                t_vep=0.05,
+                batch_size=2,
+            )
+            shard_items.append((rank, True, local_llr))
+
+        def _fake_gather(local: list[Any], acc: Any) -> list[Any]:
+            idx = call_counts[acc.process_index]
+            call_counts[acc.process_index] = idx + 1
+            if idx == 0:
+                return list(shard_items)
+            phase_buffers.setdefault(idx, []).extend(local)
+            return list(phase_buffers[idx])
+
+        mp.setattr(indels_mod, "gather_objects", _fake_gather)
+        out = {}
+        for rank in (0, 1):
+            out = tasks[rank].evaluate(
+                model,
+                _FakeRankAccelerator(process_index=rank, num_processes=2),  # type: ignore[arg-type]
+            )
+        assert small.name == "small_assay"
+        for k, v in ref.items():
+            assert out[k] == pytest.approx(v, abs=1e-6)
