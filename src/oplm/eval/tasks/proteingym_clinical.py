@@ -10,6 +10,7 @@ and averaged across proteins.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -23,6 +24,7 @@ from oplm.eval.tasks.variant_scoring import (
     VALID_SCORING,
     compute_variant_llrs,
     gather_objects,
+    resolved_max_position_embeddings,
     wildtype_fits,
 )
 
@@ -43,16 +45,17 @@ class ProteinGymClinicalTaskConfig:
 
     Attributes:
         scoring: Variant-scoring method, ``"masked_marginals"`` (mask each
-            mutated position; more accurate) or ``"wt_marginals"`` (one wild-type
-            forward pass; cheaper).
+            mutated position; more accurate), ``"wt_marginals"`` (one wild-type
+            forward pass; cheaper), or ``"ctmc"`` (bidirectional CTMC rate ratio).
         max_assays: Optional cap on the number of assays (CSV files) loaded.
-        mask_batch_size: Masked sequences per forward pass (``masked_marginals``
-            only).
+        mask_batch_size: Sequences per forward pass (``masked_marginals`` / ``ctmc``).
+        t_vep: Probe evolutionary time used when ``scoring == "ctmc"``. Default ``0.05``.
     """
 
     scoring: str = "masked_marginals"
     max_assays: int | None = None
     mask_batch_size: int = 64
+    t_vep: float = 0.05
 
     @classmethod
     def from_extra(cls, extra: dict[str, Any]) -> ProteinGymClinicalTaskConfig:
@@ -60,7 +63,8 @@ class ProteinGymClinicalTaskConfig:
         cfg = cls(
             scoring=str(extra.get("scoring", "masked_marginals")),
             max_assays=int(extra["max_assays"]) if "max_assays" in extra else None,
-            mask_batch_size=int(extra.get("mask_batch_size", 64)),
+            mask_batch_size=int(extra.get("mask_batch_size", extra.get("batch_size", 64))),
+            t_vep=float(extra.get("t_vep", 0.05)),
         )
         if cfg.scoring not in VALID_SCORING:
             raise ValueError(f"scoring must be one of {VALID_SCORING}, got {cfg.scoring!r}")
@@ -68,6 +72,8 @@ class ProteinGymClinicalTaskConfig:
             raise ValueError("max_assays must be >= 0 when provided")
         if not 1 <= cfg.mask_batch_size <= 1024:
             raise ValueError("mask_batch_size must be in [1, 1024]")
+        if not math.isfinite(cfg.t_vep) or cfg.t_vep <= 0.0:
+            raise ValueError(f"t_vep must be finite and > 0, got {cfg.t_vep}")
         return cfg
 
 
@@ -83,7 +89,7 @@ class ProteinGymClinicalEvalTask(EvalTask["OplmForMaskedLM"]):
     Evaluation protocol, per assay:
         1. Score each variant by the summed per-position log-likelihood ratio
            ``LLR = log P(mut_aa | context) - log P(wt_aa | context)``, using
-           ``masked_marginals`` or ``wt_marginals``.
+           ``masked_marginals``, ``wt_marginals``, or ``ctmc``.
         2. A higher LLR means the substitution is more tolerated (Benign-like).
            Pathogenic is the positive class, so the **pathogenicity score is
            ``-LLR``**: a good model ranks Pathogenic variants higher and yields
@@ -93,9 +99,10 @@ class ProteinGymClinicalEvalTask(EvalTask["OplmForMaskedLM"]):
     Report the mean AUROC across all scorable assays.
 
     Task-specific config (extra keys on the eval dataset entry):
-        scoring (str): ``masked_marginals`` (default) or ``wt_marginals``.
+        scoring (str): ``masked_marginals`` (default), ``wt_marginals``, or ``ctmc``.
         max_assays (int | None): Cap on assays loaded. Default None (all).
         mask_batch_size (int): Masked sequences per forward pass. Default 64.
+        t_vep (float): Probe evolutionary time when ``scoring == "ctmc"``. Default 0.05.
     """
 
     default_metrics: ClassVar[list[str]] = ["auroc"]
@@ -122,6 +129,11 @@ class ProteinGymClinicalEvalTask(EvalTask["OplmForMaskedLM"]):
         Returns:
             Dict of metric name to scalar value, filtered to requested metrics.
         """
+        if self.tcfg.scoring == "ctmc" and not getattr(model.config, "evo_enabled", False):
+            raise ValueError(
+                "ProteinGym clinical scoring='ctmc' requires model.config.evo_enabled=True."
+            )
+
         if self._assays is None:
             self._assays = load_clinical_variant_assays(self.path, max_assays=self.tcfg.max_assays)
         if self._tokenizer is None:
@@ -165,12 +177,13 @@ class ProteinGymClinicalEvalTask(EvalTask["OplmForMaskedLM"]):
         """
         assert self._tokenizer is not None
 
-        if not wildtype_fits(assay.wildtype, self.cfg.model.max_position_embeddings):
+        max_pos = resolved_max_position_embeddings(self.cfg.model.max_position_embeddings, model)
+        if not wildtype_fits(assay.wildtype, max_pos):
             logger.debug(
                 "Skipping %s: wild-type length %d exceeds max context %d",
                 assay.name,
                 len(assay.wildtype),
-                self.cfg.model.max_position_embeddings - 2,
+                max_pos - 2,
             )
             return None
 
@@ -182,6 +195,7 @@ class ProteinGymClinicalEvalTask(EvalTask["OplmForMaskedLM"]):
                 device,
                 scoring=self.tcfg.scoring,
                 mask_batch_size=self.tcfg.mask_batch_size,
+                t_vep=self.tcfg.t_vep,
             )
             labels = np.asarray(assay.labels, dtype=np.float64)
             # Pathogenic (label 1) should score high → use -LLR (tolerated = low).

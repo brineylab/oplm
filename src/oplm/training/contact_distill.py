@@ -12,10 +12,10 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from oplm.training.optim import get_schedule_fn
+from oplm.training.optim import PowerScheduleState, get_schedule_fn
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from accelerate import Accelerator
 
@@ -771,10 +771,14 @@ class AuxContactManager:
     def current_lr(self) -> float:
         return float(self.optimizer.param_groups[0]["lr"])
 
-    def _apply_lr(self, step: int) -> None:
+    def apply_lr_for_step(self, step: int) -> None:
+        """Set each auxiliary optimizer parameter group's LR for ``step``."""
         lr = self.lr_for_step(step)
         for group in self.optimizer.param_groups:
             group["lr"] = lr
+
+    def _apply_lr(self, step: int) -> None:
+        self.apply_lr_for_step(step)
 
     def sync_schedule(self, global_step: int, *, fresh_start: bool) -> None:
         """Align the auxiliary LR schedule after init, resume, or branch_from.
@@ -844,7 +848,7 @@ class AuxContactManager:
             "optimizer": self.optimizer.state_dict(),
         }
 
-    def load_state_dict(self, state: dict[str, Any], *, reset_hparams: bool = False) -> None:
+    def _validated_head_state(self, state: Mapping[str, Any]) -> dict[str, Any]:
         saved_type = state.get("head_type")
         if saved_type != self.head_type:
             raise ValueError(
@@ -870,7 +874,22 @@ class AuxContactManager:
                     f"{getattr(saved_tensor, 'shape', type(saved_tensor).__name__)} "
                     f"(expected {tuple(expected_tensor.shape)})"
                 )
-        head_backup = {k: v.detach().clone() for k, v in expected_head.items()}
+        return saved_head
+
+    def load_head_state(self, state: Mapping[str, Any]) -> None:
+        """Warm-start only the contact head weights from ``distill_aux.pt`` (fresh optimizer)."""
+        saved_head = self._validated_head_state(state)
+        head_backup = {k: v.detach().clone() for k, v in self.head.state_dict().items()}
+        try:
+            self.head.load_state_dict(saved_head)
+        except Exception:
+            self.head.load_state_dict(head_backup)
+            raise
+        self.broadcast_weights()
+
+    def load_state_dict(self, state: dict[str, Any], *, reset_hparams: bool = False) -> None:
+        saved_head = self._validated_head_state(state)
+        head_backup = {k: v.detach().clone() for k, v in self.head.state_dict().items()}
         try:
             self.head.load_state_dict(saved_head)
             self.optimizer.load_state_dict(state["optimizer"])
