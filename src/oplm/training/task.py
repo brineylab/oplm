@@ -223,6 +223,7 @@ class DistillMLMTask(MLMTask):
         accelerator: Accelerator,
         cfg: OplmConfig,
         total_steps: int,
+        *,
         power_state: PowerScheduleState | None = None,
     ) -> None:
         """Instantiate and broadcast the discarded 2D contact head when ``contact_weight > 0``."""
@@ -241,11 +242,7 @@ class DistillMLMTask(MLMTask):
         else:
             self._hidden_layers = None
         self._aux = AuxContactManager(
-            head,
-            self._distill,
-            cfg.train,
-            total_steps,
-            power_state=power_state,
+            head, self._distill, cfg.train, total_steps, power_state=power_state
         )
         self._aux.broadcast_weights()
 
@@ -254,10 +251,22 @@ class DistillMLMTask(MLMTask):
         if self._aux is not None:
             self._aux.sync_schedule(global_step, fresh_start=fresh_start)
 
-    def step_aux(self, accelerator: Accelerator, max_grad_norm: float, global_step: int) -> None:
+    def step_aux(
+        self,
+        accelerator: Accelerator,
+        max_grad_norm: float,
+        global_step: int,
+        *,
+        advance_lr: bool = True,
+    ) -> None:
         """Synchronize auxiliary contact-head gradients and take one optimizer step."""
         if self._aux is not None:
-            self._aux.step(accelerator, max_grad_norm, global_step)
+            self._aux.step(accelerator, max_grad_norm, global_step, advance_lr=advance_lr)
+
+    def step_aux_schedule(self, global_step: int) -> None:
+        """Advance the auxiliary contact head's LR after post-step token counters update."""
+        if self._aux is not None:
+            self._aux.step_schedule(global_step)
 
     def aux_state_dict(self) -> dict[str, Any] | None:
         """Return auxiliary head/optimizer state for ``distill_aux.pt``, or ``None``."""

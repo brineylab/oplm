@@ -765,6 +765,142 @@ def test_trainer_2d_contact_distill_branch_resume_and_clean_hf_export(
     assert cb_resume.train_log_steps == [5, 6]
 
 
+def test_trainer_2d_contact_distill_wsd_power_branch_and_resume(tmp_path: Path) -> None:
+    """2D distill decay branched off a token-indexed wsd_power checkpoint normalizes & resumes."""
+    from oplm.data.sequence.collate import encode_teacher_contacts
+    from oplm.training.trainer import Trainer
+
+    seqs = [
+        "ACDEFGHIKLMNPQRSTVWY",
+        "MKTAYIAKQRQISFVKSHFSRQ",
+        "GIVEQCCTSICSLYQLENYCN",
+        "FVNQHLCGSHLVEALYLVCGERGFFYTPKT",
+    ] * 4
+    plain_shard = tmp_path / "plain.parquet"
+    pq.write_table(
+        pa.table({"sequence_id": [f"p{i}" for i in range(len(seqs))], "sequence": seqs}),
+        plain_shard,
+    )
+
+    # 1) Plain MLM under token-indexed wsd_power for 4 steps -> checkpoint-4 (power mult < 1.0)
+    stage1_dir = tmp_path / "stage1"
+    stage1_cfg = tiny_train_cfg(
+        stage1_dir,
+        plain_shard,
+        scheduler="wsd_power",
+        warmup_steps=1,
+        stable_steps=3,
+        max_steps=4,
+        log_every=1,
+        save_final=True,
+        pack_sequences=True,
+        tokens_per_step=128,
+        batch_tokens=128,
+        mask_prob=0.5,
+    )
+    stage1_cfg.train.wsd_power_alpha = 0.5
+    stage1_cfg.train.wsd_power_tokens = 128
+    Trainer(stage1_cfg).train()
+    ckpt4 = stage1_dir / "checkpoint-4"
+
+    rng = np.random.default_rng(19)
+    contacts = []
+    for s in seqs:
+        m = rng.uniform(0.0, 1.0, (len(s), len(s))).astype(np.float32)
+        contacts.append(encode_teacher_contacts(0.5 * (m + m.T), min_sep=6))
+    distill_shard = tmp_path / "distill_2d.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "sequence_id": [f"d{i}" for i in range(len(seqs))],
+                "sequence": seqs,
+                "teacher_contacts": pa.array(contacts, type=pa.large_binary()),
+                "teacher_neff_sqrt_l": pa.array([5.0] * len(seqs), type=pa.float32()),
+            }
+        ),
+        distill_shard,
+    )
+
+    # 2) Branch into 2D contact-distill decay (steps 4..8, stopping at 6 to test mid-decay resume)
+    stage2_dir = tmp_path / "stage2"
+    stage2_cfg = tiny_train_cfg(
+        stage2_dir,
+        plain_shard,
+        branch_from=str(ckpt4),
+        scheduler="wsd_power",
+        warmup_steps=1,
+        stable_steps=3,
+        max_steps=8,
+        log_every=1,
+        save_every=2,
+        save_final=True,
+        pack_sequences=True,
+        tokens_per_step=128,
+        batch_tokens=128,
+        mask_prob=0.5,
+    )
+    stage2_cfg.train.wsd_power_alpha = 0.5
+    stage2_cfg.train.wsd_power_tokens = 128
+    stage2_cfg.data.train = {
+        "distilled": {"path": str(distill_shard), "fraction": 0.5},
+        "plain": {"path": str(plain_shard), "fraction": 0.5},
+    }
+    stage2_cfg.distill = DistillConfig(
+        alpha=0.0,
+        contact_weight=1.0,
+        contact_head="attention",
+        contact_layers=2,
+        contact_min_sep=6,
+        contact_head_lr=1e-3,
+        contact_head_warmup_steps=1,
+        min_neff_sqrt_l=2.0,
+    )
+
+    trainer = Trainer(stage2_cfg)
+    assert isinstance(trainer.task, DistillMLMTask)
+    assert trainer.task._aux is not None
+    assert trainer.task._aux.aux_start_step == 4
+    saved_start_mult = trainer.task._aux.aux_start_mult
+    # Backbone has already decayed well below 1.0 under wsd_power, yet aux starts at peak 1e-3.
+    assert 0.0 < saved_start_mult < 0.9
+    assert trainer.task._aux.current_lr == pytest.approx(1e-3, rel=1e-5)
+
+    trainer.train()
+    # At max_steps=8, both backbone and aux have decayed cleanly to 0.0.
+    assert trainer.task._aux.current_lr == pytest.approx(0.0, abs=1e-12)
+
+    # 3) Resume from mid-decay checkpoint-6: power_schedule_state is restored BEFORE aux sync,
+    # so the resumed aux LR immediately sits at halfway (0.5e-3) and decays cleanly to 0.0.
+    resume_cfg = tiny_train_cfg(
+        stage2_dir,
+        plain_shard,
+        resume_from=str(stage2_dir / "checkpoint-6"),
+        scheduler="wsd_power",
+        warmup_steps=1,
+        stable_steps=3,
+        max_steps=8,
+        log_every=1,
+        save_final=True,
+        pack_sequences=True,
+        tokens_per_step=128,
+        batch_tokens=128,
+        mask_prob=0.5,
+    )
+    resume_cfg.train.wsd_power_alpha = 0.5
+    resume_cfg.train.wsd_power_tokens = 128
+    resume_cfg.data.train = stage2_cfg.data.train
+    resume_cfg.distill = stage2_cfg.distill
+
+    trainer_resume = Trainer(resume_cfg)
+    assert isinstance(trainer_resume.task, DistillMLMTask)
+    assert trainer_resume.task._aux is not None
+    assert trainer_resume.task._aux.aux_start_step == 4
+    assert trainer_resume.task._aux.aux_start_mult == pytest.approx(saved_start_mult, rel=1e-5)
+    assert trainer_resume.task._aux.current_lr == pytest.approx(0.5e-3, rel=1e-4)
+    trainer_resume.train()
+    assert trainer_resume.task._aux.current_lr == pytest.approx(0.0, abs=1e-12)
+
+
 def test_canon_self_check_slices_2d_contact_batch_past_row_four(tmp_path: Path) -> None:
     """_canon_self_check trims batches to 4 rows without indexing OOB in teacher_contact_meta."""
     from oplm.data.sequence.collate import encode_teacher_contacts
