@@ -834,3 +834,55 @@ def test_contact_distill_accepts_default_convert_tensor_orig_idx() -> None:
     )
     torch.testing.assert_close(ploss_t, ploss_np, atol=1e-6, rtol=1e-6)
     assert ppos_t == pytest.approx(ppos_np, abs=1e-6)
+
+
+def test_aux_contact_manager_honors_wsd_power_and_shared_power_state() -> None:
+    head = AttentionContactHead(num_layers=1, num_heads=2, attn_scales=(0.5,))
+    distill_cfg = DistillConfig(
+        contact_weight=1.0,
+        contact_head="attention",
+        contact_layers=1,
+        contact_head_lr=1e-3,
+        contact_head_warmup_steps=0,
+    )
+
+    # 1. Step-indexed wsd_power with custom wsd_power_alpha
+    step_cfg = TrainConfig(
+        scheduler="wsd_power",
+        lr=2e-3,
+        min_lr=0.0,
+        warmup_steps=10,
+        stable_steps=20,
+        max_steps=40,
+        wsd_power_alpha=0.75,
+        wsd_power_tokens=None,
+    )
+    mgr_step = AuxContactManager(head, distill_cfg, step_cfg, total_steps=40)
+    expected_s20 = 1e-3 * (1.0 + 10.0 / 10.0) ** (-0.75)
+    assert mgr_step.lr_for_step(20) == pytest.approx(expected_s20, rel=1e-6)
+    start_mult = (1.0 + 20.0 / 10.0) ** (-0.75)
+    assert mgr_step.lr_for_step(35) == pytest.approx(1e-3 * start_mult * 0.5, rel=1e-6)
+
+    # 2. Token-indexed wsd_power reading shared PowerScheduleState
+    power_state = PowerScheduleState(tokens_seen=0)
+    tok_cfg = TrainConfig(
+        scheduler="wsd_power",
+        lr=2e-3,
+        min_lr=0.0,
+        warmup_steps=4,
+        stable_steps=6,
+        max_steps=14,
+        wsd_power_alpha=0.5,
+        wsd_power_tokens=1000,
+    )
+    mgr_tok = AuxContactManager(head, distill_cfg, tok_cfg, total_steps=14, power_state=power_state)
+    assert mgr_tok.lr_for_step(2) == pytest.approx(1e-3 * 0.5, rel=1e-6)
+    power_state.tokens_seen = 400
+    assert mgr_tok.lr_for_step(4) == pytest.approx(1e-3, rel=1e-6)
+    assert power_state.warmup_end_tokens == 400
+    power_state.tokens_seen = 1400
+    assert mgr_tok.lr_for_step(8) == pytest.approx(1e-3 * (2.0 ** (-0.5)), rel=1e-6)
+    power_state.tokens_seen = 3400  # elapsed = 3000 -> (1 + 3)^(-0.5) = 0.5
+    assert mgr_tok.lr_for_step(10) == pytest.approx(1e-3 * 0.5, rel=1e-6)
+    assert mgr_tok.lr_for_step(12) == pytest.approx(1e-3 * 0.25, rel=1e-6)
+    assert mgr_tok.lr_for_step(14) == pytest.approx(0.0, abs=1e-12)

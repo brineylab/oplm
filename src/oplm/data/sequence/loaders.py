@@ -49,6 +49,23 @@ __all__ = ["DeviceDataLoader", "build_sequence_eval_dataloader", "build_train_da
 _EVAL_SEED = 42
 
 
+def _move_batch_mapping(batch: Mapping[str, Any], device: torch.device) -> dict[str, object]:
+    """Move tensor values (including nested mappings) to ``device`` and compute valid_tokens."""
+    moved: dict[str, object] = {}
+    for k, v in batch.items():
+        if isinstance(v, torch.Tensor):
+            moved[k] = v.to(device, non_blocking=True)
+        elif isinstance(v, Mapping):
+            moved[k] = _move_batch_mapping(v, device)
+        else:
+            moved[k] = v
+    if "valid_tokens" not in moved:
+        mask = batch.get("attention_mask")
+        if isinstance(mask, torch.Tensor) and mask.device.type == "cpu":
+            moved["valid_tokens"] = int(mask.sum().item())
+    return moved
+
+
 class DeviceDataLoader:
     """Device-placement wrapper for a self-sharding dataloader.
 
@@ -58,8 +75,8 @@ class DeviceDataLoader:
     1/N of its already-1/N stripe). This wrapper supplies the only two things ``prepare`` was
     providing: device placement and ``set_epoch`` forwarding.
 
-    Dict batches move tensor values; any other batch must implement `.to(device, non_blocking=...)`
-    and is moved as a whole.
+    Dict batches move tensor values (recursively for nested mappings); any other batch must
+    implement `.to(device, non_blocking=...)` and is moved as a whole.
     """
 
     def __init__(self, dataloader: DataLoader, device: torch.device) -> None:
@@ -84,15 +101,7 @@ class DeviceDataLoader:
             if isinstance(batch, Mapping):
                 # Count non-padding tokens on CPU before non-blocking H2D transfer so the
                 # training loop never has to call `attention_mask.sum().item()` on CUDA.
-                moved: dict[str, object] = {
-                    k: v.to(self._device, non_blocking=True) if isinstance(v, torch.Tensor) else v
-                    for k, v in batch.items()
-                }
-                if "valid_tokens" not in moved:
-                    mask = batch.get("attention_mask")
-                    if isinstance(mask, torch.Tensor) and mask.device.type == "cpu":
-                        moved["valid_tokens"] = int(mask.sum().item())
-                yield moved
+                yield _move_batch_mapping(batch, self._device)
             else:  # a batch object that owns its placement (oplm.fold.data.collate.FoldBatch)
                 yield batch.to(self._device, non_blocking=True)
 
