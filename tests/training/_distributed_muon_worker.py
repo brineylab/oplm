@@ -35,6 +35,6 @@ if __name__ == "__main__":
     import torch.distributed as dist
 
     dist.init_process_group(backend="gloo")
-    assert dist.get_world_size() == 2
+    assert dist.get_world_size() >= 2
     torch.save(run_steps(), Path(sys.argv[1]) / f"rank{dist.get_rank()}.pt")
     dist.destroy_process_group()

@@ -547,6 +547,7 @@ class EvoTask:
         accelerator: Accelerator,
         cfg: OplmConfig,
         total_steps: int,
+        *,
         power_state: PowerScheduleState | None = None,
     ) -> None:
         """Prepare optional 2D contact distillation head and apply optional warm-start weights."""
@@ -625,7 +626,14 @@ class EvoTask:
                 restore_anchor=restore_anchor,
             )
 
-    def step_aux(self, accelerator: Accelerator, max_grad_norm: float, global_step: int) -> None:
+    def step_aux(
+        self,
+        accelerator: Accelerator,
+        max_grad_norm: float,
+        global_step: int,
+        *,
+        advance_lr: bool = True,
+    ) -> None:
         """Step ``AuxContactManager`` only on optimizer windows that ran a distill batch."""
         ran = self._aux_ran_in_window
         self._aux_ran_in_window = False
@@ -634,7 +642,14 @@ class EvoTask:
         if isinstance(self._anchor_task, DistillMLMTask):
             if self._anchor_task._aux is not None:
                 self._anchor_task._aux.apply_lr_for_step(global_step)
-            self._anchor_task.step_aux(accelerator, max_grad_norm, global_step)
+            self._anchor_task.step_aux(
+                accelerator, max_grad_norm, global_step, advance_lr=advance_lr
+            )
+
+    def step_aux_schedule(self, global_step: int) -> None:
+        """Advance the auxiliary contact head's LR after post-step token counters update."""
+        if isinstance(self._anchor_task, DistillMLMTask):
+            self._anchor_task.step_aux_schedule(global_step)
 
     def aux_state_dict(self) -> dict[str, Any] | None:
         """Return auxiliary contact head/optimizer state for ``distill_aux.pt``, or ``None``."""

@@ -1167,7 +1167,12 @@ class Trainer:
                         if self.accelerator.sync_gradients:
                             step_aux = getattr(self.task, "step_aux", None)
                             if callable(step_aux):
-                                step_aux(self.accelerator, cfg.max_grad_norm, self.global_step)
+                                step_aux(
+                                    self.accelerator,
+                                    cfg.max_grad_norm,
+                                    self.global_step,
+                                    advance_lr=False,
+                                )
 
                 # Accumulate the per-micro-batch loss on-device so accumulation
                 # micro-batches do not force host syncs; read once at the optimizer
@@ -1249,6 +1254,9 @@ class Trainer:
                 self._power_schedule_state.tokens_seen = self.tokens_seen
                 for scheduler in self.schedulers:
                     scheduler.step()
+                step_aux_schedule = getattr(self.task, "step_aux_schedule", None)
+                if callable(step_aux_schedule):
+                    step_aux_schedule(self.global_step)
 
                 # Opportunistically commit a pending async save (Task 2.3) once every
                 # rank's local write has actually finished, not merely started --

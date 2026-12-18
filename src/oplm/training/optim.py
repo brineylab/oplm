@@ -324,16 +324,42 @@ def _newton_schulz(
     return x.mT if tall else x
 
 
+def _orthogonalize_stack(
+    stack: torch.Tensor,
+    *,
+    num_heads: int,
+    shape: torch.Size,
+    coefficients: tuple[float, float, float],
+    steps: int,
+    eps: float,
+) -> torch.Tensor:
+    """Run batched Newton-Schulz on a ``(k, rows, cols)`` bf16 stack (optionally per head)."""
+    if num_heads > 1:
+        head_dim = shape[0] // num_heads
+        return _newton_schulz(
+            stack.reshape(stack.size(0) * num_heads, head_dim, shape[1]),
+            coefficients,
+            steps,
+            eps,
+        ).reshape(stack.size(0), shape[0], shape[1])
+    return _newton_schulz(stack, coefficients, steps, eps)
+
+
 class Muon(torch.optim.Muon):
     """``torch.optim.Muon`` with batched Newton-Schulz, split across DDP ranks.
 
     Same update and same state (one ``momentum_buffer`` per parameter) as the base class,
     so checkpoints are interchangeable with it. Every rank updates every momentum buffer
     via vectorized ``_foreach`` ops, orthogonalizes only the matrices it owns
-    (round-robin, stacked by shape), and overlaps an asynchronous ``all_gather`` per shape
-    with Newton-Schulz on the next shape so every rank applies bit-identical updates. This
-    relies on DDP: full, identical gradients on every rank. A single process owns every
-    matrix and communicates nothing.
+    (balanced round-robin per shape bucket with a running rank cursor across buckets so
+    every shape uses all ranks and small shapes spread across ranks), and pipelines one
+    async collective in flight at a time so Newton-Schulz on shape ``k`` overlaps
+    communication of shape ``k - 1`` while keeping peak temporary VRAM bounded to a single
+    shape buffer. Each shape picks ``all_gather`` when ``world * per_rank <= 2 * N``
+    (minimum wire traffic when matrices outnumber ranks) and falls back to zero-padded
+    ``all_reduce(SUM)`` otherwise (avoiding ``world / N`` VRAM and IB padding blowups on
+    large multi-node runs). This relies on DDP: full, identical gradients on every rank. A
+    single process owns every matrix and communicates nothing.
     """
 
     @torch.no_grad()
@@ -346,21 +372,54 @@ class Muon(torch.optim.Muon):
         world, rank = (dist.get_world_size(), dist.get_rank()) if distributed else (1, 0)
         all_gather_fn = getattr(dist, "all_gather_single", dist.all_gather_into_tensor)
 
-        # Launch async all-gathers across all groups and shapes before waiting so
-        # Newton-Schulz on shape k+1 overlaps communication of shape k.
-        pending: list[
+        # Keep at most one collective in flight: compute NS for shape k while shape k-1's
+        # collective runs, then drain and free shape k-1's buffer before allocating shape k's.
+        in_flight: (
             tuple[
                 list[torch.Tensor],
                 list[int],
-                list[list[int]],
+                list[list[int]] | None,
                 torch.Tensor,
+                torch.Tensor | None,
                 object,
                 float,
                 float,
                 float,
             ]
-        ] = []
+            | None
+        ) = None
 
+        def _finish_pending() -> None:
+            nonlocal in_flight
+            if in_flight is None:
+                return
+            (
+                p_params,
+                p_indices,
+                p_owned_by_rank,
+                p_buf,
+                _p_local_buf,
+                p_work,
+                p_lr,
+                p_wd,
+                p_adjusted_lr,
+            ) = in_flight
+            in_flight = None
+            p_work.wait()  # ty: ignore[unresolved-attribute]  # torch.distributed.Work
+            if p_owned_by_rank is None:
+                updates = list(p_buf.unbind(0))
+            else:
+                ordered: list[torch.Tensor | None] = [None] * len(p_indices)
+                for r, slots in enumerate(p_owned_by_rank):
+                    for local_idx, slot in enumerate(slots):
+                        ordered[slot] = p_buf[r, local_idx]
+                updates = [u for u in ordered if u is not None]
+            shape_params = [p_params[i] for i in p_indices]
+            if p_wd != 0.0:
+                torch._foreach_mul_(shape_params, 1 - p_lr * p_wd)
+            torch._foreach_add_(shape_params, updates, alpha=-p_adjusted_lr)
+
+        owner_cursor = 0
         for group in self.param_groups:
             params: list[torch.Tensor] = []
             grads: list[torch.Tensor] = []
@@ -390,69 +449,90 @@ class Muon(torch.optim.Muon):
 
                 if not distributed:
                     stack = torch.stack([updates_in[i] for i in indices]).bfloat16()
-                    if num_heads > 1:
-                        head_dim = shape[0] // num_heads
-                        ortho = _newton_schulz(
-                            stack.reshape(len(indices) * num_heads, head_dim, shape[1]),
-                            group["ns_coefficients"],
-                            group["ns_steps"],
-                            group["eps"],
-                        ).reshape(len(indices), shape[0], shape[1])
-                    else:
-                        ortho = _newton_schulz(
-                            stack, group["ns_coefficients"], group["ns_steps"], group["eps"]
-                        )
+                    ortho = _orthogonalize_stack(
+                        stack,
+                        num_heads=num_heads,
+                        shape=shape,
+                        coefficients=group["ns_coefficients"],
+                        steps=group["ns_steps"],
+                        eps=group["eps"],
+                    )
                     shape_params = [params[i] for i in indices]
                     if wd != 0.0:
                         torch._foreach_mul_(shape_params, 1 - lr * wd)
                     torch._foreach_add_(shape_params, list(ortho.unbind(0)), alpha=-adjusted_lr)
                     continue
 
-                # Ownership counts across the whole group, so a shape with fewer matrices
-                # than ranks does not pile onto rank 0.
-                owned_by_rank = [
-                    [slot for slot, i in enumerate(indices) if i % world == r] for r in range(world)
-                ]
-                per_rank = max(len(slots) for slots in owned_by_rank)
-                local_buf = torch.empty((per_rank, *shape), dtype=torch.bfloat16, device=device)
+                # Contiguous round-robin within each shape (advancing owner_cursor across
+                # shapes) guarantees per_rank == ceil(N / world) without modulo resonance
+                # (e.g. 8 Muon weights/layer pinning down_proj onto 1/8 of ranks) while
+                # still spreading small shapes across different ranks.
+                n_mats = len(indices)
+                owned_by_rank: list[list[int]] = [[] for _ in range(world)]
+                for slot in range(n_mats):
+                    owned_by_rank[(owner_cursor + slot) % world].append(slot)
+                owner_cursor = (owner_cursor + n_mats) % world
+                per_rank = (n_mats + world - 1) // world
                 owned = owned_by_rank[rank]
+
+                ortho: torch.Tensor | None = None
                 if owned:
                     stack = torch.stack([updates_in[indices[slot]] for slot in owned]).bfloat16()
-                    if num_heads > 1:
-                        head_dim = shape[0] // num_heads
-                        ortho = _newton_schulz(
-                            stack.reshape(len(owned) * num_heads, head_dim, shape[1]),
-                            group["ns_coefficients"],
-                            group["ns_steps"],
-                            group["eps"],
-                        ).reshape(len(owned), shape[0], shape[1])
-                    else:
-                        ortho = _newton_schulz(
-                            stack, group["ns_coefficients"], group["ns_steps"], group["eps"]
-                        )
-                    local_buf[: len(owned)].copy_(ortho)
+                    ortho = _orthogonalize_stack(
+                        stack,
+                        num_heads=num_heads,
+                        shape=shape,
+                        coefficients=group["ns_coefficients"],
+                        steps=group["ns_steps"],
+                        eps=group["eps"],
+                    )
 
-                gathered = torch.empty(
-                    (world, per_rank, *shape), dtype=torch.bfloat16, device=device
-                )
-                work = all_gather_fn(
-                    gathered.view(world * per_rank, *shape), local_buf, async_op=True
-                )
-                pending.append(
-                    (params, indices, owned_by_rank, gathered, work, lr, wd, adjusted_lr)
-                )
+                # Drain and free the previous shape's communication buffer now that this
+                # shape's Newton-Schulz has overlapped with it.
+                _finish_pending()
 
-        for params, indices, owned_by_rank, gathered, work, lr, wd, adjusted_lr in pending:
-            work.wait()  # ty: ignore[unresolved-attribute]  # torch.distributed.Work
-            ordered: list[torch.Tensor | None] = [None] * len(indices)
-            for r, slots in enumerate(owned_by_rank):
-                for local_idx, slot in enumerate(slots):
-                    ordered[slot] = gathered[r, local_idx]
-            shape_params = [params[i] for i in indices]
-            updates = [u for u in ordered if u is not None]
-            if wd != 0.0:
-                torch._foreach_mul_(shape_params, 1 - lr * wd)
-            torch._foreach_add_(shape_params, updates, alpha=-adjusted_lr)
+                if world * per_rank <= 2 * n_mats:
+                    local_buf = torch.empty((per_rank, *shape), dtype=torch.bfloat16, device=device)
+                    if ortho is not None:
+                        local_buf[: len(owned)].copy_(ortho)
+                    gathered = torch.empty(
+                        (world, per_rank, *shape), dtype=torch.bfloat16, device=device
+                    )
+                    work = all_gather_fn(
+                        gathered.view(world * per_rank, *shape), local_buf, async_op=True
+                    )
+                    in_flight = (
+                        params,
+                        indices,
+                        owned_by_rank,
+                        gathered,
+                        local_buf,
+                        work,
+                        lr,
+                        wd,
+                        adjusted_lr,
+                    )
+                else:
+                    updates = torch.zeros((n_mats, *shape), dtype=torch.bfloat16, device=device)
+                    if ortho is not None:
+                        if len(owned) == 1:
+                            updates[owned[0]].copy_(ortho[0])
+                        else:
+                            updates[owned] = ortho
+                    work = dist.all_reduce(updates, op=dist.ReduceOp.SUM, async_op=True)
+                    in_flight = (
+                        params,
+                        indices,
+                        None,
+                        updates,
+                        None,
+                        work,
+                        lr,
+                        wd,
+                        adjusted_lr,
+                    )
+
+        _finish_pending()
         return loss
 
 

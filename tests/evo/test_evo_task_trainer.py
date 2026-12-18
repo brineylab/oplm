@@ -507,9 +507,11 @@ def test_evo_task_distill_anchor_gates_aux_contact_manager(
         accelerator: Any,
         max_grad_norm: float,
         global_step: int,
+        *,
+        advance_lr: bool = True,
     ) -> None:
         aux_step_calls.append(global_step)
-        orig_aux_step(self, accelerator, max_grad_norm, global_step)
+        orig_aux_step(self, accelerator, max_grad_norm, global_step, advance_lr=advance_lr)
 
     monkeypatch.setattr(AuxContactManager, "step", _spy_aux_step)
 
@@ -831,11 +833,13 @@ def test_evo_distill_warmup_steps_applies_live_lr_on_first_distill_step(
         accelerator: Any,
         max_grad_norm: float,
         global_step: int,
+        *,
+        advance_lr: bool = True,
     ) -> None:
         lr_before_opt = self.current_lr
         expected_lr = self.lr_for_step(global_step)
         before_weights = {k: v.detach().clone() for k, v in self.head.state_dict().items()}
-        orig_step(self, accelerator, max_grad_norm, global_step)
+        orig_step(self, accelerator, max_grad_norm, global_step, advance_lr=advance_lr)
         after_weights = self.head.state_dict()
         max_delta = max(
             float((after_weights[k] - before_weights[k]).abs().max().item()) for k in before_weights
