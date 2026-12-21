@@ -739,6 +739,8 @@ class DistillConfig:
     contact_pair_dim: int = 128
     contact_head_lr: float = 1e-3
     contact_head_warmup_steps: int = 200
+    contact_head_nonneg: bool = False
+    contact_head_max_norm: float | None = None
     contact_max_chunk_pairs: int = 2_000_000
     contact_max_residues: int | None = None
 
@@ -805,6 +807,26 @@ class DistillConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"distill.{name} must be finite and > 0, got {value!r}")
+        if not isinstance(self.contact_head_nonneg, bool):
+            raise ValueError(
+                f"distill.contact_head_nonneg must be a bool, got {self.contact_head_nonneg!r}"
+            )
+        if self.contact_head_max_norm is not None and (
+            isinstance(self.contact_head_max_norm, bool)
+            or not math.isfinite(self.contact_head_max_norm)
+            or self.contact_head_max_norm <= 0.0
+        ):
+            raise ValueError(
+                "distill.contact_head_max_norm must be finite and > 0 or null, "
+                f"got {self.contact_head_max_norm!r}"
+            )
+        if (
+            self.contact_head_nonneg or self.contact_head_max_norm is not None
+        ) and self.contact_head != "attention":
+            raise ValueError(
+                "distill.contact_head_nonneg and distill.contact_head_max_norm are only "
+                f"supported with distill.contact_head='attention', got {self.contact_head!r}"
+            )
         if self.contact_max_residues is not None and (
             isinstance(self.contact_max_residues, bool)
             or not isinstance(self.contact_max_residues, int)

@@ -834,3 +834,75 @@ def test_contact_distill_accepts_default_convert_tensor_orig_idx() -> None:
     )
     torch.testing.assert_close(ploss_t, ploss_np, atol=1e-6, rtol=1e-6)
     assert ppos_t == pytest.approx(ppos_np, abs=1e-6)
+
+
+def test_contact_head_constraint_config_validation() -> None:
+    cfg = DistillConfig(
+        contact_weight=4.0,
+        contact_head="attention",
+        contact_head_nonneg=True,
+        contact_head_max_norm=8.0,
+    )
+    assert cfg.contact_head_nonneg is True
+    assert cfg.contact_head_max_norm == pytest.approx(8.0)
+
+    for bad_kwargs in (
+        {"contact_head_nonneg": 1},
+        {"contact_head_max_norm": 0.0},
+        {"contact_head_max_norm": -2.0},
+        {"contact_head_max_norm": float("nan")},
+        {"contact_head_max_norm": True},
+        {"contact_head": "pair", "contact_head_nonneg": True},
+        {"contact_head": "pair", "contact_head_max_norm": 5.0},
+    ):
+        with pytest.raises(ValueError):
+            DistillConfig(contact_weight=1.0, **bad_kwargs)
+
+
+def test_aux_contact_manager_enforces_nonneg_and_max_norm() -> None:
+    class _DummyAccelerator:
+        optimizer_step_was_skipped = False
+
+    head = AttentionContactHead(num_layers=2, num_heads=4, attn_scales=(0.25, 0.25), nonneg=True)
+    assert float(head.proj.weight.min().item()) >= 0.0
+
+    distill_cfg = DistillConfig(
+        contact_weight=4.0,
+        contact_head="attention",
+        contact_layers=2,
+        contact_head_lr=0.5,
+        contact_head_warmup_steps=0,
+        contact_head_nonneg=True,
+        contact_head_max_norm=2.0,
+    )
+    train_cfg = TrainConfig(scheduler="wsd_linear", warmup_steps=1, stable_steps=100, max_steps=110)
+    mgr = AuxContactManager(head, distill_cfg, train_cfg, total_steps=110)
+    mgr.sync_schedule(0, fresh_start=True)
+
+    # Push some weights strongly positive, others strongly negative, and push bias strongly negative
+    grad_w = torch.tensor([[-5.0, -5.0, 5.0, 5.0, -5.0, 5.0, -5.0, 5.0]])
+    for step in range(10):
+        head.proj.weight.grad = grad_w.clone()
+        head.proj.bias.grad = torch.tensor([5.0])
+        mgr.step(_DummyAccelerator(), max_grad_norm=0.0, global_step=step)  # type: ignore[arg-type]
+
+    w = head.proj.weight.detach().view(-1)
+    assert float(w.min().item()) >= 0.0
+    assert float(w.norm().item()) == pytest.approx(2.0, rel=1e-5)
+    assert mgr.weight_norm == pytest.approx(2.0, rel=1e-5)
+    # Negative-pushed entries hit 0; positive-pushed entries are strictly > 0
+    assert float(w[2].item()) == 0.0 and float(w[0].item()) > 0.0
+    # Bias remains unconstrained and moved well past max_norm
+    assert float(head.proj.bias.item()) < -5.0
+
+    # Branching from an unconstrained saved checkpoint with reset_hparams=True projects immediately
+    unconstrained = mgr.state_dict()
+    unconstrained["head"]["proj.weight"] = torch.tensor(
+        [[10.0, -8.0, 10.0, -4.0, 0.0, 0.0, 0.0, 0.0]]
+    )
+    unconstrained["head"]["proj.bias"] = torch.tensor([-6.5])
+    mgr.load_state_dict(unconstrained, reset_hparams=True)
+    w_loaded = head.proj.weight.detach().view(-1)
+    assert float(w_loaded.min().item()) >= 0.0
+    assert float(w_loaded.norm().item()) == pytest.approx(2.0, rel=1e-5)
+    assert float(head.proj.bias.item()) == pytest.approx(-6.5)

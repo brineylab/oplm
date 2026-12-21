@@ -406,5 +406,7 @@ class DistillMLMTask(MLMTask):
                 loss = loss + self._distill.contact_weight * loss_contact
                 metrics["loss_contact"] = float(loss_contact.detach().item())
                 metrics["contact_pos_rate"] = float(pos_rate)
+                if self._aux.weight_norm is not None:
+                    metrics["contact_head_weight_norm"] = self._aux.weight_norm
 
         return StepResult(loss=loss, tokens=tokens, samples=samples, metrics=metrics)
