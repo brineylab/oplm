@@ -359,6 +359,8 @@ class AttentionContactHead(nn.Module):
         num_layers: int,
         num_heads: int,
         attn_scales: Sequence[float],
+        *,
+        nonneg: bool = False,
     ) -> None:
         super().__init__()
         if len(attn_scales) != num_layers:
@@ -369,7 +371,10 @@ class AttentionContactHead(nn.Module):
         self.num_heads = num_heads
         self.attn_scales = tuple(float(s) for s in attn_scales)
         self.proj = nn.Linear(num_layers * num_heads, 1, bias=True)
-        nn.init.trunc_normal_(self.proj.weight, mean=0.0, std=0.01, a=-0.02, b=0.02)
+        if nonneg:
+            nn.init.uniform_(self.proj.weight, 0.0, 0.02)
+        else:
+            nn.init.trunc_normal_(self.proj.weight, mean=0.0, std=0.01, a=-0.02, b=0.02)
         nn.init.constant_(self.proj.bias, -3.0)
         self._layer_fn: Callable[..., Tensor] = _attn_layer_logits
 
@@ -521,7 +526,9 @@ def build_contact_head(
             float(backbone.layers[exec_order[idx]].attention.attn_scale) for idx in qk_layers
         )
         num_heads = int(lm.config.num_attention_heads)
-        return AttentionContactHead(k, num_heads, attn_scales), qk_layers
+        return AttentionContactHead(
+            k, num_heads, attn_scales, nonneg=distill_cfg.contact_head_nonneg
+        ), qk_layers
     if distill_cfg.contact_head == "pair":
         hidden_size = int(lm.config.hidden_size)
         return PairContactHead(k, hidden_size, distill_cfg.contact_pair_dim), None
@@ -722,6 +729,12 @@ class AuxContactManager:
         self._base_lr = float(distill_cfg.contact_head_lr)
         self._warmup_steps = int(distill_cfg.contact_head_warmup_steps)
         self._backbone_warmup_steps = int(train_cfg.warmup_steps)
+        self._nonneg = bool(distill_cfg.contact_head_nonneg)
+        self._max_norm = (
+            float(distill_cfg.contact_head_max_norm)
+            if distill_cfg.contact_head_max_norm is not None
+            else None
+        )
         self._weight_decay = 0.01
         min_ratio = train_cfg.min_lr / train_cfg.lr if train_cfg.lr > 0 else 0.0
         self._schedule_fn = get_schedule_fn(
@@ -743,6 +756,7 @@ class AuxContactManager:
             weight_decay=self._weight_decay,
         )
         self.bce_fn: Callable[..., tuple[Tensor, Tensor]] = _dense_chunk_bce
+        self._enforce_weight_constraints()
         first_param = next(self.head.parameters(), None)
         if train_cfg.compile and first_param is not None and first_param.device.type == "cuda":
             compile_kernels = getattr(self.head, "compile_kernels", None)
@@ -770,6 +784,32 @@ class AuxContactManager:
     @property
     def current_lr(self) -> float:
         return float(self.optimizer.param_groups[0]["lr"])
+
+    @property
+    def weight_norm(self) -> float | None:
+        """L2 norm of ``AttentionContactHead.proj.weight``, or ``None`` for other heads."""
+        if not isinstance(self.head, AttentionContactHead):
+            return None
+        return float(self.head.proj.weight.detach().float().norm().item())
+
+    @torch.no_grad()
+    def _enforce_weight_constraints(self) -> None:
+        """Project ``AttentionContactHead.proj.weight`` onto ``{w >= 0, ||w||_2 <= max_norm}``.
+
+        Clamping onto the non-negative orthant followed by L2-ball scaling is the exact
+        Euclidean projection onto their intersection. ``proj.bias`` stays unconstrained.
+        """
+        if not isinstance(self.head, AttentionContactHead):
+            return
+        if not self._nonneg and self._max_norm is None:
+            return
+        w = self.head.proj.weight
+        if self._nonneg:
+            w.clamp_(min=0.0)
+        if self._max_norm is not None:
+            norm = w.float().norm()
+            scale = torch.clamp(self._max_norm / norm.clamp(min=1e-12), max=1.0).to(w.dtype)
+            w.mul_(scale)
 
     def _apply_lr(self, step: int) -> None:
         lr = self.lr_for_step(step)
@@ -831,6 +871,7 @@ class AuxContactManager:
             torch.nn.utils.clip_grad_norm_(self.head.parameters(), max_grad_norm)
 
         self.optimizer.step()
+        self._enforce_weight_constraints()
         self.optimizer.zero_grad(set_to_none=True)
         if advance_lr:
             self._apply_lr(global_step + 1)
@@ -886,3 +927,4 @@ class AuxContactManager:
             for group in self.optimizer.param_groups:
                 group["lr"] = self._base_lr
                 group["weight_decay"] = self._weight_decay
+            self._enforce_weight_constraints()
