@@ -237,7 +237,7 @@ class DistillMLMTask(MLMTask):
         if qk_layers is None:
             lm: Any = model
             effective_depth = len(lm.oplm.backbone.layer_execution_order)
-            k = self._distill.contact_layers
+            k = self._distill.resolve_contact_layers(effective_depth)
             self._hidden_layers = tuple(range(effective_depth - k, effective_depth))
         else:
             self._hidden_layers = None

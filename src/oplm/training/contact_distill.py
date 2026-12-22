@@ -515,11 +515,7 @@ def build_contact_head(
     backbone: Any = lm.oplm.backbone
     exec_order: list[int] = list(backbone.layer_execution_order)
     effective_depth = len(exec_order)
-    k = distill_cfg.contact_layers
-    if k > effective_depth:
-        raise ValueError(
-            f"distill.contact_layers ({k}) exceeds model effective depth ({effective_depth})"
-        )
+    k = distill_cfg.resolve_contact_layers(effective_depth)
     if distill_cfg.contact_head == "attention":
         qk_layers = tuple(range(effective_depth - k, effective_depth))
         attn_scales = tuple(

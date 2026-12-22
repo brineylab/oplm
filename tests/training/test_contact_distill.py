@@ -906,3 +906,29 @@ def test_aux_contact_manager_enforces_nonneg_and_max_norm() -> None:
     assert float(w_loaded.min().item()) >= 0.0
     assert float(w_loaded.norm().item()) == pytest.approx(2.0, rel=1e-5)
     assert float(head.proj.bias.item()) == pytest.approx(-6.5)
+
+
+def test_contact_layer_frac_validation_and_resolution() -> None:
+    from oplm.config import OplmConfig, validate_distill_compat
+
+    cfg = DistillConfig(contact_weight=4.0, contact_layer_frac=0.25)
+    assert cfg.resolve_contact_layers(24) == 6
+    assert cfg.resolve_contact_layers(32) == 8
+    assert cfg.resolve_contact_layers(36) == 9
+    assert cfg.resolve_contact_layers(50) == 12
+    assert cfg.resolve_contact_layers(2) == 1
+    assert DistillConfig(contact_weight=4.0, contact_layer_frac=1.0).resolve_contact_layers(8) == 8
+
+    # Setting contact_layer_frac allows shallow models even when default contact_layers=6 > depth
+    shallow = OplmConfig(model={"num_hidden_layers": 2}, distill=cfg)
+    validate_distill_compat(shallow)
+
+    # Without contact_layer_frac, integer contact_layers > depth still raises
+    with pytest.raises(ValueError, match="exceeds model effective depth"):
+        validate_distill_compat(
+            OplmConfig(model={"num_hidden_layers": 2}, distill=DistillConfig(contact_weight=4.0))
+        )
+
+    for bad in (0.0, -0.25, 1.05, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="contact_layer_frac"):
+            DistillConfig(contact_weight=1.0, contact_layer_frac=bad)  # type: ignore[arg-type]
