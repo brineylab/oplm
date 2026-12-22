@@ -285,6 +285,7 @@ class Trainer:
 
         from oplm.config import (
             validate_distill_compat,
+            validate_evo_compat,
             validate_fold_compat,
             validate_parallelism_compat,
             validate_token_batching,
@@ -298,10 +299,15 @@ class Trainer:
         self._data_fingerprint = train_data_fingerprint(cfg.data.train)
         self.callbacks = list(callbacks or [])
         # Objective-specific model/data/step (docs/training.md, "Training tasks"). The default
-        # reproduces MLM training; distill blocks select DistillMLMTask; fold blocks select
-        # FoldTask lazily so MLM runs never import oplm.fold.
+        # reproduces MLM training; evo blocks select EvoTask lazily (before distill so B3 runs
+        # with both evo: and distill: select EvoTask); distill blocks select DistillMLMTask;
+        # fold blocks select FoldTask lazily so MLM runs never import oplm.fold.
         if task is not None:
             self.task: TrainTask = task
+        elif cfg.evo is not None:
+            from oplm.evo.training import EvoTask
+
+            self.task = EvoTask(cfg.evo, distill_cfg=cfg.distill)
         elif cfg.distill is not None:
             self.task = DistillMLMTask(cfg.distill)
         elif cfg.fold is not None:
@@ -317,6 +323,7 @@ class Trainer:
         validate_parallelism_compat(cfg)
         validate_distill_compat(cfg)
         validate_fold_compat(cfg)
+        validate_evo_compat(cfg)
         validate_token_batching(cfg)
 
         # Drain trigger (Task 1.5): SIGUSR1/SIGTERM handlers plus the Slurm
@@ -661,8 +668,16 @@ class Trainer:
             model = model.to(self.accelerator.device)
 
         # Optimizer and dataloader
-        optimizers = build_optimizers(model, cfg.train)
+        evo_head_lr_mult = (
+            cfg.evo.evo_head_lr_mult
+            if cfg.evo is not None
+            else float(getattr(self.task, "evo_head_lr_mult", 1.0))
+        )
+        optimizers = build_optimizers(model, cfg.train, evo_head_lr_mult=evo_head_lr_mult)
         _status("[dim]Loading training data...[/dim]")
+        set_grad_accum_fn = getattr(self.task, "set_grad_accum_fn", None)
+        if callable(set_grad_accum_fn):
+            set_grad_accum_fn(lambda: self._active_grad_accum)
         dataloader = self.task.build_dataloader(cfg)
         raw_dataset_size = self._get_dataset_size_from_dataloader(dataloader)
 
@@ -1088,7 +1103,7 @@ class Trainer:
                                 "lower train.batch_tokens or set data.drop_last=false)"
                             ) from None
                 self._window_data_wait += time.perf_counter() - data_t0
-                if self._token_mode:
+                if self._token_mode and batch.get("stream_position") is not None:
                     # The DataLoader turns the tag's tuples into lists. A mix's tag is
                     # (draws, per-source (pass, offset)); its draws are the resume position.
                     worker_id, rows_emitted, tag = batch["stream_position"]
@@ -2048,6 +2063,15 @@ class Trainer:
                 "warmup_end_tokens": self._power_schedule_state.warmup_end_tokens,
                 "decay_start_mult": self._power_schedule_state.decay_start_mult,
             }
+        task_state_fn = getattr(self.task, "checkpoint_state", None)
+        if callable(task_state_fn):
+            task_state = task_state_fn(
+                self.accelerator,
+                token_mode=self._token_mode,
+                per_rank_batch=0 if self._token_mode else self.cfg.train.batch_size,
+            )
+            if task_state is not None:
+                extra_state["task_state"] = task_state
         return extra_state
 
     def _restore_power_schedule_state(
@@ -2101,6 +2125,9 @@ class Trainer:
         self.epoch = state["epoch"]
         self.tokens_seen = state["tokens_seen"]
         self._sync_batch_schedule()
+        restore_cadence = getattr(self.task, "restore_checkpoint_cadence", None)
+        if callable(restore_cadence):
+            restore_cadence(state.get("task_state"))
         self._restore_power_schedule_state(state, keep_decay_start=True)
         sync_aux = getattr(self.task, "sync_aux_schedule", None)
         if callable(sync_aux):
@@ -2181,12 +2208,15 @@ class Trainer:
             scheduler._last_lr = [group["lr"] for group in inner.param_groups]
 
         self.global_step = state["global_step"]
-        sync_aux = getattr(self.task, "sync_aux_schedule", None)
-        if callable(sync_aux):
-            sync_aux(self.global_step, fresh_start=not state.get("distill_aux_restored", False))
         self.epoch = state["epoch"]
         self.tokens_seen = state["tokens_seen"]
         self._sync_batch_schedule()
+        restore_cadence = getattr(self.task, "restore_checkpoint_cadence", None)
+        if callable(restore_cadence):
+            restore_cadence(state.get("task_state"))
+        sync_aux = getattr(self.task, "sync_aux_schedule", None)
+        if callable(sync_aux):
+            sync_aux(self.global_step, fresh_start=not state.get("distill_aux_restored", False))
         self._samples_seen = int(
             state.get("samples_seen", self.global_step * self._global_effective_batch_size())
         )
@@ -2196,12 +2226,13 @@ class Trainer:
         self._step_local_samples = 0
 
         config_path = checkpoint_dir / "config.yaml"
+        ckpt_cfg = load_config(["--config", str(config_path)]) if config_path.is_file() else None
         saved = state.get("cursor")
         saved_fp = saved.get("data_fingerprint") if isinstance(saved, dict) else None
         if saved_fp is not None:
             differs = saved_fp != self._data_fingerprint
-        elif config_path.is_file():
-            differs = load_config(["--config", str(config_path)]).data.train != self.cfg.data.train
+        elif ckpt_cfg is not None:
+            differs = ckpt_cfg.data.train != self.cfg.data.train
         else:
             differs = False
         if differs:
@@ -2211,7 +2242,10 @@ class Trainer:
                 self.epoch,
             )
             state.pop("cursor", None)
-        self._resume_data_cursor(state, str(checkpoint_dir))
+        restore_anchor = (
+            ckpt_cfg is None or ckpt_cfg.data.anchor_train == self.cfg.data.anchor_train
+        )
+        self._resume_data_cursor(state, str(checkpoint_dir), restore_anchor=restore_anchor)
 
         logger.info(
             "Branched from checkpoint %s (step=%d, epoch=%d, tokens=%d); lr=%s "
@@ -2227,7 +2261,13 @@ class Trainer:
             self.cfg.train.max_steps,
         )
 
-    def _resume_data_cursor(self, state: dict[str, Any], checkpoint_dir: str) -> None:
+    def _resume_data_cursor(
+        self,
+        state: dict[str, Any],
+        checkpoint_dir: str,
+        *,
+        restore_anchor: bool = True,
+    ) -> None:
         """Restore ``self._batches_in_epoch`` and arm the dataset's resume skip, or bypass.
 
         Three cases (Task 3.3):
@@ -2336,6 +2376,19 @@ class Trainer:
                 f"or coverage. Mismatched field(s): {'; '.join(mismatches)}. To resume "
                 "anyway (restarting the epoch's data position from row 0 instead of "
                 "resuming it), set train.resume_data_position=false."
+            )
+
+        restore_task_cursor = getattr(self.task, "restore_checkpoint_cursor", None)
+        if callable(restore_task_cursor) and state.get("task_state") is not None:
+            restore_task_cursor(
+                state["task_state"],
+                rank=self.accelerator.process_index,
+                world_size=world_size,
+                num_workers=num_workers,
+                per_rank_batch=0 if self._token_mode else self.cfg.train.batch_size,
+                token_mode=self._token_mode,
+                restore_evo=True,
+                restore_anchor=restore_anchor,
             )
 
         if self._token_mode:
@@ -2599,7 +2652,8 @@ class Trainer:
 
         from oplm.model.canon_kernel import canon_self_check
 
-        rows = batch["input_ids"].shape[0]
+        target = batch["evo_batch"] if batch.get("mode") == "evo_plus_anchor" else batch
+        rows = target["input_ids"].shape[0]
         keep_rows = min(4, rows)
         small = {
             k: v[:keep_rows]
@@ -2610,13 +2664,43 @@ class Trainer:
                 and v.shape[0] == rows
             )
             else v
-            for k, v in batch.items()
+            for k, v in target.items()
             if k != "cu_seqlens"
         }
         if "teacher_contact_meta" in small and small["teacher_contact_meta"]:
             small["teacher_contact_meta"] = [
                 m for m in small["teacher_contact_meta"] if m[0] < keep_rows
             ]
+        if target.get("mode") == "evo" and rows > keep_rows:
+            width = target["input_ids"].shape[1]
+            max_flat = keep_rows * width
+            if "sub_indices" in target:
+                sub_mask = target["sub_indices"] < max_flat
+                small["sub_indices"] = target["sub_indices"][sub_mask]
+                small["sub_targets"] = target["sub_targets"][sub_mask]
+            if "del_indices" in target:
+                small["del_indices"] = target["del_indices"][target["del_indices"] < max_flat]
+            if "ins_indices" in target:
+                ins_mask = target["ins_indices"] < max_flat
+                small["ins_indices"] = target["ins_indices"][ins_mask]
+                small["ins_counts"] = target["ins_counts"][ins_mask]
+                small["ins_targets"] = target["ins_targets"][ins_mask]
+            if "seq_idx" in small and "seq_lengths" in target:
+                seq_idx_sub = small["seq_idx"]
+                kept_seqs = torch.unique(seq_idx_sub[seq_idx_sub >= 0], sorted=True)
+                remap = torch.full(
+                    (target["seq_lengths"].numel(),),
+                    -1,
+                    dtype=torch.long,
+                    device=seq_idx_sub.device,
+                )
+                remap[kept_seqs] = torch.arange(kept_seqs.numel(), device=seq_idx_sub.device)
+                small["seq_idx"] = torch.where(
+                    seq_idx_sub >= 0, remap[seq_idx_sub.clamp(min=0)], -1
+                )
+                for seq_key in ("seq_lengths", "seq_t_rem", "seq_distance_t"):
+                    if seq_key in target:
+                        small[seq_key] = target[seq_key][kept_seqs]
 
         def run_forward() -> None:
             with self.accelerator.autocast():
@@ -3018,6 +3102,9 @@ def _config_to_flat_dict(cfg: OplmConfig) -> dict[str, Any]:
     if cfg.distill is not None:
         for key, value in asdict(cfg.distill).items():
             flat[f"distill/{key}"] = value
+    if cfg.evo is not None:
+        for key, value in asdict(cfg.evo).items():
+            flat[f"evo/{key}"] = value
     return flat
 
 

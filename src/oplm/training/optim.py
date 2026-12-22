@@ -134,7 +134,24 @@ def _depth_lr_multiplier(name: str, model_config: OplmConfig, cfg: TrainConfig) 
     ) ** cfg.mup_depth_lr_exponent
 
 
-def partition_optimizer_params(model: nn.Module, cfg: TrainConfig) -> OptimizerParamGroups:
+def _is_evo_param(name: str) -> bool:
+    """Return True for evolutionary conditioning, lock embedding, FiLM, and CTMC head params."""
+    return (
+        name.startswith("evo_head.")
+        or ".evo_conditioner." in name
+        or name.startswith("evo_conditioner.")
+        or name.endswith(".evo_lock_embed")
+        or name == "evo_lock_embed"
+        or ".evo_film." in name
+    )
+
+
+def partition_optimizer_params(
+    model: nn.Module,
+    cfg: TrainConfig,
+    *,
+    evo_head_lr_mult: float = 1.0,
+) -> OptimizerParamGroups:
     """Split model parameters into depth-aware Muon and width/depth-aware AdamW groups.
 
     The AdamW path preserves the existing OPLM grouping rules. The Muon path
@@ -142,10 +159,15 @@ def partition_optimizer_params(model: nn.Module, cfg: TrainConfig) -> OptimizerP
     weights and keep embeddings, biases, norms, classifier weights, and other
     non-2D parameters on AdamW. Repeated-block parameters receive the configured
     depth LR multiplier, composed with μP width scaling for AdamW parameters.
+    Newly introduced ``evo_*`` parameters additionally scale their LR multiplier
+    by ``evo_head_lr_mult``.
 
     Args:
         model: The model whose parameters should be partitioned.
         cfg: Training configuration.
+        evo_head_lr_mult: LR multiplier applied to all ``evo_*`` parameters
+            (``evo_head.*``, ``evo_conditioner.*``, ``evo_lock_embed``,
+            ``*.evo_film.*``) across both Muon and AdamW groups.
 
     Returns:
         Partitioned optimizer parameter groups.
@@ -181,6 +203,7 @@ def partition_optimizer_params(model: nn.Module, cfg: TrainConfig) -> OptimizerP
 
         parent, attr = owner[id(param)]
         depth_mult = _depth_lr_multiplier(name, model_config, cfg)
+        evo_mult = evo_head_lr_mult if _is_evo_param(name) else 1.0
         source, target = "", 0.0
         if param.ndim <= 1:  # norm gains and biases, residual gates, lambdas, scales
             init = _init_value(parent, attr, model_config)
@@ -193,14 +216,19 @@ def partition_optimizer_params(model: nn.Module, cfg: TrainConfig) -> OptimizerP
             # Identity-initialized continuous-time / recurrence matrices stay on AdamW
             # with weight_decay=0.0 (never Muon, never decayed toward 0).
             pass
-        elif cfg.optimizer == "muon" and param.ndim == 2 and not name.startswith("lm_head."):
+        elif (
+            cfg.optimizer == "muon"
+            and param.ndim == 2
+            and min(param.shape) > 1  # keep degenerate rank-1 2D weights (e.g. (16, 1)) on AdamW
+            and not name.startswith(("lm_head.", "evo_head."))
+        ):
             num_heads = _muon_num_heads(name, param, model_config, cfg)
-            muon_buckets.setdefault((depth_mult, num_heads), []).append(param)
+            muon_buckets.setdefault((depth_mult * evo_mult, num_heads), []).append(param)
             continue
         elif cfg.weight_decay:
             source = "weight_decay"
 
-        lr_mult = mup_lr_multiplier(name, param, model_config) * depth_mult
+        lr_mult = mup_lr_multiplier(name, param, model_config) * depth_mult * evo_mult
         adamw_buckets.setdefault((source, target, lr_mult), []).append(param)
 
     muon_groups = [
@@ -546,7 +574,12 @@ def _build_adamw_optimizer(
     )
 
 
-def build_optimizer(model: nn.Module, cfg: TrainConfig) -> torch.optim.Optimizer:
+def build_optimizer(
+    model: nn.Module,
+    cfg: TrainConfig,
+    *,
+    evo_head_lr_mult: float = 1.0,
+) -> torch.optim.Optimizer:
     """Build the primary optimizer for the configured training mode.
 
     For ``optimizer="adamw"``, this is the single AdamW optimizer. For
@@ -556,19 +589,26 @@ def build_optimizer(model: nn.Module, cfg: TrainConfig) -> torch.optim.Optimizer
     Args:
         model: The model whose parameters to optimize.
         cfg: Training configuration.
+        evo_head_lr_mult: LR multiplier applied to all ``evo_*`` parameters.
 
     Returns:
         The primary optimizer instance.
     """
-    return build_optimizers(model, cfg)[0]
+    return build_optimizers(model, cfg, evo_head_lr_mult=evo_head_lr_mult)[0]
 
 
-def build_optimizers(model: nn.Module, cfg: TrainConfig) -> list[torch.optim.Optimizer]:
+def build_optimizers(
+    model: nn.Module,
+    cfg: TrainConfig,
+    *,
+    evo_head_lr_mult: float = 1.0,
+) -> list[torch.optim.Optimizer]:
     """Build all optimizers required by the configured training mode.
 
     Args:
         model: The model whose parameters to optimize.
         cfg: Training configuration.
+        evo_head_lr_mult: LR multiplier applied to all ``evo_*`` parameters.
 
     Returns:
         A list containing one AdamW optimizer for the default path, or a Muon
@@ -587,7 +627,7 @@ def build_optimizers(model: nn.Module, cfg: TrainConfig) -> list[torch.optim.Opt
             "train.muon_adjust_lr_fn=original (see docs/mup-lr.md)."
         )
 
-    param_groups = partition_optimizer_params(model, cfg)
+    param_groups = partition_optimizer_params(model, cfg, evo_head_lr_mult=evo_head_lr_mult)
     if cfg.optimizer == "adamw":
         return [_build_adamw_optimizer(param_groups.adamw_groups, cfg)]
 

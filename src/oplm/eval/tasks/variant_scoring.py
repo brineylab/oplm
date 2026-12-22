@@ -15,7 +15,8 @@ import numpy as np
 import torch
 
 from oplm.data.tokenizer import mask_token_id
-from oplm.data.variant.loader import parse_mutation
+from oplm.data.variant.loader import Mutation, parse_mutation
+from oplm.evo.vep import score_variants_ctmc
 
 if TYPE_CHECKING:
     from accelerate import Accelerator
@@ -27,13 +28,27 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-VALID_SCORING = ("masked_marginals", "wt_marginals")
+VALID_SCORING = ("masked_marginals", "wt_marginals", "ctmc")
 _MULTI_MUTANT_SEP = ":"
+
+
+def resolved_max_position_embeddings(cfg_max: int, model: OplmForMaskedLM) -> int:
+    """Return the effective ``max_position_embeddings`` bounded by both run and model configs."""
+    model_max = getattr(model.config, "max_position_embeddings", cfg_max)
+    return min(int(cfg_max), int(model_max))
 
 
 def wildtype_fits(wildtype: str, max_position_embeddings: int) -> bool:
     """Return whether ``wildtype`` (plus BOS/EOS) fits the model context."""
     return len(wildtype) + 2 <= max_position_embeddings
+
+
+def _apply_mutations(wildtype: str, mutations: list[Mutation]) -> str:
+    """Apply parsed 1-based point substitutions to ``wildtype``."""
+    chars = list(wildtype)
+    for mutation in mutations:
+        chars[mutation.pos - 1] = mutation.mut
+    return "".join(chars)
 
 
 def compute_variant_llrs(
@@ -44,34 +59,55 @@ def compute_variant_llrs(
     *,
     scoring: str,
     mask_batch_size: int,
+    t_vep: float = 0.05,
 ) -> np.ndarray:
-    """Score each variant row by its summed per-position log-likelihood ratio.
+    """Score each variant row by its summed log-likelihood ratio.
 
-    For a substitution ``(wt, pos, mut)`` the ratio is
-    ``log P(mut | context) − log P(wt | context)`` read from a full-vocab
-    ``log_softmax`` at that position; a row's score sums the ratios of its
-    substitutions. Higher means the model finds the variant more tolerated. The
-    caller decides the sign convention for its labels.
+    For ``"masked_marginals"`` / ``"wt_marginals"``, a substitution ``(wt, pos, mut)``
+    is scored as ``log P(mut | context) - log P(wt | context)``. For ``"ctmc"``,
+    variants are applied to ``assay.wildtype`` and scored via
+    :func:`oplm.evo.vep.score_variants_ctmc` at probe time ``t_vep``. Higher means
+    the model finds the variant more tolerated. The caller decides the sign
+    convention for its labels.
 
     Args:
         assay: The validated assay (its mutations were checked against the WT).
         model: The unwrapped model in eval mode.
         tokenizer: The canonical tokenizer.
         device: Device to run forward passes on.
-        scoring: ``"masked_marginals"`` (mask each unique mutated position) or
-            ``"wt_marginals"`` (one wild-type forward pass).
-        mask_batch_size: Masked sequences per forward pass (``masked_marginals``).
+        scoring: ``"masked_marginals"`` (mask each unique mutated position),
+            ``"wt_marginals"`` (one wild-type forward pass), or ``"ctmc"``
+            (bidirectional CTMC detailed-balance log-rate ratio).
+        mask_batch_size: Sequences per forward pass (for ``masked_marginals`` and
+            ``ctmc``).
+        t_vep: Probe evolutionary time for ``scoring="ctmc"``.
 
     Returns:
         A ``(n_rows,)`` float64 array of per-variant log-likelihood ratios.
 
     Raises:
-        ValueError: If a mutant amino acid is unknown to the tokenizer.
+        ValueError: If ``scoring`` is unknown, ``ctmc`` is requested on a non-Evo
+            model, or a mutant amino acid cannot be scored.
     """
+    if scoring not in VALID_SCORING:
+        raise ValueError(f"scoring must be one of {VALID_SCORING}, got {scoring!r}")
+
     parsed_rows = [
         [parse_mutation(part) for part in token.split(_MULTI_MUTANT_SEP)]
         for token in assay.mutations
     ]
+    if scoring == "ctmc":
+        mutants = [_apply_mutations(assay.wildtype, row) for row in parsed_rows]
+        return score_variants_ctmc(
+            assay.wildtype,
+            mutants,
+            model,
+            tokenizer,
+            device,
+            t_vep=t_vep,
+            batch_size=mask_batch_size,
+        )
+
     positions = sorted({mutation.pos - 1 for row in parsed_rows for mutation in row})
 
     if scoring == "wt_marginals":
