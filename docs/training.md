@@ -1240,7 +1240,7 @@ replacement on chains longer than `M`, capping per-segment pair work at `O(M²)`
 Two discarded, training-only auxiliary heads are supported behind `distill.contact_head`:
 
 - **`attention` (default):** taps post-RoPE `(Q, K)` from the final `distill.contact_layers`
-  executed layers via an opt-in `return_qk_layers` argument on `OplmForMaskedLM` (preserving
+  (or `distill.contact_layer_frac` fraction of) executed layers via an opt-in `return_qk_layers` argument on `OplmForMaskedLM` (preserving
   packed `FlexAttention` and activation checkpointing inside the backbone), computes per-segment
   residue attention maps with symmetrization and masked APC, and projects `K × H` head maps
   through a learned linear layer (`AttentionContactHead`). Optional `distill.contact_head_nonneg`
