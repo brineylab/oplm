@@ -237,7 +237,7 @@ class DistillMLMTask(MLMTask):
         if qk_layers is None:
             lm: Any = model
             effective_depth = len(lm.oplm.backbone.layer_execution_order)
-            k = self._distill.contact_layers
+            k = self._distill.resolve_contact_layers(effective_depth)
             self._hidden_layers = tuple(range(effective_depth - k, effective_depth))
         else:
             self._hidden_layers = None
@@ -406,5 +406,7 @@ class DistillMLMTask(MLMTask):
                 loss = loss + self._distill.contact_weight * loss_contact
                 metrics["loss_contact"] = float(loss_contact.detach().item())
                 metrics["contact_pos_rate"] = float(pos_rate)
+                if self._aux.weight_norm is not None:
+                    metrics["contact_head_weight_norm"] = self._aux.weight_norm
 
         return StepResult(loss=loss, tokens=tokens, samples=samples, metrics=metrics)

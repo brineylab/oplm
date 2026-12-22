@@ -738,11 +738,14 @@ class DistillConfig:
     contact_weight: float = 0.0
     contact_head: str = "attention"
     contact_layers: int = 6
+    contact_layer_frac: float | None = None
     contact_min_sep: int = 6
     contact_pos_weight: float = 1.0
     contact_pair_dim: int = 128
     contact_head_lr: float = 1e-3
     contact_head_warmup_steps: int = 200
+    contact_head_nonneg: bool = False
+    contact_head_max_norm: float | None = None
     contact_max_chunk_pairs: int = 2_000_000
     contact_max_residues: int | None = None
 
@@ -809,6 +812,35 @@ class DistillConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"distill.{name} must be finite and > 0, got {value!r}")
+        if not isinstance(self.contact_head_nonneg, bool):
+            raise ValueError(
+                f"distill.contact_head_nonneg must be a bool, got {self.contact_head_nonneg!r}"
+            )
+        if self.contact_head_max_norm is not None and (
+            isinstance(self.contact_head_max_norm, bool)
+            or not math.isfinite(self.contact_head_max_norm)
+            or self.contact_head_max_norm <= 0.0
+        ):
+            raise ValueError(
+                "distill.contact_head_max_norm must be finite and > 0 or null, "
+                f"got {self.contact_head_max_norm!r}"
+            )
+        if (
+            self.contact_head_nonneg or self.contact_head_max_norm is not None
+        ) and self.contact_head != "attention":
+            raise ValueError(
+                "distill.contact_head_nonneg and distill.contact_head_max_norm are only "
+                f"supported with distill.contact_head='attention', got {self.contact_head!r}"
+            )
+        if self.contact_layer_frac is not None and (
+            isinstance(self.contact_layer_frac, bool)
+            or not math.isfinite(self.contact_layer_frac)
+            or not (0.0 < self.contact_layer_frac <= 1.0)
+        ):
+            raise ValueError(
+                "distill.contact_layer_frac must be finite and in (0, 1] or null, "
+                f"got {self.contact_layer_frac!r}"
+            )
         if self.contact_max_residues is not None and (
             isinstance(self.contact_max_residues, bool)
             or not isinstance(self.contact_max_residues, int)
@@ -818,6 +850,24 @@ class DistillConfig:
                 f"distill.contact_max_residues must be an int > contact_min_sep "
                 f"({self.contact_min_sep}) or null, got {self.contact_max_residues!r}"
             )
+
+    def resolve_contact_layers(self, effective_depth: int) -> int:
+        """Resolve the number of final executed layers tapped by the 2D contact head.
+
+        Uses ``max(1, round(contact_layer_frac * effective_depth))`` when
+        ``contact_layer_frac`` is set, otherwise returns ``contact_layers`` after
+        verifying it does not exceed ``effective_depth``.
+        """
+        if effective_depth < 1:
+            raise ValueError(f"effective_depth must be >= 1, got {effective_depth!r}")
+        if self.contact_layer_frac is not None:
+            return max(1, min(effective_depth, round(self.contact_layer_frac * effective_depth)))
+        if self.contact_layers > effective_depth:
+            raise ValueError(
+                f"distill.contact_layers ({self.contact_layers}) exceeds model "
+                f"effective depth ({effective_depth})"
+            )
+        return self.contact_layers
 
 
 _VALID_EVO_ANCHOR_MODES = ("none", "mlm", "distill")
@@ -960,11 +1010,7 @@ def validate_distill_compat(cfg: OplmConfig) -> None:
                     loop_end=int(loop_end) if loop_end is not None else None,
                 )
             )
-            if cfg.distill.contact_layers > effective_depth:
-                raise ValueError(
-                    f"distill.contact_layers ({cfg.distill.contact_layers}) exceeds model "
-                    f"effective depth ({effective_depth})"
-                )
+            cfg.distill.resolve_contact_layers(effective_depth)
 
 
 def validate_fold_compat(cfg: OplmConfig) -> None:
