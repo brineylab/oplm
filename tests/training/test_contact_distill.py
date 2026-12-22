@@ -836,6 +836,104 @@ def test_contact_distill_accepts_default_convert_tensor_orig_idx() -> None:
     assert ppos_t == pytest.approx(ppos_np, abs=1e-6)
 
 
+def test_contact_head_constraint_config_validation() -> None:
+    cfg = DistillConfig(
+        contact_weight=4.0,
+        contact_head="attention",
+        contact_head_nonneg=True,
+        contact_head_max_norm=8.0,
+    )
+    assert cfg.contact_head_nonneg is True
+    assert cfg.contact_head_max_norm == pytest.approx(8.0)
+
+    for bad_kwargs in (
+        {"contact_head_nonneg": 1},
+        {"contact_head_max_norm": 0.0},
+        {"contact_head_max_norm": -2.0},
+        {"contact_head_max_norm": float("nan")},
+        {"contact_head_max_norm": True},
+        {"contact_head": "pair", "contact_head_nonneg": True},
+        {"contact_head": "pair", "contact_head_max_norm": 5.0},
+    ):
+        with pytest.raises(ValueError):
+            DistillConfig(contact_weight=1.0, **bad_kwargs)
+
+
+def test_aux_contact_manager_enforces_nonneg_and_max_norm() -> None:
+    class _DummyAccelerator:
+        optimizer_step_was_skipped = False
+
+    head = AttentionContactHead(num_layers=2, num_heads=4, attn_scales=(0.25, 0.25), nonneg=True)
+    assert float(head.proj.weight.min().item()) >= 0.0
+
+    distill_cfg = DistillConfig(
+        contact_weight=4.0,
+        contact_head="attention",
+        contact_layers=2,
+        contact_head_lr=0.5,
+        contact_head_warmup_steps=0,
+        contact_head_nonneg=True,
+        contact_head_max_norm=2.0,
+    )
+    train_cfg = TrainConfig(scheduler="wsd_linear", warmup_steps=1, stable_steps=100, max_steps=110)
+    mgr = AuxContactManager(head, distill_cfg, train_cfg, total_steps=110)
+    mgr.sync_schedule(0, fresh_start=True)
+
+    # Push some weights strongly positive, others strongly negative, and push bias strongly negative
+    grad_w = torch.tensor([[-5.0, -5.0, 5.0, 5.0, -5.0, 5.0, -5.0, 5.0]])
+    for step in range(10):
+        head.proj.weight.grad = grad_w.clone()
+        head.proj.bias.grad = torch.tensor([5.0])
+        mgr.step(_DummyAccelerator(), max_grad_norm=0.0, global_step=step)  # type: ignore[arg-type]
+
+    w = head.proj.weight.detach().view(-1)
+    assert float(w.min().item()) >= 0.0
+    assert float(w.norm().item()) == pytest.approx(2.0, rel=1e-5)
+    assert mgr.weight_norm == pytest.approx(2.0, rel=1e-5)
+    # Negative-pushed entries hit 0; positive-pushed entries are strictly > 0
+    assert float(w[2].item()) == 0.0 and float(w[0].item()) > 0.0
+    # Bias remains unconstrained and moved well past max_norm
+    assert float(head.proj.bias.item()) < -5.0
+
+    # Branching from an unconstrained saved checkpoint with reset_hparams=True projects immediately
+    unconstrained = mgr.state_dict()
+    unconstrained["head"]["proj.weight"] = torch.tensor(
+        [[10.0, -8.0, 10.0, -4.0, 0.0, 0.0, 0.0, 0.0]]
+    )
+    unconstrained["head"]["proj.bias"] = torch.tensor([-6.5])
+    mgr.load_state_dict(unconstrained, reset_hparams=True)
+    w_loaded = head.proj.weight.detach().view(-1)
+    assert float(w_loaded.min().item()) >= 0.0
+    assert float(w_loaded.norm().item()) == pytest.approx(2.0, rel=1e-5)
+    assert float(head.proj.bias.item()) == pytest.approx(-6.5)
+
+
+def test_contact_layer_frac_validation_and_resolution() -> None:
+    from oplm.config import OplmConfig, validate_distill_compat
+
+    cfg = DistillConfig(contact_weight=4.0, contact_layer_frac=0.25)
+    assert cfg.resolve_contact_layers(24) == 6
+    assert cfg.resolve_contact_layers(32) == 8
+    assert cfg.resolve_contact_layers(36) == 9
+    assert cfg.resolve_contact_layers(50) == 12
+    assert cfg.resolve_contact_layers(2) == 1
+    assert DistillConfig(contact_weight=4.0, contact_layer_frac=1.0).resolve_contact_layers(8) == 8
+
+    # Setting contact_layer_frac allows shallow models even when default contact_layers=6 > depth
+    shallow = OplmConfig(model={"num_hidden_layers": 2}, distill=cfg)
+    validate_distill_compat(shallow)
+
+    # Without contact_layer_frac, integer contact_layers > depth still raises
+    with pytest.raises(ValueError, match="exceeds model effective depth"):
+        validate_distill_compat(
+            OplmConfig(model={"num_hidden_layers": 2}, distill=DistillConfig(contact_weight=4.0))
+        )
+
+    for bad in (0.0, -0.25, 1.05, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="contact_layer_frac"):
+            DistillConfig(contact_weight=1.0, contact_layer_frac=bad)  # type: ignore[arg-type]
+
+
 def test_aux_contact_manager_honors_wsd_power_and_shared_power_state() -> None:
     head = AttentionContactHead(num_layers=1, num_heads=2, attn_scales=(0.5,))
     distill_cfg = DistillConfig(
