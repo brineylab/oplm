@@ -55,11 +55,18 @@ __all__ = [
 ]
 
 # Parameter-name suffixes that identify μP readouts (width-independent LR, ×1):
-# the untied LM decoder and the fine-tuning classifier heads. Their `.bias`
-# counterparts are 1-D and already covered by the ndim guard in
+# the untied LM decoder, fine-tuning classifier heads, and EvoCTMCHead readouts.
+# Their `.bias` counterparts are 1-D and already covered by the ndim guard in
 # `mup_lr_multiplier`. Mirrors the `_is_readout` flags consumed by width-aware
 # init (Phase 2), which dispatch by module flag since init gets no name.
-_READOUT_WEIGHT_SUFFIXES = ("lm_head.decoder.weight", "classifier.weight")
+_READOUT_WEIGHT_SUFFIXES = (
+    "lm_head.decoder.weight",
+    "classifier.weight",
+    "evo_head.ins_decoder.weight",
+    "evo_head.sub_rate_proj.weight",
+    "evo_head.del_rate_proj.weight",
+    "evo_head.ins_rate_proj.weight",
+)
 
 
 # ----------------------------------------------------------------------------
@@ -97,9 +104,11 @@ def mup_lr_multiplier(name: str, param: torch.Tensor, config: OplmConfig) -> flo
     """Per-parameter μP learning-rate multiplier for the AdamW path.
 
     Hidden weight matrices take ``1 / m_W``: ``1/m`` for hidden-fan-in matrices
-    (``q/k/v/o_proj``, ``gate/up_proj``, ``lm_head.dense.weight``) and ``1/m_ffn``
-    for ``down_proj`` (fan-in = ``intermediate_size``). Embeddings (μP input
-    weights), μP readouts (``lm_head.decoder.weight``, ``classifier.weight``),
+    (``q/k/v/o_proj``, ``gate/up_proj``, ``lm_head.dense.weight``,
+    ``evo_head.ins_dense.weight``) and ``1/m_ffn`` for ``down_proj`` (fan-in =
+    ``intermediate_size``). Embeddings (μP input weights), μP readouts
+    (``lm_head.decoder.weight``, ``classifier.weight``, ``evo_head`` readouts),
+    width-independent auxiliary linears (``evo_conditioner.*``, ``evo_film.*``),
     norms, biases, and every non-2-D parameter take ``1.0``. Returns ``1.0``
     wholesale when μP is disabled, so param-group assembly is identical to the
     non-μP path (a config without μP knobs, such as ``FoldConfig``, takes the non-μP
@@ -112,7 +121,14 @@ def mup_lr_multiplier(name: str, param: torch.Tensor, config: OplmConfig) -> flo
     """
     if not getattr(config, "mup_enable", False):
         return 1.0
-    if param.ndim != 2 or "embed" in name or name.endswith(_READOUT_WEIGHT_SUFFIXES):
+    if (
+        param.ndim != 2
+        or "embed" in name
+        or name.endswith(_READOUT_WEIGHT_SUFFIXES)
+        or name.startswith(("evo_conditioner.", "evo_film."))
+        or ".evo_conditioner." in name
+        or ".evo_film." in name
+    ):
         return 1.0
     return 1.0 / mup_fanin_mult(param, config)
 

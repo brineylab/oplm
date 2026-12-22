@@ -18,7 +18,10 @@ A run config has three top-level blocks, each mapping to a different object:
 | `data.*`  | `oplm.config.DataConfig` (dataclass)         | Datasets, masking, DataLoader. |
 
 Structure-head runs add an optional fourth block, `fold.*`
-(`oplm.config.FoldRunConfig`; see [Fold fields](#fold-fields-fold)), which is `null` for MLM runs.
+(`oplm.config.FoldRunConfig`; see [Fold fields](#fold-fields-fold)), distillation
+runs add `distill.*` (`oplm.config.DistillConfig`; see [Distillation fields](#distillation-fields-distill)),
+and evolutionary annealing runs add `evo.*` (`oplm.config.EvoRunConfig`; see
+[Evo fields](#evo-fields-evo)). All three optional blocks are `null` for plain MLM runs.
 
 Only the `model.*` block travels with a saved model. `train.*` and `data.*`
 describe a *run* and are not part of the `hf/` export.
@@ -230,6 +233,18 @@ Consumed by `OplmForSequenceClassification` / `OplmForTokenClassification`.
 | `model.unk_token_id` | `int` | `3` | `<unk>`. |
 | `model.mask_token_id` | `int` | `32` | `<mask>`. |
 
+### Evolutionary annealing (`OPLM.evo`)
+
+| Override | Type | Default | Valid values / notes |
+| --- | --- | --- | --- |
+| `model.evo_enabled` | `bool` | `false` | Instantiate `evo_conditioner`, per-block `evo_film`, `evo_lock_embed`, and `evo_head`. When `false`, the model is identical to base `OplmForMaskedLM`. |
+| `model.evo_cond_dim` | `int` | `128` | Output bottleneck dimension of the shared `EvoConditioner` MLP (`> 0`). |
+| `model.evo_t_min` | `float` | `0.005` | Lower log-time bound for Fourier encoding of remaining evolutionary time (`0 < evo_t_min < evo_t_max`). |
+| `model.evo_t_max` | `float` | `2.5` | Upper log-time bound for Fourier encoding of remaining evolutionary time (`> evo_t_min`). |
+| `model.evo_prior_sub_rate` | `float` | `0.5` | Initial target substitution rate (via `softplus^-1`) for the rate-head bias (`> 0`, finite). |
+| `model.evo_prior_indel_rate` | `float` | `0.05` | Initial target deletion and insertion rate (via `softplus^-1`) for the rate-head biases (`> 0`, finite). |
+| `model.evo_max_rate` | `float` | `500.0` | Upper clamp on predicted instantaneous CTMC rates in `fp32` (`> 0`, finite). |
+
 ### μP (maximal update parametrization)
 
 μP makes a learning rate tuned on a small proxy model transfer to much larger
@@ -275,6 +290,7 @@ Config construction raises `ValueError` if any of these fail:
 - when `canon_enabled`, `canon_positions` is a non-empty, duplicate-free subset
   of `{A, B, C, D}`
 - `mup_base_width ≥ 1` and `mup_output_mult > 0`
+- `evo_cond_dim > 0`, `evo_t_min` and `evo_t_max` finite with `0 < evo_t_min < evo_t_max`, and `evo_prior_sub_rate`, `evo_prior_indel_rate`, `evo_max_rate` finite and `> 0`
 
 ## Train fields (`train.*`)
 
@@ -356,6 +372,7 @@ Backed by `oplm.config.DataConfig`.
 | --- | --- | --- | --- |
 | `data.train` | `str \| dict \| null` | `null` | A single parquet path/directory, or a named map of `{path, fraction}` (see below). |
 | `data.eval` | `dict \| null` | `null` | Named map of eval datasets (see [Eval datasets](#eval-datasets)). |
+| `data.anchor_train` | `str \| dict \| list[dict] \| null` | `null` | Optional anchor training dataset(s) for `EvoTask` (MLM or 1D+2D distillation anchor). Accepts the same `str` / `{name: {path, fraction, sample_members?}}` shapes as `data.train`, or a list of `{path, name?, fraction?, sample_members?}` dicts. Required when `evo.anchor_fraction > 0`. |
 | `data.mask_prob` | `float` | `0.15` | Fraction of eligible positions selected for masking. |
 | `data.mask_token_prob` | `float` | `0.8` | Of masked positions, fraction replaced with `<mask>`. In `[0, 1]`. |
 | `data.random_token_prob` | `float` | `0.1` | Of masked positions, fraction replaced with a random amino acid. `mask_token_prob + random_token_prob ≤ 1`; the remainder is left unchanged. |
@@ -414,7 +431,7 @@ Shared keys on every entry:
 
 - `path` — file or directory consumed by the task.
 - `type` — one of `sequence`, `structure`, `antibody_cdr3`, `proteingym`,
-  `proteingym_clinical`, `tape`, `proteinglue`, `everest`.
+  `proteingym_clinical`, `proteingym_indels`, `evo_bridge`, `tape`, `proteinglue`, `everest`.
 - `every` — optional per-dataset cadence: exactly one of `{steps: N}` /
   `{tokens: N}`, plus optional `at_start` (default `false`) and `at_end`
   (default `true`). Datasets that omit `every` inherit `train.eval_every`.
@@ -465,10 +482,11 @@ optional `DMS_score_bin`); the wild-type is reconstructed from `mutated_sequence
 
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `scoring` | `str` | `masked_marginals` | `masked_marginals` (mask each mutated position) or `wt_marginals` (single wild-type forward). |
-| `mask_batch_size` | `int` | `64` | Masked sequences per forward pass (`masked_marginals` only); must be in `[1, 1024]`. |
+| `scoring` | `str` | `masked_marginals` | `masked_marginals` (mask each mutated position), `wt_marginals` (single wild-type forward), or `ctmc` (bidirectional CTMC rate ratio; requires `model.evo_enabled=true`). |
+| `mask_batch_size` | `int` | `64` | Sequences per forward pass (`masked_marginals` / `ctmc`); must be in `[1, 1024]`. |
 | `top_k_fraction` | `float` | `0.1` | Top fraction (by `DMS_score`) for `top_k_precision`; must be in `(0, 1]`. |
 | `max_assays` | `int \| null` | `null` | Optional cap on assays (CSV files) loaded. |
+| `t_vep` | `float` | `0.05` | Probe evolutionary time when `scoring=ctmc`; finite and `> 0`. |
 
 ### proteingym_clinical
 
@@ -478,9 +496,37 @@ clinical-substitution CSVs (`protein_sequence`, `mutant`, `DMS_bin_score`).
 
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
-| `scoring` | `str` | `masked_marginals` | `masked_marginals` (mask each mutated position) or `wt_marginals` (single wild-type forward). |
-| `mask_batch_size` | `int` | `64` | Masked sequences per forward pass (`masked_marginals` only); must be in `[1, 1024]`. |
+| `scoring` | `str` | `masked_marginals` | `masked_marginals` (mask each mutated position), `wt_marginals` (single wild-type forward), or `ctmc` (bidirectional CTMC rate ratio; requires `model.evo_enabled=true`). |
+| `mask_batch_size` | `int` | `64` | Sequences per forward pass (`masked_marginals` / `ctmc`); must be in `[1, 1024]`. |
 | `max_assays` | `int \| null` | `null` | Optional cap on assays (CSV files) loaded. |
+| `t_vep` | `float` | `0.05` | Probe evolutionary time when `scoring=ctmc`; finite and `> 0`. |
+
+### proteingym_indels
+
+Zero-shot DMS or clinical indel variant-effect prediction via bidirectional CTMC
+VEP (`spearman`, `auroc`, `top_k_precision`). Requires `model.evo_enabled=true`.
+
+| Key | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `max_assays` | `int \| null` | `null` | Optional cap on assays (CSV files) loaded (`≥ 0` when set). |
+| `clinical` | `bool` | `false` | Load clinical indel CSVs (`DMS_bin_score`) and negate CTMC LLR so pathogenic variants score higher. |
+| `t_vep` | `float` | `0.05` | Probe evolutionary time passed to `score_variants_ctmc`; finite and `> 0`. |
+| `batch_size` | `int` | `32` | Mutant sequences per forward pass; in `[1, 1024]`. |
+| `top_k_fraction` | `float` | `0.1` | Top fraction for `top_k_precision`; in `(0, 1]`. |
+
+### evo_bridge
+
+Held-out Layer 2 pair bridge loss, rate calibration, Mode 1a budget MAE, and
+Chapman–Kolmogorov (`0.6` vs `2 × 0.3`) rollout consistency. Requires
+`model.evo_enabled=true`.
+
+| Key | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `seed` | `int` | `42` | Deterministic RNG seed (`≥ 0`). |
+| `max_pairs` | `int \| null` | `null` | Optional deterministic subsample cap on held-out pairs (`≥ 0` when set). |
+| `batch_size` | `int` | `32` | Sequences per eval batch; in `[1, 1024]`. |
+| `ck_num_sequences` | `int` | `256` | Unique sequences used for the Chapman–Kolmogorov rollout (`≥ 0`; `0` skips rollout). |
+| `ck_dt_max` | `float` | `0.05` | Maximum `tau`-leaping step size during the `0.3` rollout; finite and `> 0`. |
 
 ### tape, proteinglue, everest
 
@@ -559,6 +605,29 @@ YAML/CLI overrides. `validate_fold_compat` rejects `train.optimizer != "adamw"` 
 (`train.batch_tokens`) on fold runs.
 [`configs/fold/proof-w256.yaml`](../configs/fold/proof-w256.yaml) is the reference pair-width-256
 fold run config.
+
+## Evo fields (`evo.*`)
+
+Backed by `oplm.config.EvoRunConfig`; the evolutionary annealing training block
+([evo.md](evo.md)). The block is absent (`null`) by default; when `evo:` is set,
+`Trainer` selects `EvoTask` (`oplm.evo.training`). `validate_evo_compat` requires
+`fold:` to be unset, `model.evo_enabled=true`, agreement between
+`evo.anchor_mode` and `evo.anchor_fraction`, `data.anchor_train` when
+`evo.anchor_fraction > 0`, and `distill:` when `evo.anchor_mode="distill"`.
+
+| Override | Type | Default | Valid values / notes |
+| --- | --- | --- | --- |
+| `evo.anchor_mode` | `str` | `none` | `none` (pure CTMC), `mlm` (`t=None` masked-LM anchor), or `distill` (`t=None` 1D+2D distillation anchor; requires `distill:`). |
+| `evo.anchor_fraction` | `float` | `0.0` | Fraction of training micro-batches routed to the anchor objective; finite, in `[0, 1)`. Must be `0.0` when `anchor_mode=none` and `> 0` otherwise. |
+| `evo.anchor_loss_weight` | `float` | `1.0` | Scalar weight multiplying the anchor loss relative to the Evo CTMC Bregman loss; finite, `≥ 0`. |
+| `evo.evo_head_lr_mult` | `float` | `2.0` | LR multiplier applied to newly initialized `evo_*` parameter groups relative to the backbone LR; finite, `> 0`. |
+| `evo.distill_aux_init_from` | `str \| null` | `null` | Optional path to a checkpoint directory or `distill_aux.pt` sidecar to warm-start `AuxContactManager` when `anchor_mode=distill` (`null` = cold-start). |
+| `evo.p_flip` | `float` | `0.5` | Probability of reversing `(seq_a, seq_b)` and flipping the CIGAR (`I ↔ D`) on each sampled pair; in `[0, 1]`. |
+| `evo.p_drop_budget` | `float` | `0.50` | Probability of dropping both Mode 1a budgets (`has_sub_budget=0`, `has_indel_budget=0` → autonomous Mode 1b); in `[0, 1]`. |
+| `evo.p_indel_only_budget` | `float` | `0.15` | Probability of conditioning on `indel_budget` only (`has_sub_budget=0`, `has_indel_budget=1`); `p_drop_budget + p_indel_only_budget ≤ 1.0`. |
+| `evo.p_lock` | `float` | `0.50` | Probability of sampling a random per-position `locked_mask` over unchanged residues; in `[0, 1]`. |
+| `evo.t_min` | `float` | `0.005` | Minimum remaining evolutionary time `t_rem` assigned to a bridge sample; finite, `> 0`. |
+| `evo.eps_u` | `float` | `0.02` | Upper endpoint exclusion when drawing bridge progress `u ~ Uniform[0, 1 - eps_u]`; finite, in `(0, 1)`. |
 
 ## Examples
 

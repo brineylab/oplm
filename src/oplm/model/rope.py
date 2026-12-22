@@ -116,10 +116,11 @@ class RotaryEmbedding(nn.Module):
         if self._cache_initialized and seq_len <= cached_len and same_device:
             return
         new_len = max(seq_len, cached_len)
-        cos, sin = self._compute_cos_sin(new_len, device=device)
-        self.inv_freq = self._compute_inv_freq(device=device)
-        self.cos_cached = cos
-        self.sin_cached = sin
+        with torch.inference_mode(False), torch.no_grad():
+            cos, sin = self._compute_cos_sin(new_len, device=device)
+            self.inv_freq = self._compute_inv_freq(device=device)
+            self.cos_cached = cos
+            self.sin_cached = sin
         self.max_position_embeddings = new_len
         self._cache_initialized = True
 

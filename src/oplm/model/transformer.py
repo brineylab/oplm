@@ -13,6 +13,7 @@ from torch.utils import checkpoint as torch_checkpoint
 from .attention import OplmAttention
 from .conv import CanonConv
 from .embedding import OplmEmbedding
+from .evo_modules import EvoBlockModulator, EvoConditioner
 from .ffn import make_ffn
 from .loop_modules import LoopCycleGate, LoopInputInjector, LoopStepConditioner
 from .looping import resolve_loop_schedule, validate_loop_extensions
@@ -273,6 +274,16 @@ class OplmBlock(nn.Module):
             # Q/K/V); Canon-D lives inside the FFN (it convolves the activation
             # branch at intermediate_size). Neither is instantiated here.
 
+        self.evo_enabled = bool(getattr(config, "evo_enabled", False))
+        self.evo_film: EvoBlockModulator | None = (
+            EvoBlockModulator(
+                int(getattr(config, "evo_cond_dim", 128)),
+                config.hidden_size,
+            )
+            if self.evo_enabled
+            else None
+        )
+
     def _gate_attn(self, attn_out: torch.Tensor) -> torch.Tensor:
         """Apply the learned attention residual gate (no-op when `residual_gate="none"`)."""
         if self.residual_gate == "none":
@@ -305,7 +316,17 @@ class OplmBlock(nn.Module):
         value_residual_bthd: bool = False,
         cu_seqlens: torch.Tensor | None = None,
         max_seqlen: int | None = None,
+        evo_cond: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, ...]:
+        scale_attn: torch.Tensor | None = None
+        shift_attn: torch.Tensor | None = None
+        scale_ffn: torch.Tensor | None = None
+        shift_ffn: torch.Tensor | None = None
+        if evo_cond is not None:
+            if self.evo_film is None:
+                raise ValueError("evo_cond was provided to OplmBlock with evo_enabled=False.")
+            scale_attn, shift_attn, scale_ffn, shift_ffn = self.evo_film(evo_cond)
+
         # Attention sublayer. Hybrid feeds raw `x` (QKV-norm lives inside the
         # attention module); every other strategy applies the outer pre-norm.
         # Canon is restricted to norm_strategy="pre", so when conv_a exists
@@ -319,6 +340,11 @@ class OplmBlock(nn.Module):
                 pass_idx,
             )
             attn_base = attn_norm(x)
+
+        if scale_attn is not None and shift_attn is not None:
+            attn_base = attn_base * (1.0 + scale_attn.to(attn_base.dtype)) + shift_attn.to(
+                attn_base.dtype
+            )
 
         # Canon-A: residual conv on the attention pre-norm stream (paper-exact);
         # Canon-B (the conv on Q/K/V) is applied inside the attention module.
@@ -372,6 +398,8 @@ class OplmBlock(nn.Module):
             pass_idx,
         )
         h_norm = ffn_norm(h)
+        if scale_ffn is not None and shift_ffn is not None:
+            h_norm = h_norm * (1.0 + scale_ffn.to(h_norm.dtype)) + shift_ffn.to(h_norm.dtype)
         # Canon-C: residual conv on the FFN pre-norm stream (paper-exact);
         # Canon-D runs inside the FFN on the activation branch at intermediate
         # width and is applied by the FFN module itself.
@@ -415,6 +443,7 @@ class OplmBlock(nn.Module):
         value_residual_bthd: bool = False,
         cu_seqlens: torch.Tensor | None = None,
         max_seqlen: int | None = None,
+        evo_cond: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, ...]:
         """Run one transformer block.
 
@@ -434,6 +463,7 @@ class OplmBlock(nn.Module):
             cu_seqlens: Optional 1D `int32` cumulative segment offsets for
                 `packed_attention="varlen"`.
             max_seqlen: Optional upper bound on segment length for `packed_attention="varlen"`.
+            evo_cond: Optional `(B, T, evo_cond_dim)` evolutionary conditioning vector for FiLM.
 
         Returns:
             Flat tuple starting with `(y, attn_weights_or_None)`, followed by
@@ -463,6 +493,7 @@ class OplmBlock(nn.Module):
                     value_residual_bthd,
                     cu_seqlens,
                     max_seqlen,
+                    evo_cond,
                     use_reentrant=False,
                     context_fn=context_fn,
                 )
@@ -480,6 +511,7 @@ class OplmBlock(nn.Module):
                 value_residual_bthd,
                 cu_seqlens,
                 max_seqlen,
+                evo_cond,
                 use_reentrant=False,
             )
         return self._forward_impl(
@@ -494,6 +526,7 @@ class OplmBlock(nn.Module):
             value_residual_bthd,
             cu_seqlens,
             max_seqlen,
+            evo_cond,
         )
 
 
@@ -593,6 +626,20 @@ class OplmStack(nn.Module):
         )
         self.final_norm = make_norm(config.norm_type, config.hidden_size, eps=config.norm_eps)
 
+        self.evo_enabled = bool(getattr(config, "evo_enabled", False))
+        if self.evo_enabled:
+            self.evo_conditioner: EvoConditioner | None = EvoConditioner(
+                cond_dim=int(getattr(config, "evo_cond_dim", 128)),
+                t_min=float(getattr(config, "evo_t_min", 0.005)),
+                t_max=float(getattr(config, "evo_t_max", 2.5)),
+                norm_type=config.norm_type,
+                norm_eps=config.norm_eps,
+            )
+            self.evo_lock_embed: nn.Parameter | None = nn.Parameter(torch.zeros(config.hidden_size))
+        else:
+            self.evo_conditioner = None
+            self.evo_lock_embed = None
+
     def set_gradient_checkpointing(self, enabled: bool, mode: str | None = None) -> None:
         """Toggle gradient checkpointing on every block in the stack.
 
@@ -621,6 +668,12 @@ class OplmStack(nn.Module):
         return_qk_layers: tuple[int, ...] | None = None,
         return_hidden_layers: tuple[int, ...] | None = None,
         cu_seqlens: torch.Tensor | None = None,
+        evo_time: torch.Tensor | None = None,
+        sub_budget: torch.Tensor | None = None,
+        has_sub_budget: torch.Tensor | None = None,
+        indel_budget: torch.Tensor | None = None,
+        has_indel_budget: torch.Tensor | None = None,
+        locked_mask: torch.Tensor | None = None,
     ) -> (
         tuple[
             torch.Tensor,
@@ -654,6 +707,33 @@ class OplmStack(nn.Module):
                 attention_mask, batch_size, seq_len, input_ids.device
             )
             x = self.embed_tokens(input_ids, attention_mask)
+
+        if locked_mask is not None:
+            if self.evo_lock_embed is None:
+                raise ValueError("locked_mask requires evo_enabled=True on OplmConfig.")
+            if locked_mask.shape != (batch_size, seq_len):
+                raise ValueError(
+                    f"locked_mask has shape {tuple(locked_mask.shape)}; "
+                    f"expected ({batch_size}, {seq_len})."
+                )
+            x = x + locked_mask.unsqueeze(-1).to(x.dtype) * self.evo_lock_embed.to(x.dtype)
+
+        evo_cond: torch.Tensor | None = None
+        if evo_time is not None:
+            if self.evo_conditioner is None:
+                raise ValueError("evo_time requires evo_enabled=True on OplmConfig.")
+            if evo_time.shape != (batch_size, seq_len):
+                raise ValueError(
+                    f"evo_time has shape {tuple(evo_time.shape)}; "
+                    f"expected ({batch_size}, {seq_len})."
+                )
+            evo_cond = self.evo_conditioner(
+                evo_time,
+                sub_budget=sub_budget,
+                has_sub_budget=has_sub_budget,
+                indel_budget=indel_budget,
+                has_indel_budget=has_indel_budget,
+            )
 
         if output_hidden_states and return_hidden_layers is not None:
             raise ValueError("Cannot pass both output_hidden_states=True and return_hidden_layers")
@@ -727,6 +807,7 @@ class OplmStack(nn.Module):
                 value_residual_bthd=True,
                 cu_seqlens=active_cu_seqlens,
                 max_seqlen=seq_len if active_cu_seqlens is not None else None,
+                evo_cond=evo_cond,
             )
             if self.value_residual_enabled:
                 if want_qk:

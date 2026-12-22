@@ -26,14 +26,17 @@ from oplm.data.sequence.loaders import (
 from oplm.data.structure.loader import StructureData, load_structures
 from oplm.data.tokenizer import get_tokenizer
 from oplm.data.variant.loader import (
+    IndelVariantAssay,
     VariantAssay,
     load_clinical_variant_assays,
+    load_indel_variant_assays,
     load_variant_assays,
 )
 
 __all__ = [
     "DataCursor",
     "DeviceDataLoader",
+    "IndelVariantAssay",
     "InterleavedDataset",
     "MLMCollator",
     "Reshard",
@@ -45,6 +48,7 @@ __all__ = [
     "build_train_dataloader",
     "get_tokenizer",
     "load_clinical_variant_assays",
+    "load_indel_variant_assays",
     "load_structures",
     "load_variant_assays",
     "parse_eval_configs",

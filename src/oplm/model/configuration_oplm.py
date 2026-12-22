@@ -128,6 +128,13 @@ class OplmConfig(PretrainedConfig):
         pre_head_norm: bool = False,
         gradient_checkpointing: bool = False,
         gradient_checkpointing_mode: str = "full",
+        evo_enabled: bool = False,
+        evo_cond_dim: int = 128,
+        evo_t_min: float = 0.005,
+        evo_t_max: float = 2.5,
+        evo_prior_sub_rate: float = 0.5,
+        evo_prior_indel_rate: float = 0.05,
+        evo_max_rate: float = 500.0,
         pad_token_id: int = 1,
         bos_token_id: int = 0,
         eos_token_id: int = 2,
@@ -197,6 +204,13 @@ class OplmConfig(PretrainedConfig):
         self.pre_head_norm = bool(pre_head_norm)
         self.gradient_checkpointing = bool(gradient_checkpointing)
         self.gradient_checkpointing_mode = str(gradient_checkpointing_mode)
+        self.evo_enabled = bool(evo_enabled)
+        self.evo_cond_dim = int(evo_cond_dim)
+        self.evo_t_min = float(evo_t_min)
+        self.evo_t_max = float(evo_t_max)
+        self.evo_prior_sub_rate = float(evo_prior_sub_rate)
+        self.evo_prior_indel_rate = float(evo_prior_indel_rate)
+        self.evo_max_rate = float(evo_max_rate)
         self.unk_token_id = int(unk_token_id)
         self.mask_token_id = int(mask_token_id)
 
@@ -391,6 +405,27 @@ class OplmConfig(PretrainedConfig):
             raise ValueError(f"mup_base_width must be >= 1; got {self.mup_base_width}.")
         if self.mup_output_mult <= 0:
             raise ValueError(f"mup_output_mult must be > 0; got {self.mup_output_mult}.")
+        if self.evo_cond_dim <= 0:
+            raise ValueError(f"evo_cond_dim must be > 0; got {self.evo_cond_dim}.")
+        if not (
+            math.isfinite(self.evo_t_min)
+            and math.isfinite(self.evo_t_max)
+            and 0.0 < self.evo_t_min < self.evo_t_max
+        ):
+            raise ValueError(
+                f"evo_t_min and evo_t_max must be finite and satisfy 0 < evo_t_min < evo_t_max; "
+                f"got evo_t_min={self.evo_t_min}, evo_t_max={self.evo_t_max}."
+            )
+        if not (math.isfinite(self.evo_prior_sub_rate) and self.evo_prior_sub_rate > 0.0):
+            raise ValueError(
+                f"evo_prior_sub_rate must be finite and > 0; got {self.evo_prior_sub_rate}."
+            )
+        if not (math.isfinite(self.evo_prior_indel_rate) and self.evo_prior_indel_rate > 0.0):
+            raise ValueError(
+                f"evo_prior_indel_rate must be finite and > 0; got {self.evo_prior_indel_rate}."
+            )
+        if not (math.isfinite(self.evo_max_rate) and self.evo_max_rate > 0.0):
+            raise ValueError(f"evo_max_rate must be finite and > 0; got {self.evo_max_rate}.")
 
         if self.canon_enabled:
             if not self.canon_positions:

@@ -35,7 +35,17 @@ _IGNORED_INITIALIZATION_FIELDS = frozenset(
         "classifier_dropout",
         "num_labels",
         "pre_head_norm",
+        "evo_enabled",
     }
+)
+
+_EVO_FIELDS = (
+    "evo_cond_dim",
+    "evo_t_min",
+    "evo_t_max",
+    "evo_prior_sub_rate",
+    "evo_prior_indel_rate",
+    "evo_max_rate",
 )
 
 _UNTIED_LOOP_KEY_MARKERS = (
@@ -94,6 +104,9 @@ def _semantic_config(config: OplmConfig) -> dict[str, Any]:
         signature.pop("qk_norm_mode")
     if not normalized.mask_dropout:
         signature.pop("mask_dropout_reference_ratio")
+    if not normalized.evo_enabled:
+        for field in _EVO_FIELDS:
+            signature.pop(field)
     return signature
 
 
@@ -140,6 +153,38 @@ def _validate_loop_extension_transition(source: OplmConfig, target: OplmConfig) 
 
     if errors:
         raise ValueError("Incompatible pretrained initialization: " + "; ".join(errors))
+
+
+def _validate_evo_extension_transition(source: OplmConfig, target: OplmConfig) -> None:
+    """Permit enabling evo modules on non-evo sources; reject disabling or changing cond_dim."""
+    src = OplmConfig.from_dict(source.to_dict())
+    tgt = OplmConfig.from_dict(target.to_dict())
+    errors: list[str] = []
+    if src.evo_enabled and not tgt.evo_enabled:
+        errors.append(f"evo_enabled (source={src.evo_enabled!r}, target={tgt.evo_enabled!r})")
+    if src.evo_enabled and tgt.evo_enabled and src.evo_cond_dim != tgt.evo_cond_dim:
+        errors.append(f"evo_cond_dim (source={src.evo_cond_dim!r}, target={tgt.evo_cond_dim!r})")
+    if errors:
+        raise ValueError("Incompatible pretrained initialization: " + "; ".join(errors))
+
+
+def _is_evo_state_key(key: str) -> bool:
+    return (
+        key.startswith(("evo_head.", "oplm.backbone.evo_conditioner."))
+        or key == "oplm.backbone.evo_lock_embed"
+        or ".evo_film." in key
+    )
+
+
+def _allowed_new_evo_keys(
+    source: OplmConfig, target: OplmConfig, model: OplmForMaskedLM
+) -> set[str]:
+    """Return exact state-dict keys belonging to evo modules newly enabled on ``target``."""
+    src = OplmConfig.from_dict(source.to_dict())
+    tgt = OplmConfig.from_dict(target.to_dict())
+    if src.evo_enabled or not tgt.evo_enabled:
+        return set()
+    return {k for k in model.state_dict() if _is_evo_state_key(k)}
 
 
 def _allowed_new_loop_keys(
@@ -206,8 +251,31 @@ def _initialize_new_loop_modules(
                         lam.copy_(attention.value_residual_lambda)
 
 
+def _initialize_new_evo_modules(
+    source: OplmConfig, target: OplmConfig, model: OplmForMaskedLM
+) -> None:
+    """Zero-init FiLM/lock and warm-start ``evo_head`` when enabling evo on a non-evo source."""
+    src = OplmConfig.from_dict(source.to_dict())
+    tgt = OplmConfig.from_dict(target.to_dict())
+    if src.evo_enabled or not tgt.evo_enabled:
+        return
+    backbone = model.oplm.backbone
+    with torch.no_grad():
+        if backbone.evo_lock_embed is not None:
+            backbone.evo_lock_embed.zero_()
+        for block in backbone.layers:
+            evo_film = getattr(block, "evo_film", None)
+            if evo_film is not None:
+                evo_film.proj.weight.zero_()
+                if evo_film.proj.bias is not None:
+                    evo_film.proj.bias.zero_()
+    if model.evo_head is not None:
+        model.evo_head.warm_start_from_mlm_head(model.lm_head)
+        model.evo_head.reset_rate_biases()
+
+
 def validate_initialization_config(source: OplmConfig, target: OplmConfig) -> None:
-    """Reject changes to forward semantics other than loop execution.
+    """Reject changes to forward semantics other than loop/evo extensions.
 
     Args:
         source: Saved model configuration.
@@ -216,7 +284,11 @@ def validate_initialization_config(source: OplmConfig, target: OplmConfig) -> No
     Raises:
         ValueError: Configurations differ in model shape or active forward settings.
     """
+    _validate_evo_extension_transition(source, target)
     before, after = _semantic_config(source), _semantic_config(target)
+    if not source.evo_enabled and target.evo_enabled:
+        for field in _EVO_FIELDS:
+            after.pop(field, None)
     differences = [
         f"{name} (source={before.get(name)!r}, target={after.get(name)!r})"
         for name in sorted(before.keys() | after.keys())
@@ -249,7 +321,9 @@ def load_initial_model(source: Path, target: OplmConfig) -> OplmForMaskedLM:
         )
     except (RuntimeError, ValueError) as exc:
         raise ValueError(f"Cannot initialize pretrained weights from {source}: {exc}") from exc
-    allowed_missing = _allowed_new_loop_keys(source_config, target, model)
+    allowed_missing = _allowed_new_loop_keys(source_config, target, model) | _allowed_new_evo_keys(
+        source_config, target, model
+    )
     missing_keys = [k for k in info.get("missing_keys", []) if k not in allowed_missing]
     problems: dict[str, Any] = {}
     if missing_keys:
@@ -270,4 +344,5 @@ def load_initial_model(source: Path, target: OplmConfig) -> OplmForMaskedLM:
             if not torch.equal(input_weight, output_weight):
                 raise ValueError(f"Conflicting tied embedding/head weights in {source}.")
             model.tie_weights()
+    _initialize_new_evo_modules(source_config, target, model)
     return model
