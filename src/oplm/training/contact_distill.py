@@ -708,6 +708,21 @@ def compute_contact_distill_loss(
     return total_loss, mean_pos_rate
 
 
+def _project_nonneg_l1_ball(u: Tensor, max_norm: float) -> Tensor:
+    """Exact branchless Euclidean projection of ``u >= 0`` onto ``{w >= 0, sum(w) <= max_norm}``.
+
+    Uses Duchi et al. (2008) simplex projection in fp32 without host-device synchronization.
+    """
+    flat = u.reshape(-1)
+    s, _ = torch.sort(flat, descending=True)
+    cssv = s.cumsum(dim=0) - max_norm
+    ind = torch.arange(1, flat.numel() + 1, device=flat.device, dtype=flat.dtype)
+    rho = (s - cssv / ind > 0).sum().clamp(min=1)
+    theta = cssv[rho - 1] / rho.to(flat.dtype)
+    projected = torch.clamp(flat - theta, min=0.0).reshape_as(u)
+    return torch.where(flat.sum() > max_norm, projected, u)
+
+
 class AuxContactManager:
     """Owns the discarded 2D contact head, its standalone AdamW optimizer, and branch-safe LR."""
 
@@ -726,6 +741,7 @@ class AuxContactManager:
         self._warmup_steps = int(distill_cfg.contact_head_warmup_steps)
         self._backbone_warmup_steps = int(train_cfg.warmup_steps)
         self._nonneg = bool(distill_cfg.contact_head_nonneg)
+        self._norm_type = str(distill_cfg.contact_head_norm)
         self._max_norm = (
             float(distill_cfg.contact_head_max_norm)
             if distill_cfg.contact_head_max_norm is not None
@@ -788,24 +804,64 @@ class AuxContactManager:
             return None
         return float(self.head.proj.weight.detach().float().norm().item())
 
+    @property
+    def weight_l1(self) -> float | None:
+        """L1 norm of ``AttentionContactHead.proj.weight``, or ``None`` for other heads."""
+        if not isinstance(self.head, AttentionContactHead):
+            return None
+        return float(self.head.proj.weight.detach().float().abs().sum().item())
+
+    @property
+    def weight_eff_heads(self) -> float | None:
+        """Participation ratio ``(||w||_1)^2 / ||w||_2^2`` for ``AttentionContactHead``."""
+        if not isinstance(self.head, AttentionContactHead):
+            return None
+        wf = self.head.proj.weight.detach().float()
+        l1 = float(wf.abs().sum().item())
+        l2_sq = float(wf.square().sum().item())
+        return (l1 * l1) / l2_sq if l2_sq > 0.0 else 0.0
+
+    def weight_metrics(self) -> dict[str, float]:
+        """Return scalar weight diagnostics for ``AttentionContactHead`` in one sync."""
+        if not isinstance(self.head, AttentionContactHead):
+            return {}
+        wf = self.head.proj.weight.detach().float()
+        l1, l2_sq = torch.stack((wf.abs().sum(), wf.square().sum())).tolist()
+        return {
+            "contact_head_weight_norm": math.sqrt(l2_sq),
+            "contact_head_weight_l1": l1,
+            "contact_head_eff_heads": (l1 * l1) / l2_sq if l2_sq > 0.0 else 0.0,
+        }
+
     @torch.no_grad()
     def _enforce_weight_constraints(self) -> None:
-        """Project ``AttentionContactHead.proj.weight`` onto ``{w >= 0, ||w||_2 <= max_norm}``.
+        """Project ``AttentionContactHead.proj.weight`` onto the configured norm/orthant set.
 
-        Clamping onto the non-negative orthant followed by L2-ball scaling is the exact
-        Euclidean projection onto their intersection. ``proj.bias`` stays unconstrained.
+        Supports ``{w >= 0}`` combined with either the L2 ball ``||w||_2 <= max_norm`` or the
+        L1 ball ``||w||_1 <= max_norm`` (exact Euclidean projection in both cases).
+        ``proj.bias`` stays unconstrained.
         """
         if not isinstance(self.head, AttentionContactHead):
             return
         if not self._nonneg and self._max_norm is None:
             return
         w = self.head.proj.weight
-        if self._nonneg:
+        if self._max_norm is None:
             w.clamp_(min=0.0)
-        if self._max_norm is not None:
+            return
+        if self._norm_type == "l2":
+            if self._nonneg:
+                w.clamp_(min=0.0)
             norm = w.float().norm()
             scale = torch.clamp(self._max_norm / norm.clamp(min=1e-12), max=1.0).to(w.dtype)
             w.mul_(scale)
+        else:
+            wf = w.float()
+            if self._nonneg:
+                proj = _project_nonneg_l1_ball(wf.clamp(min=0.0), self._max_norm)
+            else:
+                proj = torch.sign(wf) * _project_nonneg_l1_ball(wf.abs(), self._max_norm)
+            w.copy_(proj.to(w.dtype))
 
     def apply_lr_for_step(self, step: int) -> None:
         """Set each auxiliary optimizer parameter group's LR for ``step``."""
