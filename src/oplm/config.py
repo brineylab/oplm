@@ -716,6 +716,7 @@ class FoldRunConfig:
 _CANONICAL_AMINO_ACIDS = frozenset("LAGVSERTIDPKQNFYMHWC")
 _VALID_DISTILL_LOSS_TYPES = ("forward_kl", "reverse_kl", "js")
 _VALID_DISTILL_CONTACT_HEADS = ("attention", "pair")
+_VALID_DISTILL_CONTACT_HEAD_NORMS = ("l2", "l1")
 
 
 @dataclass
@@ -745,6 +746,7 @@ class DistillConfig:
     contact_head_lr: float = 1e-3
     contact_head_warmup_steps: int = 200
     contact_head_nonneg: bool = False
+    contact_head_norm: str = "l2"
     contact_head_max_norm: float | None = None
     contact_max_chunk_pairs: int = 2_000_000
     contact_max_residues: int | None = None
@@ -816,6 +818,14 @@ class DistillConfig:
             raise ValueError(
                 f"distill.contact_head_nonneg must be a bool, got {self.contact_head_nonneg!r}"
             )
+        if (
+            not isinstance(self.contact_head_norm, str)
+            or self.contact_head_norm not in _VALID_DISTILL_CONTACT_HEAD_NORMS
+        ):
+            raise ValueError(
+                f"distill.contact_head_norm must be one of "
+                f"{_VALID_DISTILL_CONTACT_HEAD_NORMS}, got {self.contact_head_norm!r}"
+            )
         if self.contact_head_max_norm is not None and (
             isinstance(self.contact_head_max_norm, bool)
             or not math.isfinite(self.contact_head_max_norm)
@@ -825,12 +835,20 @@ class DistillConfig:
                 "distill.contact_head_max_norm must be finite and > 0 or null, "
                 f"got {self.contact_head_max_norm!r}"
             )
+        if self.contact_head_norm != "l2" and self.contact_head_max_norm is None:
+            raise ValueError(
+                f"distill.contact_head_norm={self.contact_head_norm!r} requires "
+                "distill.contact_head_max_norm to be set"
+            )
         if (
-            self.contact_head_nonneg or self.contact_head_max_norm is not None
+            self.contact_head_nonneg
+            or self.contact_head_max_norm is not None
+            or self.contact_head_norm != "l2"
         ) and self.contact_head != "attention":
             raise ValueError(
-                "distill.contact_head_nonneg and distill.contact_head_max_norm are only "
-                f"supported with distill.contact_head='attention', got {self.contact_head!r}"
+                "distill.contact_head_nonneg, distill.contact_head_norm, and "
+                "distill.contact_head_max_norm are only supported with "
+                f"distill.contact_head='attention', got {self.contact_head!r}"
             )
         if self.contact_layer_frac is not None and (
             isinstance(self.contact_layer_frac, bool)

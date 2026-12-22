@@ -1243,9 +1243,12 @@ Two discarded, training-only auxiliary heads are supported behind `distill.conta
   (or `distill.contact_layer_frac` fraction of) executed layers via an opt-in `return_qk_layers` argument on `OplmForMaskedLM` (preserving
   packed `FlexAttention` and activation checkpointing inside the backbone), computes per-segment
   residue attention maps with symmetrization and masked APC, and projects `K × H` head maps
-  through a learned linear layer (`AttentionContactHead`). Optional `distill.contact_head_nonneg`
-  and `distill.contact_head_max_norm` project `proj.weight` onto `{w ≥ 0, ‖w‖₂ ≤ C}` after each
-  auxiliary step (leaving `proj.bias` free) and log `train/contact_head_weight_norm`.
+  through a learned linear layer (`AttentionContactHead`). Optional `distill.contact_head_nonneg`,
+  `distill.contact_head_norm` (`l2` or `l1`), and `distill.contact_head_max_norm` project
+  `proj.weight` onto the corresponding non-negative/norm ball (`{w ≥ 0, ‖w‖₂ ≤ C}` or the
+  Euclidean simplex `{w ≥ 0, ‖w‖₁ ≤ C}`) after each auxiliary step (leaving `proj.bias` free)
+  and log `train/contact_head_weight_norm`, `train/contact_head_weight_l1`, and
+  `train/contact_head_eff_heads`.
 - **`pair`:** taps the final `distill.contact_layers` hidden states via `return_hidden_layers`,
   learns a softmax layer mix, projects to `distill.contact_pair_dim`, and scores symmetric
   `[u_i * u_j, |u_i - u_j|]` outer interactions with a 2-layer GELU MLP (`PairContactHead`).
