@@ -625,6 +625,13 @@ def test_distill_mlm_task_2d_step_and_empty_contacts(
     assert "loss_contact" in result.metrics and math.isfinite(result.metrics["loss_contact"])
     assert result.metrics["contact_frac"] == pytest.approx(1.0)
     assert 0.0 <= result.metrics["contact_pos_rate"] <= 1.0
+    if contact_head == "attention":
+        for key in ("contact_head_weight_norm", "contact_head_weight_l1", "contact_head_eff_heads"):
+            assert key in result.metrics and math.isfinite(result.metrics[key])
+            assert result.metrics[key] >= 0.0
+    else:
+        for key in ("contact_head_weight_norm", "contact_head_weight_l1", "contact_head_eff_heads"):
+            assert key not in result.metrics
     if alpha > 0.0:
         assert "loss_kl" in result.metrics
     else:

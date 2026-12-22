@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 import torch
@@ -984,3 +986,225 @@ def test_aux_contact_manager_honors_wsd_power_and_shared_power_state() -> None:
     assert mgr_tok.lr_for_step(10) == pytest.approx(1e-3 * 0.5, rel=1e-6)
     assert mgr_tok.lr_for_step(12) == pytest.approx(1e-3 * 0.25, rel=1e-6)
     assert mgr_tok.lr_for_step(14) == pytest.approx(0.0, abs=1e-12)
+
+
+def test_contact_head_l1_config_validation() -> None:
+    default_cfg = DistillConfig(contact_weight=4.0, contact_head="attention")
+    assert default_cfg.contact_head_norm == "l2"
+
+    for nonneg in (True, False):
+        cfg = DistillConfig(
+            contact_weight=4.0,
+            contact_head="attention",
+            contact_head_nonneg=nonneg,
+            contact_head_norm="l1",
+            contact_head_max_norm=68.0,
+        )
+        assert cfg.contact_head_norm == "l1"
+        assert cfg.contact_head_max_norm == pytest.approx(68.0)
+
+    for bad_kwargs in (
+        {"contact_head_norm": "linf", "contact_head_max_norm": 10.0},
+        {"contact_head_norm": 1, "contact_head_max_norm": 10.0},
+        {"contact_head_norm": "l1"},  # requires contact_head_max_norm
+        {"contact_head": "pair", "contact_head_norm": "l1", "contact_head_max_norm": 10.0},
+    ):
+        with pytest.raises(ValueError):
+            DistillConfig(contact_weight=1.0, **bad_kwargs)  # type: ignore[arg-type]
+
+
+def test_l1_and_simplex_projection_exact_kkt() -> None:
+    train_cfg = TrainConfig(scheduler="wsd_linear", warmup_steps=1, stable_steps=10, max_steps=20)
+
+    # 1. Non-negative simplex {w >= 0, sum(w) <= C}
+    head = AttentionContactHead(num_layers=2, num_heads=3, attn_scales=(0.25, 0.25), nonneg=True)
+    mgr = AuxContactManager(
+        head,
+        DistillConfig(
+            contact_weight=4.0,
+            contact_head="attention",
+            contact_layers=2,
+            contact_head_nonneg=True,
+            contact_head_norm="l1",
+            contact_head_max_norm=6.0,
+        ),
+        train_cfg,
+        total_steps=20,
+    )
+
+    # Interior non-negative point stays unchanged
+    with torch.no_grad():
+        head.proj.weight.copy_(torch.tensor([[1.0, 2.0, 0.5, 0.0, 1.5, 0.5]]))
+    mgr._enforce_weight_constraints()
+    torch.testing.assert_close(
+        head.proj.weight.detach(),
+        torch.tensor([[1.0, 2.0, 0.5, 0.0, 1.5, 0.5]]),
+    )
+
+    # Negatives clamped when remaining positive sum <= C
+    with torch.no_grad():
+        head.proj.weight.copy_(torch.tensor([[2.0, -3.0, 1.0, -0.5, 0.0, 2.5]]))
+    mgr._enforce_weight_constraints()
+    torch.testing.assert_close(
+        head.proj.weight.detach(),
+        torch.tensor([[2.0, 0.0, 1.0, 0.0, 0.0, 2.5]]),
+    )
+
+    # Exceeding budget: u=[5, 3, 1, 0, 0.2, 4] -> sorted [5, 4, 3, 1, 0.2, 0], rho=3, theta=2.0
+    # Exact Euclidean projection onto {w >= 0, sum(w) <= 6}: [3, 1, 0, 0, 0, 2]
+    with torch.no_grad():
+        head.proj.weight.copy_(torch.tensor([[5.0, 3.0, 1.0, -2.0, 0.2, 4.0]]))
+    mgr._enforce_weight_constraints()
+    expected = torch.tensor([[3.0, 1.0, 0.0, 0.0, 0.0, 2.0]])
+    torch.testing.assert_close(head.proj.weight.detach(), expected, atol=1e-6, rtol=1e-6)
+    assert mgr.weight_l1 == pytest.approx(6.0, rel=1e-6)
+    assert mgr.weight_norm == pytest.approx(math.sqrt(14.0), rel=1e-6)
+    assert mgr.weight_eff_heads == pytest.approx(36.0 / 14.0, rel=1e-6)
+
+    # All-negative input projects to zero with finite 0.0 stats (no NaN)
+    with torch.no_grad():
+        head.proj.weight.copy_(torch.tensor([[-1.0, -2.0, 0.0, -0.5, -3.0, -0.1]]))
+    mgr._enforce_weight_constraints()
+    torch.testing.assert_close(head.proj.weight.detach(), torch.zeros(1, 6))
+    assert mgr.weight_l1 == pytest.approx(0.0)
+    assert mgr.weight_eff_heads == pytest.approx(0.0)
+
+    # 2. Signed L1 ball {||w||_1 <= C} (nonneg=False)
+    head_signed = AttentionContactHead(
+        num_layers=2, num_heads=3, attn_scales=(0.25, 0.25), nonneg=False
+    )
+    mgr_signed = AuxContactManager(
+        head_signed,
+        DistillConfig(
+            contact_weight=4.0,
+            contact_head="attention",
+            contact_layers=2,
+            contact_head_nonneg=False,
+            contact_head_norm="l1",
+            contact_head_max_norm=6.0,
+        ),
+        train_cfg,
+        total_steps=20,
+    )
+    with torch.no_grad():
+        head_signed.proj.weight.copy_(torch.tensor([[5.0, -3.0, 1.0, -4.0, 0.2, -0.5]]))
+    mgr_signed._enforce_weight_constraints()
+    torch.testing.assert_close(
+        head_signed.proj.weight.detach(),
+        torch.tensor([[3.0, -1.0, 0.0, -2.0, 0.0, 0.0]]),
+        atol=1e-6,
+        rtol=1e-6,
+    )
+    assert mgr_signed.weight_l1 == pytest.approx(6.0, rel=1e-6)
+
+    # 3. Randomized KKT check on 72-head simplex (including ties, negatives, and bf16)
+    gen = torch.Generator().manual_seed(42)
+    head72 = AttentionContactHead(num_layers=6, num_heads=12, attn_scales=(0.25,) * 6, nonneg=True)
+    mgr72 = AuxContactManager(
+        head72,
+        DistillConfig(
+            contact_weight=4.0,
+            contact_head="attention",
+            contact_layers=6,
+            contact_head_nonneg=True,
+            contact_head_norm="l1",
+            contact_head_max_norm=34.0,
+        ),
+        train_cfg,
+        total_steps=20,
+    )
+    for _ in range(20):
+        v = torch.randn(1, 72, generator=gen) * 3.0 + 1.0
+        with torch.no_grad():
+            head72.proj.weight.copy_(v)
+        mgr72._enforce_weight_constraints()
+        w = head72.proj.weight.detach().view(-1)
+        vf = v.view(-1)
+        assert float(w.min().item()) >= 0.0
+        assert float(w.sum().item()) <= 34.0 + 1e-4
+        if float(vf.clamp(min=0.0).sum().item()) > 34.0:
+            assert float(w.sum().item()) == pytest.approx(34.0, rel=1e-5)
+            active = w > 0
+            theta = (vf[active] - w[active]).mean()
+            assert float(theta.item()) >= -1e-5
+            torch.testing.assert_close(
+                vf[active] - w[active], theta.expand_as(vf[active]), atol=1e-5, rtol=1e-5
+            )
+            if bool((~active).any()):
+                assert float((vf[~active] - theta).max().item()) <= 1e-5
+
+    # bf16 weight stays finite and satisfies simplex constraint
+    head_bf16 = AttentionContactHead(
+        num_layers=2, num_heads=4, attn_scales=(0.25, 0.25), nonneg=True
+    ).to(torch.bfloat16)
+    mgr_bf16 = AuxContactManager(
+        head_bf16,
+        DistillConfig(
+            contact_weight=4.0,
+            contact_head="attention",
+            contact_layers=2,
+            contact_head_nonneg=True,
+            contact_head_norm="l1",
+            contact_head_max_norm=5.0,
+        ),
+        train_cfg,
+        total_steps=20,
+    )
+    with torch.no_grad():
+        head_bf16.proj.weight.copy_(torch.tensor([[4.0, -1.0, 3.0, 2.0, 1.0, 0.5, 2.5, -0.5]]))
+    mgr_bf16._enforce_weight_constraints()
+    wb = head_bf16.proj.weight.detach().float().view(-1)
+    assert torch.isfinite(wb).all()
+    assert float(wb.min().item()) >= 0.0
+    assert float(wb.sum().item()) == pytest.approx(5.0, abs=0.05)
+
+
+def test_aux_contact_manager_l1_step_and_pair_stats() -> None:
+    class _DummyAccelerator:
+        optimizer_step_was_skipped = False
+
+    head = AttentionContactHead(num_layers=2, num_heads=4, attn_scales=(0.25, 0.25), nonneg=True)
+    train_cfg = TrainConfig(scheduler="wsd_linear", warmup_steps=1, stable_steps=100, max_steps=110)
+    mgr = AuxContactManager(
+        head,
+        DistillConfig(
+            contact_weight=4.0,
+            contact_head="attention",
+            contact_layers=2,
+            contact_head_lr=0.5,
+            contact_head_warmup_steps=0,
+            contact_head_nonneg=True,
+            contact_head_norm="l1",
+            contact_head_max_norm=6.0,
+        ),
+        train_cfg,
+        total_steps=110,
+    )
+    mgr.sync_schedule(0, fresh_start=True)
+
+    # Push 3 heads strongly positive, 5 heads negative, and bias negative
+    grad_w = torch.tensor([[-5.0, -5.0, 5.0, 5.0, -5.0, 5.0, 5.0, 5.0]])
+    for step in range(12):
+        head.proj.weight.grad = grad_w.clone()
+        head.proj.bias.grad = torch.tensor([5.0])
+        mgr.step(_DummyAccelerator(), max_grad_norm=0.0, global_step=step)  # type: ignore[arg-type]
+
+    w = head.proj.weight.detach().view(-1)
+    assert float(w.min().item()) >= 0.0
+    assert float(w.abs().sum().item()) == pytest.approx(6.0, rel=1e-5)
+    assert mgr.weight_l1 == pytest.approx(6.0, rel=1e-5)
+    assert mgr.weight_eff_heads == pytest.approx(3.0, abs=0.05)
+    assert float(w[2].item()) == 0.0
+    assert float(head.proj.bias.item()) < -5.0
+
+    # PairContactHead reports None for all AttentionContactHead weight stats
+    pair_head = PairContactHead(num_layers=2, hidden_size=16, pair_dim=16)
+    pair_mgr = AuxContactManager(
+        pair_head,
+        DistillConfig(contact_weight=4.0, contact_head="pair", contact_layers=2),
+        train_cfg,
+        total_steps=110,
+    )
+    assert pair_mgr.weight_norm is None
+    assert pair_mgr.weight_l1 is None
+    assert pair_mgr.weight_eff_heads is None
