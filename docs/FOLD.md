@@ -74,7 +74,7 @@ Dispatch (`resolve_trimul_path`) is explicit, per call, from device/dtype/width/
 
 `TriangleMultiplication.backend` accepts `"auto"` (default) or `"reference"`. On one B200 with
 cuEquivariance 0.12.0+ and bf16 (pinned benchmark report at
-[`bench-kernels-b200.json`](https://github.com/brineylab/oplm/blob/70b0daf/docs/fold/bench-kernels-b200.json)),
+[`bench-kernels-b200.json`](https://github.com/brineylab/oplm/blob/a86b2b3/docs/fold/bench-kernels-b200.json)),
 `fused_autograd` ran 25× faster than the eager reference at 2048 tokens / width 256 (75.7 ms vs
 1961.1 ms fwd+bwd) at 55% of its peak allocated memory (24.1 GiB vs 44.2 GiB), with lower numerical
 error against the fp32 reference than the bf16 reference (`1.10e-2` vs `1.73e-2` max abs error at
@@ -130,7 +130,7 @@ and confidence head (`confidence_head`).
   confidence pair stack run under bf16 autocast on CUDA.
 - **Historical parity evidence.** The initial inference port was verified against upstream
   `biohub/ESMFold2-Fast` across 5 protein/complex fixtures; those archived logs live at pinned
-  commit [`70b0daf`](https://github.com/brineylab/oplm/blob/70b0daf/docs/fold/m1/parity-rerun.log).
+  commit [`a86b2b3`](https://github.com/brineylab/oplm/blob/a86b2b3/docs/fold/m1/parity-rerun.log).
 
 ```bash
 oplm fold predict A:MVLSPADKTNVKAAWGKVGA --model <checkpoint-dir> --out pred.cif
@@ -260,7 +260,7 @@ is `None` because fold compute varies with crop, loop count, and sample count.
 
 **Pair-width choice.** The milestone-2 pipeline proof compared pair widths 128 and 256 at matched
 steps and compute on CAMEO and CASP14 (pinned evidence at
-[`docs/fold/m2/README.md`](https://github.com/brineylab/oplm/blob/70b0daf/docs/fold/m2/README.md)):
+[`docs/fold/m2/README.md`](https://github.com/brineylab/oplm/blob/a86b2b3/docs/fold/m2/README.md)):
 at step 20,000, width 256 beat width 128 by `+0.016` pooled TM-score (`95% CI [0.013, 0.020]`),
 selecting **width 256** (`configs/fold/proof-w256.yaml`).
 
