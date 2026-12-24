@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -377,6 +378,10 @@ def test_train_branch_is_invariant_to_crystallographic_offset_with_unresolved_at
             resolved=resolved,
             plddt=resolved.float(),
             frame_atom_idx=frames,
+            frame_valid=f.token_mask.clone(),
+            atom_bonds_src=torch.zeros(1, 0, dtype=torch.long),
+            atom_bonds_dst=torch.zeros(1, 0, dtype=torch.long),
+            atom_bonds_mask=torch.zeros(1, 0, dtype=torch.bool),
             is_distillation=torch.zeros(1, dtype=torch.bool),
         )
         torch.manual_seed(42)
@@ -401,7 +406,7 @@ def test_distillation_coord_mask_and_resolved_loss_supervision(
 ) -> None:
     from oplm.config import FoldRunConfig
     from oplm.fold.data.collate import collate_examples
-    from oplm.fold.data.featurize import FoldTargets, featurize_complex
+    from oplm.fold.data.featurize import featurize_complex
     from oplm.fold.modeling_fold import TrainSettings
 
     assert FoldRunConfig().min_distillation_plddt == 0.7
@@ -421,13 +426,7 @@ def test_distillation_coord_mask_and_resolved_loss_supervision(
     )
 
     def forward_with(coords: torch.Tensor, plddt: torch.Tensor, is_distill: torch.Tensor) -> Any:
-        targets = FoldTargets(
-            coords=coords,
-            resolved=t.resolved,
-            plddt=plddt,
-            frame_atom_idx=t.frame_atom_idx,
-            is_distillation=is_distill,
-        )
+        targets = dataclasses.replace(t, coords=coords, plddt=plddt, is_distillation=is_distill)
         torch.manual_seed(17)
         return model(
             f,

@@ -97,7 +97,9 @@ def test_crop_chain_returns_a_one_chain_complex(
     assert sub.num_tokens == 16 and len(sub.chains) == 1 and sub.chains[0].chain_id == "C"
     assert sub.token_asym_id.tolist() == [0] * 16
     assert sub.token_entity_id.tolist() == [0] * 16 and sub.token_sym_id.tolist() == [1] * 16
-    assert sub.chains[0].sequence == c.chains[2].sequence  # the full chain sequence survives
+    assert (
+        sub.chains[0].protein_sequence == c.chains[2].protein_sequence
+    )  # the full chain sequence survives
     residues = sub.token_residue_index
     if contiguous_prob == 1.0:
         assert np.array_equal(residues, np.arange(residues[0], residues[0] + 16))

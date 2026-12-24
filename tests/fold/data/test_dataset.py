@@ -13,7 +13,6 @@ from torch.utils.data import DataLoader
 from oplm.data import train_data_fingerprint
 from oplm.data.sequence.dataset import InterleavedDataset
 from oplm.fold.data.collate import collate_rows
-from oplm.fold.data.complex import rows_to_table
 from oplm.fold.data.dataset import StructureDataset
 from tests.fold.data.conftest import STRUCTURES_PARQUET
 
@@ -39,58 +38,39 @@ def stream(ds: StructureDataset | InterleavedDataset) -> list[tuple[str, list[in
     ]
 
 
-def test_single_file_and_sharded_dir_and_eligibility(
-    fixture_dataset: Path, single_process: None
+def test_structure_dataset_init_reads_footers_only(
+    fixture_dataset: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise AssertionError("StructureDataset.__init__ must not read row groups")
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", _boom)
+    ds = StructureDataset(fixture_dataset, crop_size=128)
+    assert len(ds) == 6 and ds.total_length == 6
+
+
+def test_single_file_and_sharded_dir(fixture_dataset: Path, single_process: None) -> None:
     # Fixtures: 1crn (46), 1ejg (46), 1jb6 (33,33), 1l2y (20), 2ds7 (51; 40 res), 4hhb (141/146)
     single = StructureDataset(STRUCTURES_PARQUET, crop_size=16)
     sharded = StructureDataset(fixture_dataset, crop_size=16)
     assert len(single) == 6 and single.total_length == 6
     assert len(sharded) == 6 and sharded.total_length == 6
-    assert len(StructureDataset(fixture_dataset, max_chain_length=50)) == 4  # drops 2ds7, 4hhb
-    assert len(StructureDataset(fixture_dataset, min_resolved_residues=45)) == 3  # 1crn, 1ejg, 4hhb
-    assert len(StructureDataset(fixture_dataset, max_chain_length=10)) == 0
-    assert list(StructureDataset(fixture_dataset, max_chain_length=10)) == []
     assert train_data_fingerprint(str(fixture_dataset))
 
 
-def test_iterate_and_resume_across_empty_intermediate_row_groups(
-    fixture_dataset: Path, single_process: None
-) -> None:
-    # min_resolved_residues=45 keeps 1crn, 1ejg (shard 0 RG 0) and 4hhb (shard 1 RG 1),
-    # leaving shard 0 RG 1 and shard 1 RG 0 empty.
-    ds = StructureDataset(fixture_dataset, min_resolved_residues=45, crop_size=16, seed=0)
-    assert len(ds) == 3 and ds.total_length == 3
+def test_long_chains_windowed_not_dropped(fixture_dataset: Path, single_process: None) -> None:
+    # max_chain_length=50 keeps all 6 entries and windows LM rows on 2ds7 (51) and 4hhb (141/146).
+    ds = StructureDataset(fixture_dataset, crop_size=16, max_chain_length=50, seed=0)
+    assert len(ds) == 6 and ds.total_length == 6
     ds.set_epoch(0)
-    full = stream(ds)
-    assert len(full) == 3
-    for skip in (1, 2):
-        resumed = StructureDataset(fixture_dataset, min_resolved_residues=45, crop_size=16, seed=0)
-        resumed.set_epoch(0)
-        resumed.set_resume_skip(batches_in_epoch=skip, per_rank_batch=1, num_workers=1)
-        assert stream(resumed) == full[skip:]
-
-
-@pytest.mark.parametrize("resolved", [[True, True, True], [True] * 20])
-def test_dataset_rejects_malformed_atom_resolved_with_context(
-    tmp_path: Path, resolved: list[bool]
-) -> None:
-    # "GA" expects 4 + 5 = 9 heavy atoms; truncated (3) and over-long (20) both raise ValueError.
-    row = {
-        "id": "bad",
-        "is_distillation": False,
-        "chain_ids": ["A"],
-        "entity_ids": [0],
-        "sym_ids": [0],
-        "sequences": ["GA"],
-        "atom_coords": [0.0] * (9 * 3),
-        "atom_resolved": resolved,
-        "atom_plddt": None,
-    }
-    bad_path = tmp_path / "bad_shard.parquet"
-    pq.write_table(rows_to_table([row]), bad_path)
-    with pytest.raises(ValueError, match="bad_shard.parquet"):
-        StructureDataset(bad_path, crop_size=16)
+    rows = list(ds)
+    assert len(rows) == 6
+    for r in rows:
+        f = r["example"].features
+        assert f.lm_input_ids.shape[1] <= 52  # BOS + 50 + EOS
+        valid = f.token_mask & (f.mol_type == 0)
+        assert (f.lm_positions[valid] >= 1).all()
+        assert (f.lm_positions[valid] <= f.lm_input_ids.shape[1] - 2).all()
 
 
 def test_examples_are_seeded_single_chain_crops(
@@ -109,7 +89,7 @@ def test_examples_are_seeded_single_chain_crops(
         "4hhb",
     ]
     by_id = {
-        str(r["id"]): dict(zip(r["chain_ids"], r["sequences"], strict=True))
+        str(r["id"]): dict(zip(r["chain_ids"], r["protein_sequences"], strict=True))
         for r in pq.read_table(STRUCTURES_PARQUET).to_pylist()
     }
     for r in rows:
@@ -155,15 +135,17 @@ def test_resumed_stream_is_baseline_suffix(
 def test_drop_remainder_forwards_to_base_class(
     fixture_dataset: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 5 eligible rows across 2 ranks -> drop_remainder gives 2 rows per rank (4 total)
-    ds = StructureDataset(fixture_dataset, max_chain_length=100, drop_remainder=True, crop_size=16)
-    assert len(ds) == 5
-    monkeypatch.setenv("WORLD_SIZE", "2")
-    monkeypatch.setenv("RANK", "0")
-    r0 = [r["id"] for r in ds]
-    monkeypatch.setenv("RANK", "1")
-    r1 = [r["id"] for r in ds]
-    assert len(r0) == 2 and len(r1) == 2 and set(r0).isdisjoint(r1)
+    # 6 rows across 4 ranks -> drop_remainder gives 1 row per rank (4 total, 2 dropped).
+    ds = StructureDataset(fixture_dataset, drop_remainder=True, crop_size=16)
+    assert len(ds) == 6
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    seen: list[str] = []
+    for rank in range(4):
+        monkeypatch.setenv("RANK", str(rank))
+        part = [str(r["id"]) for r in ds]
+        assert len(part) == 1
+        seen.extend(part)
+    assert len(set(seen)) == 4
 
 
 def test_resume_with_two_dataloader_workers_matches_batch_suffix(fixture_dataset: Path) -> None:
@@ -217,10 +199,10 @@ def test_refill_epoch_seed_produces_distinct_crops_and_rotations(
     tmp_path: Path, single_process: None
 ) -> None:
     """Refilling a small StructureDataset under InterleavedDataset varies crop/rotation per pass."""
-    # Single 4hhb row (2 chains, 141/146 residues -> many distinct 16-res crops and rotations).
-    rows = [r for r in pq.read_table(STRUCTURES_PARQUET).to_pylist() if r["id"] == "4hhb"]
+    # Single 4hhb row (4 chains, 141/146 residues -> many distinct 16-res crops and rotations).
+    table = pq.read_table(STRUCTURES_PARQUET)
     one_row_path = tmp_path / "one.parquet"
-    pq.write_table(rows_to_table(rows), one_row_path)
+    pq.write_table(table.slice(5, 1), one_row_path)
 
     def make_mix() -> InterleavedDataset:
         src = StructureDataset(one_row_path, crop_size=16, seed=0)

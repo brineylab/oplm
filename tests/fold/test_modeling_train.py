@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -136,13 +137,7 @@ def test_training_forward_with_no_resolved_atoms_is_finite(batch: FoldBatch) -> 
     """Review Focus 1."""
     model = _model()
     targets = batch.targets
-    targets = type(targets)(
-        coords=targets.coords,
-        resolved=torch.zeros_like(targets.resolved),
-        plddt=targets.plddt,
-        frame_atom_idx=targets.frame_atom_idx,
-        is_distillation=targets.is_distillation,
-    )
+    targets = dataclasses.replace(targets, resolved=torch.zeros_like(targets.resolved))
     out = model(batch.features, targets=targets, train=_SETTINGS)
     assert torch.isfinite(out.loss)
     out.loss.backward()

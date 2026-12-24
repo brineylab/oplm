@@ -547,7 +547,16 @@ def table_row_to_complex(table: pa.Table, index: int) -> MolecularComplex:
     """Slice row ``index`` directly from a ``STRUCTURE_SCHEMA`` v2 Arrow table into NumPy arrays.
 
     Avoids ``Table.to_pylist()`` and performs no sequence-to-atom derivation.
+
+    Raises:
+        ValueError: Required ``STRUCTURE_SCHEMA`` columns are missing, or only one of
+            ``sym_atom_groups`` / ``sym_group_offsets`` is set.
     """
+    names = set(table.schema.names)
+    missing = [key for key in _REQUIRED_ROW_KEYS if key not in names]
+    if missing:
+        raise ValueError(f"missing required STRUCTURE_SCHEMA columns: {', '.join(missing)}")
+
     f32 = np.dtype(np.float32)
     i32 = np.dtype(np.int32)
     i8 = np.dtype(np.int8)
@@ -555,7 +564,9 @@ def table_row_to_complex(table: pa.Table, index: int) -> MolecularComplex:
     b1 = np.dtype(np.bool_)
 
     entry_id = str(table.column("id")[index].as_py())
-    distill_val = table.column("is_distillation")[index].as_py()
+    distill_val = (
+        table.column("is_distillation")[index].as_py() if "is_distillation" in names else False
+    )
     chain_ids = cast("list[str]", table.column("chain_ids")[index].as_py())
     chain_mol_types = _arrow_list_numpy(table, "chain_mol_types", index, i8)
     protein_sequences = cast("list[str]", table.column("protein_sequences")[index].as_py())
@@ -565,8 +576,26 @@ def table_row_to_complex(table: pa.Table, index: int) -> MolecularComplex:
     ]
 
     atom_resolved = _arrow_list_numpy(table, "atom_resolved", index, b1)
-    raw_plddt = _arrow_optional_list_numpy(table, "atom_plddt", index, f32)
+    raw_plddt = (
+        _arrow_optional_list_numpy(table, "atom_plddt", index, f32)
+        if "atom_plddt" in names
+        else None
+    )
     atom_plddt = atom_resolved.astype(np.float32) if raw_plddt is None else raw_plddt
+    sym_atom_groups = (
+        _arrow_optional_list_numpy(table, "sym_atom_groups", index, i32)
+        if "sym_atom_groups" in names
+        else None
+    )
+    sym_group_offsets = (
+        _arrow_optional_list_numpy(table, "sym_group_offsets", index, i32)
+        if "sym_group_offsets" in names
+        else None
+    )
+    if (sym_atom_groups is None) != (sym_group_offsets is None):
+        raise ValueError(
+            f"{entry_id}: sym_atom_groups and sym_group_offsets must both be set or both be null"
+        )
 
     return MolecularComplex(
         id=entry_id,
@@ -597,8 +626,8 @@ def table_row_to_complex(table: pa.Table, index: int) -> MolecularComplex:
         atom_bonds_src=_arrow_list_numpy(table, "atom_bonds_src", index, i32),
         atom_bonds_dst=_arrow_list_numpy(table, "atom_bonds_dst", index, i32),
         chains=chains,
-        sym_atom_groups=_arrow_optional_list_numpy(table, "sym_atom_groups", index, i32),
-        sym_group_offsets=_arrow_optional_list_numpy(table, "sym_group_offsets", index, i32),
+        sym_atom_groups=sym_atom_groups,
+        sym_group_offsets=sym_group_offsets,
     )
 
 

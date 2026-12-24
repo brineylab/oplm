@@ -255,6 +255,8 @@ def test_table_row_to_complex_avoids_to_pylist_and_defaults_nulls() -> None:
     )  # 2 chunks
 
     class _NoPyListTable:
+        schema = table.schema
+
         def column(self, name: str) -> pa.ChunkedArray:
             return table.column(name)
 
@@ -427,3 +429,21 @@ def test_migrated_structures_parquet_fixture() -> None:
             expected_atoms = list(conformers[RES_TYPE_TO_CODE[int(c.token_res_type[t])]].atoms)
             assert names[s : s + cnt] == expected_atoms
     assert tuple(seen_ids) == FIXTURE_IDS
+
+
+def test_table_row_to_complex_validates_schema_and_defaults_optional_columns() -> None:
+    wrong = pa.table({"sequence": ["ACDEFG"]})
+    with pytest.raises(ValueError, match="missing required STRUCTURE_SCHEMA columns"):
+        table_row_to_complex(wrong, 0)
+
+    full = rows_to_table([complex_to_row(two_chain_protein_complex())])
+    minimal = full.drop(["is_distillation", "atom_plddt", "sym_atom_groups", "sym_group_offsets"])
+    rebuilt = table_row_to_complex(minimal, 0)
+    assert not rebuilt.is_distillation
+    assert np.array_equal(rebuilt.atom_plddt, rebuilt.atom_resolved.astype(np.float32))
+    assert rebuilt.sym_atom_groups is None and rebuilt.sym_group_offsets is None
+
+    sym_table = rows_to_table([complex_to_row(mixed_all_atom_complex())])
+    half_sym = sym_table.drop(["sym_group_offsets"])
+    with pytest.raises(ValueError, match="sym_atom_groups and sym_group_offsets"):
+        table_row_to_complex(half_sym, 0)

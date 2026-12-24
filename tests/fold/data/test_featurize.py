@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import dataclasses
+import warnings
 from typing import TYPE_CHECKING
 
+import numpy as np
+import pyarrow.parquet as pq
 import pytest
 import torch
 
 from oplm.fold.data.ccd import LM_UNKNOWN_ID, UNK_RES_TYPE, ReferenceConformers
+from oplm.fold.data.complex import ChainInfo, MolecularComplex, table_row_to_complex
 from oplm.fold.data.crop import crop_chain
 from oplm.fold.data.featurize import (
     ChainSpec,
@@ -17,12 +21,12 @@ from oplm.fold.data.featurize import (
     featurize,
     featurize_complex,
 )
+from oplm.fold.data.vocab import RNA_RES_TYPES, MolType
 from oplm.model.tokenization_oplm import VOCAB
+from tests.fold.data.conftest import STRUCTURES_PARQUET
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from oplm.fold.data.complex import MolecularComplex
 
 CRAMBIN = "TTCCPSIVARSNFNVCRLPGTPEAICATYTGCIIIPGATCPGDYAN"
 
@@ -47,6 +51,10 @@ def test_monomer_features() -> None:
     assert f.lm_input_ids.tolist() == [[0, VOCAB["M"], VOCAB["K"], VOCAB["V"], 2]]
     assert f.lm_attention_mask.all()
     assert f.lm_rows.tolist() == [[0, 0, 0]] and f.lm_positions.tolist() == [[1, 2, 3]]
+    assert f.mol_type.tolist() == [[int(MolType.PROTEIN)] * 3]
+    assert f.token_bonds_src.shape == (1, 0)
+    assert f.token_bonds_dst.shape == (1, 0)
+    assert f.token_bonds_mask.shape == (1, 0) and f.token_bonds_mask.dtype == torch.bool
 
 
 def test_inference_featurize_uses_centered_conformers() -> None:
@@ -146,6 +154,10 @@ def test_targets_line_up_with_the_atom_axis(parsed: Callable[[str], MolecularCom
     assert torch.equal(t.frame_atom_idx[0], torch.stack([starts, starts + 1, starts + 2], dim=1))
     assert not t.resolved[0, t.frame_atom_idx[0, 0]].any()  # unmodeled residue: no frame
     assert t.resolved[0, t.frame_atom_idx[0, 20]].all()
+    assert t.frame_valid.shape == (1, c.num_tokens) and t.frame_valid.all()
+    assert t.atom_bonds_src.shape == (1, 0)
+    assert t.atom_bonds_dst.shape == (1, 0)
+    assert t.atom_bonds_mask.shape == (1, 0) and t.atom_bonds_mask.dtype == torch.bool
     moved = t.to("cpu")
     assert moved.coords.device.type == "cpu"
 
@@ -196,4 +208,180 @@ def test_padding_and_multi_chain_ids(parsed: Callable[[str], MolecularComplex]) 
     assert ex.features.lm_input_ids.shape == (2, 35) and ex.features.lm_rows[0, 33] == 1
     assert ex.targets.frame_atom_idx.shape == (1, 128, 3)
     assert not ex.targets.frame_atom_idx[0, 66:].any()
+    assert ex.targets.frame_valid[0, :66].all() and not ex.targets.frame_valid[0, 66:].any()
     assert ex.id == "1jb6_A_B"
+
+
+def _rna_ligand_complex() -> MolecularComplex:
+    """One RNA token (3 atoms, frame valid) + two ligand tokens sharing ref_space_uid=10."""
+    return MolecularComplex(
+        id="rnalig",
+        is_distillation=False,
+        token_res_type=np.asarray([RNA_RES_TYPES["A"], UNK_RES_TYPE, UNK_RES_TYPE], dtype=np.int8),
+        token_mol_type=np.asarray([MolType.RNA, MolType.LIGAND, MolType.LIGAND], dtype=np.int8),
+        token_asym_id=np.asarray([0, 1, 1], dtype=np.int32),
+        token_entity_id=np.asarray([0, 1, 1], dtype=np.int32),
+        token_sym_id=np.asarray([0, 0, 0], dtype=np.int32),
+        token_residue_index=np.asarray([0, 0, 0], dtype=np.int32),
+        token_center_atom=np.asarray([0, 3, 4], dtype=np.int32),
+        token_rep_atom=np.asarray([1, 3, 4], dtype=np.int32),
+        token_atom_start=np.asarray([0, 3, 4], dtype=np.int32),
+        token_atom_count=np.asarray([3, 1, 1], dtype=np.int32),
+        token_frame_atoms=np.asarray([[0, 1, 2], [0, 0, 0], [0, 0, 0]], dtype=np.int32),
+        token_frame_valid=np.asarray([True, False, False], dtype=np.bool_),
+        token_lm_pos=np.asarray([-1, -1, -1], dtype=np.int32),
+        atom_coords=np.arange(15, dtype=np.float32).reshape(5, 3),
+        atom_resolved=np.ones(5, dtype=np.bool_),
+        atom_plddt=np.ones(5, dtype=np.float32),
+        atom_element=np.asarray([6, 7, 8, 6, 8], dtype=np.uint8),
+        atom_charge=np.zeros(5, dtype=np.int8),
+        atom_name_chars=np.zeros((5, 4), dtype=np.uint8),
+        atom_ref_pos=np.asarray(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.5, 0.0, 0.0], [0.5, 0.0, 0.0]],
+            dtype=np.float32,
+        ),
+        atom_ref_space_uid=np.asarray([5, 5, 5, 10, 10], dtype=np.int32),
+        token_bonds_src=np.asarray([1], dtype=np.int32),
+        token_bonds_dst=np.asarray([2], dtype=np.int32),
+        atom_bonds_src=np.asarray([3], dtype=np.int32),
+        atom_bonds_dst=np.asarray([4], dtype=np.int32),
+        chains=[
+            ChainInfo("A", int(MolType.RNA), ""),
+            ChainInfo("B", int(MolType.LIGAND), ""),
+        ],
+    )
+
+
+def test_zero_protein_chains_bonds_and_uid_rigid_rotation() -> None:
+    c = _rna_ligand_complex()
+    raw = featurize_complex(c)
+    f, t = raw.features, raw.targets
+    assert f.lm_input_ids.shape == (0, 0)
+    assert f.lm_attention_mask.shape == (0, 0)
+    assert f.lm_rows.eq(0).all() and f.lm_positions.eq(0).all()
+    assert f.mol_type.tolist() == [[int(MolType.RNA), int(MolType.LIGAND), int(MolType.LIGAND)]]
+    assert f.token_bonds_src.tolist() == [[1]]
+    assert f.token_bonds_dst.tolist() == [[2]]
+    assert f.token_bonds_mask.tolist() == [[True]]
+    assert t.frame_valid.tolist() == [[True, False, False]]
+    assert t.atom_bonds_src.tolist() == [[3]]
+    assert t.atom_bonds_dst.tolist() == [[4]]
+    assert t.atom_bonds_mask.tolist() == [[True]]
+
+    rot = featurize_complex(c, generator=torch.Generator().manual_seed(11)).features.ref_pos[0]
+    assert not torch.allclose(rot[:5], f.ref_pos[0, :5])
+    # Both ligand tokens share ref_space_uid=10, so their pairwise distance is preserved.
+    raw_dist = torch.linalg.norm(f.ref_pos[0, 3] - f.ref_pos[0, 4])
+    rot_dist = torch.linalg.norm(rot[3] - rot[4])
+    torch.testing.assert_close(rot_dist, raw_dist, atol=1e-5, rtol=0)
+    # RNA atoms (uid=5) rotate rigidly together too.
+    torch.testing.assert_close(
+        torch.cdist(rot[:3], rot[:3]),
+        torch.cdist(f.ref_pos[0, :3], f.ref_pos[0, :3]),
+        atol=1e-5,
+        rtol=0,
+    )
+
+
+def test_long_protein_chain_windows_lm_row_and_remaps_positions(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    hhb = parsed("4hhb")  # chain A has 141 residues
+    full_seq = hhb.chains[0].protein_sequence
+    sub = hhb.select_tokens(hhb.chain_tokens(0)[60:76])  # residues 60..75
+    ex = featurize_complex(sub, max_chain_length=32)
+    f = ex.features
+    assert f.lm_input_ids.shape == (1, 34)  # BOS + 32 + EOS
+    # Window is centered on [60, 75] -> start = (60 + 75 + 1 - 32) // 2 = 52
+    expected_window = full_seq[52:84]
+    expected_ids = [VOCAB["<cls>"], *(VOCAB[ch] for ch in expected_window), VOCAB["<eos>"]]
+    assert f.lm_input_ids[0].tolist() == expected_ids
+    for i, res_idx in enumerate(range(60, 76)):
+        pos = int(f.lm_positions[0, i])
+        assert 1 <= pos <= 32
+        assert int(f.lm_input_ids[0, pos]) == VOCAB[full_seq[res_idx]]
+
+
+def test_long_protein_chain_window_clamps_to_edges(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    hhb = parsed("4hhb")
+    full_seq = hhb.chains[0].protein_sequence
+    n_term = hhb.select_tokens(hhb.chain_tokens(0)[:10])
+    f_n = featurize_complex(n_term, max_chain_length=32).features
+    assert f_n.lm_input_ids[0, 1:33].tolist() == [VOCAB[ch] for ch in full_seq[:32]]
+    assert f_n.lm_positions[0].tolist() == list(range(1, 11))
+
+    c_term = hhb.select_tokens(hhb.chain_tokens(0)[-10:])
+    f_c = featurize_complex(c_term, max_chain_length=32).features
+    assert f_c.lm_input_ids[0, 1:33].tolist() == [VOCAB[ch] for ch in full_seq[-32:]]
+    assert f_c.lm_positions[0].tolist() == list(range(23, 33))
+
+
+def test_table_row_to_complex_featurize_emits_no_nonwritable_warning() -> None:
+    rg = pq.ParquetFile(STRUCTURES_PARQUET).read_row_group(0)
+    c = table_row_to_complex(rg, 0)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ex = featurize_complex(c, generator=torch.Generator().manual_seed(0))
+    assert ex.features.num_tokens == c.num_tokens
+    bad = [w for w in caught if "not writable" in str(w.message)]
+    assert not bad, [str(w.message) for w in bad]
+
+
+def test_long_protein_chain_span_exceeding_window_masks_out_of_window_tokens(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    hhb = parsed("4hhb")
+    toks = hhb.chain_tokens(0)
+    sub = hhb.select_tokens(np.concatenate([toks[:2], toks[-2:]]))  # span 141 > 32
+    f = featurize_complex(sub, max_chain_length=32).features
+    assert f.lm_input_ids.shape == (1, 34)
+    # Center of [0, 140] is 70, so window [54, 86) misses both ends -> safe 0 positions.
+    assert f.lm_positions.eq(0).all()
+    assert f.lm_rows.eq(0).all()
+
+
+def test_mixed_ligand_and_protein_chain_lm_rows() -> None:
+    c = MolecularComplex(
+        id="mix",
+        is_distillation=False,
+        token_res_type=np.asarray([UNK_RES_TYPE, 2, 2], dtype=np.int8),
+        token_mol_type=np.asarray(
+            [MolType.LIGAND, MolType.PROTEIN, MolType.PROTEIN], dtype=np.int8
+        ),
+        token_asym_id=np.asarray([0, 1, 1], dtype=np.int32),
+        token_entity_id=np.asarray([0, 1, 1], dtype=np.int32),
+        token_sym_id=np.asarray([0, 0, 0], dtype=np.int32),
+        token_residue_index=np.asarray([0, 0, 1], dtype=np.int32),
+        token_center_atom=np.asarray([0, 1, 2], dtype=np.int32),
+        token_rep_atom=np.asarray([0, 1, 2], dtype=np.int32),
+        token_atom_start=np.asarray([0, 1, 2], dtype=np.int32),
+        token_atom_count=np.asarray([1, 1, 1], dtype=np.int32),
+        token_frame_atoms=np.zeros((3, 3), dtype=np.int32),
+        token_frame_valid=np.asarray([False, False, False], dtype=np.bool_),
+        token_lm_pos=np.asarray([-1, 1, 2], dtype=np.int32),
+        atom_coords=np.zeros((3, 3), dtype=np.float32),
+        atom_resolved=np.ones(3, dtype=np.bool_),
+        atom_plddt=np.ones(3, dtype=np.float32),
+        atom_element=np.asarray([6, 6, 6], dtype=np.uint8),
+        atom_charge=np.zeros(3, dtype=np.int8),
+        atom_name_chars=np.zeros((3, 4), dtype=np.uint8),
+        atom_ref_pos=np.zeros((3, 3), dtype=np.float32),
+        atom_ref_space_uid=np.asarray([0, 1, 2], dtype=np.int32),
+        token_bonds_src=np.zeros(0, dtype=np.int32),
+        token_bonds_dst=np.zeros(0, dtype=np.int32),
+        atom_bonds_src=np.zeros(0, dtype=np.int32),
+        atom_bonds_dst=np.zeros(0, dtype=np.int32),
+        chains=[
+            ChainInfo("L", int(MolType.LIGAND), ""),
+            ChainInfo("A", int(MolType.PROTEIN), "AA"),
+        ],
+    )
+    f = featurize_complex(c).features
+    assert f.lm_input_ids.shape == (1, 4)
+    assert f.lm_rows.tolist() == [[0, 0, 0]]
+    assert f.lm_positions.tolist() == [[0, 1, 2]]
+    assert f.mol_type.tolist() == [
+        [int(MolType.LIGAND), int(MolType.PROTEIN), int(MolType.PROTEIN)]
+    ]
