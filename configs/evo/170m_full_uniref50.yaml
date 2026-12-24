@@ -1,0 +1,162 @@
+# Production OPLM.evo 170M annealing recipe on full UniRef50 evolutionary pairs.
+# Combines the winning Stage 1-2 recipe:
+#   - 80% Evo + 20% 1D+2D distillation anchor (t=None)
+#   - 3-phase wsd_power schedule (5% warmup -> 75% power-law decay -> 20% linear cooldown)
+#   - Full UniRef50 short/medium/deep pair mix (0.30 / 0.40 / 0.30)
+#   - In-training evo_diag/* (grad norms, FiLM RMS, backbone/lm_head drift) every 100 steps
+#   - Full Tier-1 eval suite (bridge + rollout probes, DMS subs/indels, CTMC subs, clinical, structure)
+#
+# Horizon sizing at 4,194,304 tokens/step:
+#   - Default 100B run (~100.66B tokens): max_steps=24000, warmup_steps=1200, stable_steps=18000
+#   - For a 50B run (~50.33B tokens): override train.max_steps=12000 train.warmup_steps=600
+#     train.stable_steps=9000
+# Pass train.init_from=/path/to/base-170m/hf (and optionally evo.distill_aux_init_from=...)
+# at launch time.
+
+model:
+  hidden_size: 768
+  num_hidden_layers: 24
+  num_attention_heads: 12
+  norm_strategy: sandwich
+  max_position_embeddings: 2048
+  packed_attention: flex
+  residual_gate: none
+  mup_enable: true
+  mup_base_width: 768
+  evo_enabled: true
+
+evo:
+  anchor_mode: distill
+  anchor_fraction: 0.20
+  anchor_loss_weight: 1.0
+  evo_head_lr_mult: 2.0
+  distill_aux_init_from: null
+  diag_every: 100
+  p_flip: 0.5
+  p_drop_budget: 0.50
+  p_indel_only_budget: 0.15
+  p_lock: 0.50
+  t_min: 0.005
+  eps_u: 0.02
+
+distill:
+  alpha: 0.5
+  temperature: 1.0
+  loss_type: forward_kl
+  min_neff_sqrt_l: 2.0
+  contact_head: attention
+  contact_weight: 4.0
+  contact_layers: 6
+  contact_min_sep: 6
+  contact_max_residues: 384
+  contact_head_lr: 0.001
+  contact_head_warmup_steps: 200
+
+train:
+  optimizer: muon
+  muon_adjust_lr_fn: original
+  lr: 0.0012
+  min_lr: 0.0
+  adam_eps: 1.0e-15
+  weight_decay: 0.01
+  weight_decay_to_init: 0.1
+  embedding_weight_decay: 0.01
+  ema_decay: 0.999
+  ddp_bucket_cap_mb: 256
+  gc_collect_every: 500
+  tokens_per_step: 4194304
+  batch_tokens: 32768
+  scheduler: wsd_power
+  max_steps: 24000              # ~100.66B tokens at 4,194,304 tok/step (use 12000 for ~50.33B)
+  warmup_steps: 1200            # 5%
+  stable_steps: 18000           # 75% wsd_power pre-decay (remaining 4,800 steps = 20% linear cooldown)
+  wsd_power_alpha: 0.5
+  eval_every: {steps: 1000}
+  save_every: 1000
+  save_total_limit: 2
+  keep_every_n_steps: 2000
+  save_final: true
+  auto_resume: true
+  init_from: null
+  parallelism: ddp
+  compile: true
+  compile_mode: default
+  compile_dynamic: false
+  wandb_project: oplm-evo
+  wandb_run_name: 170m-full-uniref50
+  output_dir: /mnt/data/briney/oplm-runs/evo/170m-full-uniref50
+
+data:
+  pack_sequences: true
+  train:
+    uniref50_full_short:
+      path: /mnt/data/briney/oplm-data/oplm-evo-data/pairs/uniref50_full/short
+      fraction: 0.30
+    uniref50_full_medium:
+      path: /mnt/data/briney/oplm-data/oplm-evo-data/pairs/uniref50_full/medium
+      fraction: 0.40
+    uniref50_full_deep:
+      path: /mnt/data/briney/oplm-data/oplm-evo-data/pairs/uniref50_full/deep
+      fraction: 0.30
+  anchor_train: /mnt/data/briney/oplm-data/uniref-distillation/train
+  eval:
+    evo_bridge_val:
+      path: /mnt/data/briney/oplm-data/oplm-evo-data/pairs/uniref50_val
+      type: evo_bridge
+      every: {steps: 1000, at_start: true, at_end: true}
+      max_pairs: 2000
+      batch_size: 32
+      ck_num_sequences: 256
+      ck_dt_max: 0.05
+      rollout_num_sequences: 64
+    proteingym_indels:
+      path: /mnt/data/datasets/plm-training-data/ProteinGym/DMS/indels
+      type: proteingym_indels
+      every: {steps: 1000, at_start: true, at_end: true}
+      t_vep: 0.05
+      batch_size: 128
+      top_k_fraction: 0.1
+    proteingym_subs:
+      path: /mnt/data/datasets/plm-training-data/ProteinGym/DMS/substitutions
+      type: proteingym
+      every: {steps: 1000, at_start: true, at_end: true}
+      scoring: wt_marginals
+      mask_batch_size: 64
+      top_k_fraction: 0.1
+    proteingym_subs_ctmc:
+      path: /mnt/data/datasets/plm-training-data/ProteinGym/DMS/substitutions
+      type: proteingym
+      every: {steps: 2000, at_start: true, at_end: true}
+      scoring: ctmc
+      t_vep: 0.05
+      mask_batch_size: 64
+      top_k_fraction: 0.1
+    proteingym_clinical_subs:
+      path: /mnt/data/datasets/plm-training-data/ProteinGym/clinical/substitutions
+      type: proteingym_clinical
+      every: {steps: 2000, at_start: true, at_end: true}
+      scoring: ctmc
+      t_vep: 0.05
+      mask_batch_size: 64
+    proteingym_clinical_indels:
+      path: /mnt/data/datasets/plm-training-data/ProteinGym/clinical/indels
+      type: proteingym_indels
+      every: {steps: 2000, at_start: true, at_end: true}
+      clinical: true
+      t_vep: 0.05
+      batch_size: 128
+      top_k_fraction: 0.1
+    pdb40:
+      path: /mnt/data/datasets/plm-training-data/structure-evals/2026-10-12/pdb40_256
+      type: structure
+      coevolution: /mnt/data/briney/oplm-data/hf/oplm-structure-evals/2026-10-12/coevolution
+      every: {steps: 2000, at_start: true, at_end: true}
+    cameo:
+      path: /mnt/data/datasets/plm-training-data/structure-evals/2026-10-12/cameo_256
+      type: structure
+      coevolution: /mnt/data/briney/oplm-data/hf/oplm-structure-evals/2026-10-12/coevolution
+      every: {steps: 2000, at_start: true, at_end: true}
+    uniref:
+      path: /mnt/data/datasets/plm-training-data/uniref/eval.parquet
+      type: sequence
+      every: {steps: 1000, at_start: true, at_end: true}

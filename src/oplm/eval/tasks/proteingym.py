@@ -39,6 +39,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Optional single/multi-mutant split metrics omitted when no assay provides that split.
+_OPTIONAL_SPLIT_METRICS = frozenset({"spearman_single", "spearman_multi"})
+
 
 @dataclass(frozen=True)
 class ProteinGymTaskConfig:
@@ -115,7 +118,13 @@ class ProteinGymEvalTask(EvalTask["OplmForMaskedLM"]):
         t_vep (float): Probe evolutionary time when ``scoring == "ctmc"``. Default 0.05.
     """
 
-    default_metrics: ClassVar[list[str]] = ["spearman", "auroc", "top_k_precision"]
+    default_metrics: ClassVar[list[str]] = [
+        "spearman",
+        "spearman_single",
+        "spearman_multi",
+        "auroc",
+        "top_k_precision",
+    ]
 
     def __init__(self, entry: EvalDatasetEntry, cfg: OplmConfig) -> None:
         super().__init__(entry, cfg)
@@ -149,7 +158,7 @@ class ProteinGymEvalTask(EvalTask["OplmForMaskedLM"]):
 
         if not self._assays:
             logger.warning("No DMS variant assays loaded from %s", self.path)
-            return {m: 0.0 for m in self.metrics}
+            return {m: 0.0 for m in self.metrics if m not in _OPTIONAL_SPLIT_METRICS}
 
         # Shard whole assays across ranks (every metric is computed per assay).
         rank = accelerator.process_index
@@ -166,14 +175,21 @@ class ProteinGymEvalTask(EvalTask["OplmForMaskedLM"]):
         all_results = gather_objects(local_results, accelerator)
         if not all_results:
             logger.warning("No scorable DMS assays in %s", self.path)
-            return {m: 0.0 for m in self.metrics}
+            return {m: 0.0 for m in self.metrics if m not in _OPTIONAL_SPLIT_METRICS}
 
-        return {m: self._mean_metric(all_results, m) for m in self.metrics}
+        out: dict[str, float] = {}
+        for metric in self.metrics:
+            mean_val = self._mean_metric(all_results, metric)
+            if mean_val is not None:
+                out[metric] = mean_val
+        return out
 
-    def _mean_metric(self, results: list[dict[str, float]], metric: str) -> float:
-        """Average ``metric`` over the assays that produced it (0.0 if none did)."""
+    def _mean_metric(self, results: list[dict[str, float]], metric: str) -> float | None:
+        """Average ``metric`` over scorable assays (omit empty split metrics, else 0.0)."""
         values = [r[metric] for r in results if metric in r]
         if not values:
+            if metric in _OPTIONAL_SPLIT_METRICS:
+                return None
             logger.warning("DMS metric %r had no scorable assays", metric)
             return 0.0
         return sum(values) / len(values)
@@ -223,6 +239,27 @@ class ProteinGymEvalTask(EvalTask["OplmForMaskedLM"]):
         # and with DMS_score_bin (1 = functional) directly — no sign flip.
         if "spearman" in self.metrics:
             self._maybe_set(result, "spearman", lambda: spearman_corr(llr, dms_score), assay.name)
+        if "spearman_single" in self.metrics or "spearman_multi" in self.metrics:
+            is_multi = np.fromiter(
+                (":" in mut for mut in assay.mutations),
+                dtype=np.bool_,
+                count=len(assay.mutations),
+            )
+            if "spearman_single" in self.metrics:
+                single_mask = ~is_multi
+                self._maybe_set(
+                    result,
+                    "spearman_single",
+                    lambda: spearman_corr(llr[single_mask], dms_score[single_mask]),
+                    assay.name,
+                )
+            if "spearman_multi" in self.metrics:
+                self._maybe_set(
+                    result,
+                    "spearman_multi",
+                    lambda: spearman_corr(llr[is_multi], dms_score[is_multi]),
+                    assay.name,
+                )
         if "top_k_precision" in self.metrics:
             self._maybe_set(
                 result,

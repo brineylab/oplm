@@ -906,6 +906,7 @@ class EvoRunConfig:
     p_lock: float = 0.50
     t_min: float = 0.005
     eps_u: float = 0.02
+    diag_every: int = 100
 
     def __post_init__(self) -> None:
         """Validate evolutionary annealing and bridge-sampling settings."""
@@ -964,6 +965,12 @@ class EvoRunConfig:
             or not (0.0 < self.eps_u < 1.0)
         ):
             raise ValueError(f"evo.eps_u must be finite and in (0, 1), got {self.eps_u!r}")
+        if (
+            isinstance(self.diag_every, bool)
+            or not isinstance(self.diag_every, int)
+            or self.diag_every < 0
+        ):
+            raise ValueError(f"evo.diag_every must be an int >= 0, got {self.diag_every!r}")
 
 
 @dataclass

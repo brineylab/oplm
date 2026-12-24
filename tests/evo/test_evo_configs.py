@@ -32,6 +32,7 @@ EXPECTED_EVO_CONFIGS = (
     "170m_c2_wsd_power.yaml",
     "170m_c3_batch_ramp.yaml",
     "170m_gate2_mix.yaml",
+    "170m_full_uniref50.yaml",
 )
 
 
@@ -87,7 +88,8 @@ def test_evo_configs_load_and_validate(cfg_name: str, tmp_path: Path) -> None:
     # Shared optimizer / EMA / token-mode invariants
     assert cfg.train.optimizer == "muon"
     assert cfg.train.muon_adjust_lr_fn == "original"
-    assert cfg.train.lr == pytest.approx(0.002)
+    expected_lr = 0.0012 if cfg_name == "170m_full_uniref50.yaml" else 0.002
+    assert cfg.train.lr == pytest.approx(expected_lr)
     assert cfg.train.adam_eps == pytest.approx(1e-15)
     assert cfg.train.ema_decay == pytest.approx(0.999)
     assert cfg.data.pack_sequences is True
@@ -232,3 +234,52 @@ def test_gate2_mix_50b_sources() -> None:
             assert f"/mnt/data/briney/oplm-data/oplm-evo-data/pairs/{source}/{bin_name}" in paths
     total_tokens = cfg.train.max_steps * cfg.train.tokens_per_step
     assert total_tokens >= 50_000_000_000
+
+
+def test_full_uniref50_production_config() -> None:
+    cfg = load_config(["--config", str(EVO_CONFIG_DIR / "170m_full_uniref50.yaml")])
+    assert cfg.evo is not None
+    assert cfg.evo.anchor_mode == "distill"
+    assert cfg.evo.anchor_fraction == pytest.approx(0.20)
+    assert cfg.evo.diag_every == 100
+    assert cfg.distill is not None
+    assert cfg.distill.contact_head == "attention"
+    assert cfg.distill.contact_weight == pytest.approx(4.0)
+
+    assert cfg.train.scheduler == "wsd_power"
+    assert cfg.train.lr == pytest.approx(0.0012)
+    assert cfg.train.max_steps == 24_000
+    assert cfg.train.warmup_steps / cfg.train.max_steps == pytest.approx(0.05)
+    assert cfg.train.stable_steps / cfg.train.max_steps == pytest.approx(0.75)
+    total_tokens = cfg.train.max_steps * cfg.train.tokens_per_step
+    assert total_tokens >= 100_000_000_000
+
+    train_entries = {e.name: e for e in parse_train_configs(cfg.data.train)}
+    assert len(train_entries) == 3
+    for bin_name, frac in (("short", 0.30), ("medium", 0.40), ("deep", 0.30)):
+        entry = train_entries[f"uniref50_full_{bin_name}"]
+        assert (
+            entry.path == f"/mnt/data/briney/oplm-data/oplm-evo-data/pairs/uniref50_full/{bin_name}"
+        )
+        assert entry.fraction == pytest.approx(frac)
+
+    eval_entries = {e.name: e for e in parse_eval_configs(cfg.data.eval, ScheduleSpec("steps", 1))}
+    expected_evals = {
+        "evo_bridge_val",
+        "proteingym_indels",
+        "proteingym_subs",
+        "proteingym_subs_ctmc",
+        "proteingym_clinical_subs",
+        "proteingym_clinical_indels",
+        "pdb40",
+        "cameo",
+        "uniref",
+    }
+    assert set(eval_entries) == expected_evals
+    assert eval_entries["evo_bridge_val"].extra["rollout_num_sequences"] == 64
+    assert eval_entries["proteingym_subs"].extra["scoring"] == "wt_marginals"
+    assert eval_entries["proteingym_subs_ctmc"].extra["scoring"] == "ctmc"
+    assert eval_entries["proteingym_clinical_subs"].type == "proteingym_clinical"
+    assert eval_entries["proteingym_clinical_subs"].extra["scoring"] == "ctmc"
+    assert eval_entries["proteingym_clinical_indels"].type == "proteingym_indels"
+    assert eval_entries["proteingym_clinical_indels"].extra["clinical"] is True

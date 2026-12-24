@@ -475,10 +475,12 @@ Per-position masked-LM metrics over antibody CDR3 residues, by chain type (see
 
 ### proteingym
 
-Zero-shot DMS variant-effect prediction — `spearman`, `auroc` (vs
-`DMS_score_bin`), and `top_k_precision`, macro-averaged across assays. Reads a
-directory of DMS substitution CSVs (`mutant`, `DMS_score`, `mutated_sequence`;
-optional `DMS_score_bin`); the wild-type is reconstructed from `mutated_sequence`.
+Zero-shot DMS variant-effect prediction — `spearman`, `spearman_single`,
+`spearman_multi`, `auroc` (vs `DMS_score_bin`), and `top_k_precision`,
+macro-averaged across assays (`spearman_single` and `spearman_multi` are omitted
+when no scorable assay provides that split). Reads a directory of DMS substitution
+CSVs (`mutant`, `DMS_score`, `mutated_sequence`; optional `DMS_score_bin`); the
+wild-type is reconstructed from `mutated_sequence`.
 
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -516,9 +518,11 @@ VEP (`spearman`, `auroc`, `top_k_precision`). Requires `model.evo_enabled=true`.
 
 ### evo_bridge
 
-Held-out Layer 2 pair bridge loss, rate calibration, Mode 1a budget MAE, and
-Chapman–Kolmogorov (`0.6` vs `2 × 0.3`) rollout consistency. Requires
-`model.evo_enabled=true`.
+Held-out Layer 2 pair bridge loss (including Mode 1a/1b and distance-bin
+breakdowns), overall/per-op/per-bin rate calibration, AA distribution entropies,
+Mode 1a budget MAE, Chapman–Kolmogorov (`0.6` vs `2 × 0.3`) rollout consistency,
+lightweight Mode 1b/1a rollout probes, and optional mini-tree conservation/site-rate
+diagnostics. Requires `model.evo_enabled=true`.
 
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -526,7 +530,11 @@ Chapman–Kolmogorov (`0.6` vs `2 × 0.3`) rollout consistency. Requires
 | `max_pairs` | `int \| null` | `null` | Optional deterministic subsample cap on held-out pairs (`≥ 0` when set). |
 | `batch_size` | `int` | `32` | Sequences per eval batch; in `[1, 1024]`. |
 | `ck_num_sequences` | `int` | `256` | Unique sequences used for the Chapman–Kolmogorov rollout (`≥ 0`; `0` skips rollout). |
-| `ck_dt_max` | `float` | `0.05` | Maximum `tau`-leaping step size during the `0.3` rollout; finite and `> 0`. |
+| `ck_dt_max` | `float` | `0.05` | Maximum `tau`-leaping step size during rollout probes and mini-tree simulation; finite and `> 0`. |
+| `rollout_num_sequences` | `int` | `64` | Unique sequences used for the Mode 1b (`t=0.3`, `t=0.6`) and Mode 1a (`sub_budget=0.15`, `indel_budget=0.0`, locked interior span) rollout probes (`≥ 0`; `0` disables rollout probes). |
+| `trees_dir` | `str \| null` | `null` | Optional path to a held-out tree bundle directory (`<family>.nwk` + `<family>.{a3m,a3m.gz,fa,fasta}`) or JSON/JSONL manifest. When set, adds opt-in `mini_tree_jsd` and `mini_tree_site_rate_spearman` to the default metrics. |
+| `tree_max_families` | `int` | `16` | Maximum held-out families sampled from `trees_dir` (`≥ 1`). |
+| `tree_max_leaves` | `int` | `32` | Maximum leaves retained per family tree (deterministically pruned while preserving branch lengths; `≥ 2`). |
 
 ### tape, proteinglue, everest
 
@@ -629,6 +637,7 @@ Backed by `oplm.config.EvoRunConfig`; the evolutionary annealing training block
 | `evo.p_lock` | `float` | `0.50` | Probability of sampling a random per-position `locked_mask` over unchanged residues; in `[0, 1]`. |
 | `evo.t_min` | `float` | `0.005` | Minimum remaining evolutionary time `t_rem` assigned to a bridge sample; finite, `> 0`. |
 | `evo.eps_u` | `float` | `0.02` | Upper endpoint exclusion when drawing bridge progress `u ~ Uniform[0, 1 - eps_u]`; finite, in `(0, 1)`. |
+| `evo.diag_every` | `int` | `100` | Cadence (optimizer steps) for `EvoDiagnosticsCallback` (`evo_diag/*` per-group grad norms, FiLM scale/shift/weight RMS, and backbone/`lm_head` relative weight drift). `0` disables. DDP / single-GPU only (skipped with a warning under `hsdp`). |
 
 ## Examples
 

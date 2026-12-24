@@ -38,7 +38,11 @@ sampling (`src/oplm/evo/bridge.py`) and the exact time-scaled CTMC Bregman diver
 (`src/oplm/evo/loss.py`). When `evo.anchor_mode` is `mlm` or `distill`,
 `EvoMixedDataLoader` interleaves `t=None` anchor batches from `data.anchor_train` while
 ensuring every optimizer step executes Evo on its synchronized final micro-batch so DDP
-keeps `find_unused_parameters=False`.
+keeps `find_unused_parameters=False`. Whenever `evo.diag_every > 0` under DDP or single-GPU,
+`Trainer` attaches `EvoDiagnosticsCallback` (`src/oplm/evo/diagnostics.py`), logging
+per-group gradient norms, FiLM modulation/weight RMS, and pretrained `backbone`/`lm_head`
+relative weight drift under `evo_diag/*` with zero collectives and no forward hooks on the
+compiled training graph.
 
 Ready-to-run `alava` 170M annealing configs live under `configs/evo/` (their YAML fields are
 the source of truth; see [config.md](config.md#evo-fields-evo) for field definitions):
@@ -60,6 +64,10 @@ the source of truth; see [config.md](config.md#evo-fields-evo) for field definit
 - [`configs/evo/170m_gate2_mix.yaml`](../configs/evo/170m_gate2_mix.yaml): Stage 2 Gate 2
   multi-source mix (`trrosetta`, `openproteinset`, and `uniref50_pilot` across
   `{short,medium,deep}`).
+- [`configs/evo/170m_full_uniref50.yaml`](../configs/evo/170m_full_uniref50.yaml): production
+  full-UniRef50 annealing config (`uniref50_full/{short,medium,deep}`, 20% 1D+2D distillation
+  anchor, `wsd_power`, `evo.diag_every: 100`, and the full Tier-1 eval suite including CTMC
+  substitution/clinical VEP and rollout probes).
 
 Token-mode sizing follows `train.tokens_per_step = train.batch_tokens * world_size *
 gradient_accumulation_steps`, where `train.batch_tokens` is an integer multiple of
@@ -95,6 +103,9 @@ accelerate launch -m oplm.train --config configs/evo/170m_c2_wsd_power.yaml \
 accelerate launch -m oplm.train --config configs/evo/170m_c3_batch_ramp.yaml \
   train.init_from=/path/to/winning-ckpt/hf
 accelerate launch -m oplm.train --config configs/evo/170m_gate2_mix.yaml \
+  train.init_from=/path/to/winning-ckpt/hf
+# Production full-UniRef50 170M annealing (~100B tokens; set max_steps=12000 for ~50B)
+accelerate launch -m oplm.train --config configs/evo/170m_full_uniref50.yaml \
   train.init_from=/path/to/winning-ckpt/hf
 ```
 
@@ -164,14 +175,27 @@ scores = score_variants_ctmc(
 
 ## What to check
 
+- **In-training CTMC and dynamics diagnostics (`evo/*` and `evo_diag/*`):** per-operation
+  calibration (`evo/rate_cal_{sub,del,ins}`) and per-distance-bin calibration
+  (`evo/rate_cal_{short,medium,deep}`) converging toward `1.0`; healthy non-collapsed AA
+  distribution entropies (`evo/sub_aa_entropy`, `evo/ins_aa_entropy`); balanced
+  `evo_diag/grad_norm_{backbone,evo_head,film}` and `evo_diag/grad_norm_ratio_evo_to_backbone`;
+  smoothly growing `evo_diag/film_{scale,shift}_rms_{early,mid,late}` and
+  `evo_diag/film_proj_weight_rms`; and bounded `evo_diag/backbone_rel_drift` and
+  `evo_diag/lm_head_rel_drift`.
 - **Tier-1 `evo_bridge` metrics** ([evaluation.md, *evo_bridge*](evaluation.md#evo_bridge)):
-  decreasing `loss` and `loss_{short,medium,deep}`, `ins_del_ratio` near `1.0`,
-  `rate_calibration_ratio` near `1.0`, low `mode1a_budget_mae`, and small
-  `ck_consistency_jsd` / `ck_rate_error`.
+  decreasing `loss`, `loss_{short,medium,deep}`, and `loss_mode1{a,b}`; `ins_del_ratio`,
+  `rate_calibration_ratio`, `rate_cal_{sub,del,ins}`, and `rate_cal_{short,medium,deep}`
+  near `1.0`; low `mode1a_budget_mae` and small `ck_consistency_jsd` / `ck_rate_error`;
+  healthy rollout probes (`rollout_len_ratio_t03`/`t06` near `1.0`, decreasing
+  `rollout_seq_id_t03` → `t06`, realistic `rollout_blosum62_t03`, low `rollout_aa_jsd_t03`,
+  low `rollout_mode1a_id_mae`, and `rollout_lock_preserved` at `1.0`); and, when `trees_dir`
+  is configured, decreasing `mini_tree_jsd` with positive `mini_tree_site_rate_spearman`.
 - **Tier-1 VEP and base-model guardrails:** improving `proteingym_indels` Spearman/AUROC
-  alongside flat or improving `proteingym` (`wt_marginals` / `masked_marginals` / `ctmc`)
-  and `structure` `precision_at_L` (`pdb40`, `cameo`) to confirm base representations do not
-  regress.
+  (both DMS and clinical) alongside flat or improving `proteingym` (`spearman`,
+  `spearman_single`, `spearman_multi` under `wt_marginals` / `masked_marginals` / `ctmc`),
+  `proteingym_clinical`, and `structure` `precision_at_L` (`pdb40`, `cameo`) to confirm base
+  representations do not regress.
 - **Tier-2 cluster suite (`tools/evo_eval/`):** site conservation JSD and `esmfold2-fast` /
   `boltz-2` foldability on the 553 held-out PEINT TrRosetta trees (and 80 novel-Pfam OOD
   families), Historian indel-length fidelity, and zero lock violations (`0.0%`) on the
@@ -180,8 +204,12 @@ scores = score_variants_ctmc(
 ## How to change it
 
 - **Checkpoint origin (`A1`–`A3`):** override `train.init_from=<checkpoint>/hf` on
-  `configs/evo/170m_b2_mlm_anchor.yaml`; for `B3`, optionally pass
-  `evo.distill_aux_init_from=<a3-ckpt>/distill_aux.pt` to warm-start `AuxContactManager`.
+  `configs/evo/170m_b2_mlm_anchor.yaml`; for `B3` or `170m_full_uniref50.yaml`, optionally
+  pass `evo.distill_aux_init_from=<a3-ckpt>/distill_aux.pt` to warm-start `AuxContactManager`.
+- **In-training diagnostics and Tier-1 probes:** adjust `evo.diag_every` (`0` disables
+  `EvoDiagnosticsCallback`), set `rollout_num_sequences: 0` on `evo_bridge` to skip rollout
+  probes, or set `trees_dir` (+ `tree_max_families` / `tree_max_leaves`) to enable opt-in
+  mini-tree evaluation.
 - **Anchor mix and weighting:** set `evo.anchor_mode`, `evo.anchor_fraction`,
   `evo.anchor_loss_weight`, `data.anchor_train`, and (for `distill`) `distill.*`.
 - **Schedule and batch ramp:** switch `train.scheduler` (`wsd_linear`, `wsd_power`,

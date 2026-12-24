@@ -367,22 +367,51 @@ def test_evo_bridge_eval_task_reports_all_metrics_and_ck(tmp_path: Path) -> None
         "loss_sub",
         "loss_del",
         "loss_ins",
+        "loss_mode1a",
+        "loss_mode1b",
         "ins_del_ratio",
         "rate_calibration_ratio",
+        "rate_cal_sub",
+        "rate_cal_del",
+        "rate_cal_ins",
+        "rate_cal_short",
+        "rate_cal_medium",
+        "rate_cal_deep",
+        "sub_aa_entropy",
+        "ins_aa_entropy",
         "mode1a_budget_mae",
         "ck_consistency_jsd",
         "ck_rate_error",
+        "rollout_len_ratio_t03",
+        "rollout_len_ratio_t06",
+        "rollout_seq_id_t03",
+        "rollout_seq_id_t06",
+        "rollout_blosum62_t03",
+        "rollout_aa_jsd_t03",
+        "rollout_mode1a_id_mae",
+        "rollout_lock_preserved",
     )
     for key in expected_keys:
         assert key in results_a, f"missing metric {key!r}"
         assert math.isfinite(results_a[key]), f"non-finite metric {key!r}: {results_a[key]}"
         assert results_a[key] == pytest.approx(results_b[key], abs=1e-7)
 
+    assert "mini_tree_jsd" not in results_a
+    assert "mini_tree_site_rate_spearman" not in results_a
     assert results_a["ins_del_ratio"] > 0.0
     assert results_a["rate_calibration_ratio"] > 0.0
+    assert results_a["sub_aa_entropy"] > 0.0
+    assert results_a["ins_aa_entropy"] > 0.0
     assert results_a["mode1a_budget_mae"] >= 0.0
     assert results_a["ck_consistency_jsd"] >= 0.0
     assert results_a["ck_rate_error"] >= 0.0
+    assert results_a["rollout_len_ratio_t03"] > 0.0
+    assert results_a["rollout_len_ratio_t06"] > 0.0
+    assert 0.0 <= results_a["rollout_seq_id_t03"] <= 1.0
+    assert 0.0 <= results_a["rollout_seq_id_t06"] <= 1.0
+    assert results_a["rollout_aa_jsd_t03"] >= 0.0
+    assert results_a["rollout_mode1a_id_mae"] >= 0.0
+    assert results_a["rollout_lock_preserved"] == pytest.approx(1.0)
 
     # Also check single-file Parquet path and Mode 1a fallback on a 1-pair slice
     # where random dropout drops budgets (seed=42 has r_budget < 0.50 on index 0).
@@ -472,8 +501,18 @@ def test_evo_bridge_distributed_global_aggregation_exactness(
             "loss_sub",
             "loss_del",
             "loss_ins",
+            "loss_mode1a",
+            "loss_mode1b",
             "ins_del_ratio",
             "rate_calibration_ratio",
+            "rate_cal_sub",
+            "rate_cal_del",
+            "rate_cal_ins",
+            "rate_cal_short",
+            "rate_cal_medium",
+            "rate_cal_deep",
+            "sub_aa_entropy",
+            "ins_aa_entropy",
             "mode1a_budget_mae",
         ],
     )
@@ -878,6 +917,12 @@ def test_evo_bridge_bregman_parity_and_constant_rate_ck_consistency(tmp_path: Pa
         "loss_ins",
         "ins_del_ratio",
         "rate_calibration_ratio",
+        "rate_cal_sub",
+        "rate_cal_short",
+        "rate_cal_medium",
+        "rate_cal_deep",
+        "sub_aa_entropy",
+        "ins_aa_entropy",
     ):
         assert bridge_res[k] == pytest.approx(expected.metrics[k], abs=1e-5)
 
@@ -1318,3 +1363,151 @@ def test_ema_buffer_sync_survives_inference_mode_lazy_cache_rebuild() -> None:
         )
     # Must succeed outside inference_mode (previously raised RuntimeError on inference tensors).
     sync_ema_buffers(ema, model)
+
+
+def test_evo_bridge_rollout_disable_config_validation_and_mini_trees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify rollout_num_sequences=0 disabling, new config checks, and opt-in mini-trees."""
+    from accelerate import Accelerator
+
+    import oplm.eval.tasks  # noqa: F401
+    import oplm.eval.tasks.evo_bridge as evo_bridge_mod
+
+    task_cls = get_eval_task_class("evo_bridge")
+    data_dir = _build_nested_layer2_dir(tmp_path / "pairs")
+    cfg = _make_run_cfg(max_position_embeddings=128)
+    model = _make_evo_model(evo_enabled=True, max_position_embeddings=128)
+    accelerator = Accelerator(cpu=True)
+
+    # 1. Config validation for new fields
+    with pytest.raises(ValueError, match="rollout_num_sequences"):
+        EvoBridgeTaskConfig.from_extra({"rollout_num_sequences": -1})
+    with pytest.raises(ValueError, match="rollout_num_sequences"):
+        EvoBridgeTaskConfig.from_extra({"rollout_num_sequences": True})
+    with pytest.raises(ValueError, match="tree_max_families"):
+        EvoBridgeTaskConfig.from_extra({"tree_max_families": 0})
+    with pytest.raises(ValueError, match="tree_max_leaves"):
+        EvoBridgeTaskConfig.from_extra({"tree_max_leaves": 1})
+    with pytest.raises(ValueError, match="trees_dir"):
+        EvoBridgeTaskConfig.from_extra({"trees_dir": "   "})
+
+    # Requesting mini-tree metrics without trees_dir fails at task construction.
+    bad_tree_entry = EvalDatasetEntry(
+        name="evo_bad_tree",
+        path=str(data_dir),
+        type="evo_bridge",
+        schedule=ScheduleSpec("steps", 1),
+        metrics=["loss", "mini_tree_jsd"],
+    )
+    with pytest.raises(ValueError, match="trees_dir"):
+        task_cls(bad_tree_entry, cfg)
+
+    # 2. rollout_num_sequences=0 skips all rollout probes and emits no rollout_* keys.
+    no_roll_entry = EvalDatasetEntry(
+        name="evo_no_roll",
+        path=str(data_dir),
+        type="evo_bridge",
+        schedule=ScheduleSpec("steps", 1),
+        extra={"seed": 42, "batch_size": 2, "ck_num_sequences": 0, "rollout_num_sequences": 0},
+    )
+
+    def _forbid_evolve(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("evolve_batch must not run when ck=0 and rollout=0")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(evo_bridge_mod, "evolve_batch", _forbid_evolve)
+        no_roll_res = task_cls(no_roll_entry, cfg).evaluate(model, accelerator)
+    assert not any(k.startswith("rollout_") for k in no_roll_res)
+    assert "loss_mode1a" in no_roll_res and "loss_mode1b" in no_roll_res
+
+    # 3. Synthetic PEINT trees_dir with .a3m (with lowercase insertions + > tree_max_leaves)
+    #    and .fasta family -> opt-in mini_tree_jsd and mini_tree_site_rate_spearman.
+    trees_dir = tmp_path / "peint_trees"
+    trees_dir.mkdir()
+    # Family A (.nwk with 5 leaves > tree_max_leaves=3, + .a3m with lowercase inserts)
+    (trees_dir / "fam_a.nwk").write_text(
+        "(((leaf1:0.10,leaf2:0.12):0.08,leaf3:0.15):0.05,(leaf4:0.14,leaf5:0.16):0.09);\n",
+        encoding="utf-8",
+    )
+    # Conserved first 6 cols, increasingly variable trailing cols
+    (trees_dir / "fam_a.a3m").write_text(
+        ">query\n"
+        "LAGVSEACDEFGHIKLMNPQ\n"
+        ">leaf1\n"
+        "LAGVSEaaACDEFGHIKLWPYQ\n"
+        ">leaf2\n"
+        "LAGVSEACDEFGYRKVMWCD\n"
+        ">leaf3\n"
+        "LAGVSEACDEFGHTQILKWE\n"
+        ">leaf4\n"
+        "LAGVSEACDEFGVNSRYMHF\n",
+        encoding="utf-8",
+    )
+    # Family B (.nwk + .fasta)
+    (trees_dir / "fam_b.nwk").write_text(
+        "(b1:0.12,(b2:0.08,b3:0.11):0.07);\n",
+        encoding="utf-8",
+    )
+    (trees_dir / "fam_b.fasta").write_text(
+        ">b1\nMKTAYIAKQRQISFVKSHFS\n>b2\nMKTAYIAKQRQISWVMGHFY\n>b3\nMKTAYIAKQRQISLVNAHFD\n",
+        encoding="utf-8",
+    )
+
+    tree_entry = EvalDatasetEntry(
+        name="evo_trees",
+        path=str(data_dir),
+        type="evo_bridge",
+        schedule=ScheduleSpec("steps", 1),
+        extra={
+            "seed": 42,
+            "batch_size": 2,
+            "ck_num_sequences": 0,
+            "rollout_num_sequences": 0,
+            "trees_dir": str(trees_dir),
+            "tree_max_families": 4,
+            "tree_max_leaves": 3,
+        },
+    )
+    tree_task = task_cls(tree_entry, cfg)
+    assert "mini_tree_jsd" in tree_task.metrics
+    assert "mini_tree_site_rate_spearman" in tree_task.metrics
+    tree_res_1 = tree_task.evaluate(model, accelerator)
+    tree_res_2 = tree_task.evaluate(model, accelerator)
+    assert 0.0 <= tree_res_1["mini_tree_jsd"] <= 1.0
+    assert -1.0 <= tree_res_1["mini_tree_site_rate_spearman"] <= 1.0
+    assert tree_res_1["mini_tree_jsd"] == pytest.approx(tree_res_2["mini_tree_jsd"], abs=1e-7)
+    assert tree_res_1["mini_tree_site_rate_spearman"] == pytest.approx(
+        tree_res_2["mini_tree_site_rate_spearman"], abs=1e-7
+    )
+
+    # Verify site-rate Spearman equals +1.0 when predicted sub_rate increases strictly with position
+    # on a family whose column entropy increases strictly with position.
+    mono_dir = tmp_path / "mono_trees"
+    mono_dir.mkdir()
+    (mono_dir / "mono.nwk").write_text("(l1:0.1,l2:0.1);\n", encoding="utf-8")
+    # 4 columns with entropies: col0=0 (all A), col1=log(2) (2 AAs), col2=log(3), col3=log(4)
+    (mono_dir / "mono.fasta").write_text(
+        ">s1\nAAAA\n>s2\nAAAC\n>s3\nAACG\n>s4\nACGT\n",
+        encoding="utf-8",
+    )
+
+    class _MonotonicRateStub(_ConstantRateStubModel):
+        def __call__(self, input_ids: torch.Tensor, **kwargs: Any) -> OplmEvoOutput:
+            out = super().__call__(input_ids, **kwargs)
+            assert out.evo_rates is not None
+            _, width = input_ids.shape
+            ramp = torch.arange(1, width + 1, dtype=torch.float32, device=input_ids.device) * 0.1
+            out.evo_rates.sub_rate = ramp.unsqueeze(0).expand_as(out.evo_rates.sub_rate)
+            return out
+
+    mono_entry = EvalDatasetEntry(
+        name="evo_mono",
+        path=str(data_dir),
+        type="evo_bridge",
+        schedule=ScheduleSpec("steps", 1),
+        metrics=["mini_tree_site_rate_spearman"],
+        extra={"trees_dir": str(mono_dir), "tree_max_families": 2, "tree_max_leaves": 2},
+    )
+    mono_res = task_cls(mono_entry, cfg).evaluate(_MonotonicRateStub(), accelerator)  # type: ignore[arg-type]
+    assert mono_res["mini_tree_site_rate_spearman"] == pytest.approx(1.0, abs=1e-6)
