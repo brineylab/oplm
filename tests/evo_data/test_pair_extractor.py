@@ -23,6 +23,7 @@ from tools.evo_data.pair_extractor import (
     SourceBudget,
     _CompactPairIdSet,
     _run_spilled_pipeline,
+    _run_spilled_pipeline_from_shards,
     _select_spilled_exclusions,
     dedup_and_cap_pairs,
     extract_pairs_from_msa,
@@ -1384,3 +1385,646 @@ def test_tmp_dir_cli_and_empty_holdout_fasta_validation(
     )
     assert list(cli_tmp_dir.iterdir()) == []
     assert (cli_out_dir / "summary.json").is_file()
+
+
+def _make_mock_s5cmd(
+    bin_dir: Path,
+    bucket_root: Path,
+    *,
+    log_file: Path,
+) -> Path:
+    """Create an executable mock ``s5cmd`` script serving local files under ``bucket_root``."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / "s5cmd"
+    script.write_text(
+        f"""#!{sys.executable}
+import fnmatch
+import json
+import shutil
+import sys
+from pathlib import Path
+
+bucket_root = Path({str(bucket_root)!r})
+log_path = Path({str(log_file)!r})
+
+args = sys.argv[1:]
+endpoint = None
+if len(args) >= 2 and args[0] == "--endpoint-url":
+    endpoint = args[1]
+    args = args[2:]
+
+with log_path.open("a", encoding="utf-8") as lf:
+    lf.write(json.dumps({{"endpoint": endpoint, "args": args}}) + "\\n")
+
+cmd = args[0]
+if cmd == "ls":
+    query = args[1]
+    assert query.startswith("s3://"), f"unexpected ls query: {{query}}"
+    rel = query[len("s3://"):]
+    parent_rel, pattern = rel.rsplit("/", 1)
+    target_dir = bucket_root / parent_rel
+    if not target_dir.is_dir():
+        sys.stderr.write(f'ERROR "ls {{query}}": no object found\\n')
+        sys.exit(1)
+    matches = sorted(
+        p for p in target_dir.iterdir() if p.is_file() and fnmatch.fnmatch(p.name, pattern)
+    )
+    if not matches:
+        sys.stderr.write(f'ERROR "ls {{query}}": no object found\\n')
+        sys.exit(1)
+    for path in matches:
+        size = path.stat().st_size
+        print(f"2026/05/01 12:00:00 {{size:>12d}} {{path.name}}")
+    sys.exit(0)
+
+if cmd == "cp":
+    src_uri, dst_str = args[1], args[2]
+    assert src_uri.startswith("s3://"), f"unexpected cp source: {{src_uri}}"
+    rel = src_uri[len("s3://"):]
+    src_path = bucket_root / rel
+    if not src_path.is_file():
+        sys.stderr.write(f'ERROR "cp {{src_uri}}": no object found\\n')
+        sys.exit(1)
+    dst_path = Path(dst_str)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src_path, dst_path)
+    sys.exit(0)
+
+sys.stderr.write(f"unsupported mock s5cmd subcommand: {{cmd}}\\n")
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def _build_multi_shard_layer1_corpus(msa_dir: Path) -> tuple[list[Path], str]:
+    """Write 3 Layer 1 Parquet shards with short/medium/deep pairs and cross-shard duplicates."""
+    msa_dir.mkdir(parents=True, exist_ok=True)
+
+    q_dup = _sample_protein(700, 100)
+    h_dup = _mutate_positions(q_dup, list(range(3, 93, 10)), shift=2)
+    h_contam = _mutate_positions(q_dup, list(range(1, 91, 9)), shift=4)
+
+    def _make_msa_row(
+        seq_id: str, c30_id: str, seed_idx: int, *, extra: str = ""
+    ) -> dict[str, Any]:
+        q = _sample_protein(seed_idx, 100)
+        h_s = _mutate_positions(q, list(range(2, 92, 11)), shift=1)
+        h_m = _mutate_positions(q, list(range(1, 95, 3)), shift=2)
+        h_d = _mutate_positions(q, [i for i in range(100) if i % 3 != 0], shift=3)
+        a3m_lines = [
+            f">{seq_id}\n{q}",
+            f">hs\n{h_s}",
+            f">envdb:hm\n{h_m}",
+            f">hd\n{h_d}",
+        ]
+        if extra:
+            a3m_lines.append(extra)
+        return {
+            "sequence_id": seq_id,
+            "sequence": q,
+            "msa_a3m": "\n".join(a3m_lines) + "\n",
+            "msa_depth": 4 + (1 if extra else 0),
+            "neff": 3.5,
+            "neff_sqrt_l": 0.35,
+            "n_insert_seqs": 0,
+            "n_uniref30_hits": 2,
+            "n_envdb_hits": 1,
+            "c30_cluster_id": c30_id,
+            "holdout_flags": 0,
+        }
+
+    shard_rows = [
+        [
+            _make_msa_row("s0_m0", "C_SHARED", 701),
+            {
+                "sequence_id": "s0_dup",
+                "sequence": q_dup,
+                "msa_a3m": f">s0_dup\n{q_dup}\n>h_dup\n{h_dup}\n>h_contam\n{h_contam}\n",
+                "msa_depth": 3,
+                "neff": 2.5,
+                "neff_sqrt_l": 0.25,
+                "n_insert_seqs": 0,
+                "n_uniref30_hits": 2,
+                "n_envdb_hits": 0,
+                "c30_cluster_id": "C_DUP_0",
+                "holdout_flags": 0,
+            },
+        ],
+        [
+            _make_msa_row("s1_m0", "C_SHARED", 711),
+            _make_msa_row("s1_m1", "C_SHARD1", 712),
+        ],
+        [
+            _make_msa_row("s2_m0", "C_SHARD2", 721),
+            {
+                "sequence_id": "s2_dup",
+                "sequence": q_dup,
+                "msa_a3m": f">s2_dup\n{q_dup}\n>h_dup\n{h_dup}\n",
+                "msa_depth": 2,
+                "neff": 2.0,
+                "neff_sqrt_l": 0.2,
+                "n_insert_seqs": 0,
+                "n_uniref30_hits": 1,
+                "n_envdb_hits": 0,
+                "c30_cluster_id": "C_DUP_2",
+                "holdout_flags": 0,
+            },
+        ],
+    ]
+
+    paths: list[Path] = []
+    for idx, rows in enumerate(shard_rows):
+        p = msa_dir / f"shard-{idx:05d}.parquet"
+        pq.write_table(pa.Table.from_pylist(rows, schema=MSA_SCHEMA), p)
+        paths.append(p)
+    return paths, h_contam
+
+
+def _assert_pair_dirs_identical(dir_a: Path, dir_b: Path) -> None:
+    rel_a = sorted(p.relative_to(dir_a) for p in dir_a.rglob("*.parquet"))
+    rel_b = sorted(p.relative_to(dir_b) for p in dir_b.rglob("*.parquet"))
+    assert rel_a == rel_b and len(rel_a) >= 2
+    for rel in rel_a:
+        assert pq.read_table(dir_a / rel).equals(pq.read_table(dir_b / rel))
+
+
+def test_s3_streamed_pair_extractor_matches_local_and_cleans_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holdout_dir = tmp_path / "holdouts"
+    _make_holdout_bundle(holdout_dir, include_bit3=True)
+    mmseqs_bin = tmp_path / "mmseqs"
+    mmseqs_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    bucket_root = tmp_path / "s3_root"
+    local_msa_dir = bucket_root / "test-bucket" / "layer1"
+    _, h_contam = _build_multi_shard_layer1_corpus(local_msa_dir)
+    s3_uri = "s3://test-bucket/layer1"
+
+    log_file = tmp_path / "s5cmd.log"
+    mock_bin_dir = tmp_path / "mock_bin"
+    mock_s5cmd = _make_mock_s5cmd(mock_bin_dir, bucket_root, log_file=log_file)
+    monkeypatch.setenv("PATH", f"{mock_bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    def fake_screen(
+        _mm_bin: Path,
+        query_fa: Path,
+        target_fa: Path,
+        _tmp_dir: Path,
+        **_kwargs: Any,
+    ) -> set[str]:
+        seq_to_qid: dict[str, str] = {}
+        cur_id = ""
+        for line in query_fa.read_text(encoding="utf-8").splitlines():
+            if line.startswith(">"):
+                cur_id = line[1:].strip()
+            elif line.strip():
+                seq_to_qid[line.strip()] = cur_id
+        if target_fa.name == "bit1_struct.fa" and h_contam in seq_to_qid:
+            return {seq_to_qid[h_contam]}
+        return set()
+
+    import tools.evo_data.pair_extractor as pe_mod
+
+    monkeypatch.setattr(pe_mod, "run_mmseqs_screen", fake_screen)
+
+    # 0. iter_layer1_parquet_msas over S3 matches local identically and cleans up cache
+    s3_iter_cache = tmp_path / "iter_cache"
+    local_msas = list(iter_layer1_parquet_msas(local_msa_dir))
+    s3_msas = list(
+        iter_layer1_parquet_msas(
+            s3_uri,
+            endpoint_url="https://mock.s3",
+            prefetch=1,
+            cache_dir=s3_iter_cache,
+            s5cmd_bin=str(mock_s5cmd),
+        )
+    )
+    assert s3_msas == local_msas
+    assert not s3_iter_cache.exists()
+    log_file.unlink(missing_ok=True)
+
+    # 1. Local baseline via main()
+    local_out = tmp_path / "out_local"
+    local_tmp = tmp_path / "tmp_local"
+    base_args = [
+        "--source",
+        "uniref50",
+        "--input-format",
+        "parquet",
+        "--holdout-dir",
+        str(holdout_dir),
+        "--workers",
+        "1",
+        "--mmseqs-bin",
+        str(mmseqs_bin),
+        "--align-backend",
+        "biopython",
+        "--max-proposals",
+        "8",
+        "--c30-cap",
+        "4",
+        "--pairs-per-shard",
+        "4",
+        "--seed",
+        "42",
+    ]
+    main(
+        [
+            *base_args,
+            "--input-dir",
+            str(local_msa_dir),
+            "--out-dir",
+            str(local_out),
+            "--tmp-dir",
+            str(local_tmp),
+        ]
+    )
+    assert list(local_tmp.iterdir()) == []
+
+    # 2. S3-streamed main() with --s3-endpoint and --s3-prefetch 1
+    s3_out = tmp_path / "out_s3"
+    s3_tmp = tmp_path / "tmp_s3"
+    main(
+        [
+            *base_args,
+            "--input-dir",
+            s3_uri,
+            "--out-dir",
+            str(s3_out),
+            "--tmp-dir",
+            str(s3_tmp),
+            "--s3-endpoint",
+            "https://mock.s3",
+            "--s3-prefetch",
+            "1",
+        ]
+    )
+    _assert_pair_dirs_identical(local_out, s3_out)
+    assert list(s3_tmp.iterdir()) == []
+
+    local_summary = json.loads((local_out / "summary.json").read_text(encoding="utf-8"))
+    s3_summary = json.loads((s3_out / "summary.json").read_text(encoding="utf-8"))
+    for key in (
+        "msas_processed",
+        "pairs_aligned",
+        "pairs_passed_filters",
+        "pairs_written",
+        "deduped_pairs",
+        "screen_stats",
+    ):
+        assert s3_summary[key] == local_summary[key]
+    assert s3_summary["write_summary"]["bins"] == local_summary["write_summary"]["bins"]
+    assert s3_summary["input_dir"] == s3_uri
+
+    # Verify s5cmd received endpoint and downloaded all 3 shards exactly once
+    log_entries = [
+        json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line
+    ]
+    assert all(entry["endpoint"] == "https://mock.s3" for entry in log_entries)
+    cp_srcs = [entry["args"][1] for entry in log_entries if entry["args"][0] == "cp"]
+    assert cp_srcs == [f"{s3_uri}/shard-{i:05d}.parquet" for i in range(3)]
+
+    # 3. Direct _run_spilled_pipeline_from_shards with prefetch=0 matches identically
+    s3_p0_out = tmp_path / "out_s3_p0"
+    s3_p0_tmp = tmp_path / "tmp_s3_p0"
+    _run_spilled_pipeline_from_shards(
+        s3_uri,
+        source="uniref50",
+        holdout_dir=holdout_dir,
+        out_dir=s3_p0_out,
+        exclude_pairs_dirs=[],
+        mmseqs_bin=mmseqs_bin,
+        align_backend="biopython",
+        max_proposals=8,
+        c30_cap=4,
+        pairs_per_shard=4,
+        workers=1,
+        seed=42,
+        screen_bit3=True,
+        spill_buckets=4,
+        spill_flush_rows=2,
+        tmp_parent=s3_p0_tmp,
+        endpoint_url="https://mock.s3",
+        prefetch=0,
+        s5cmd_bin=str(mock_s5cmd),
+    )
+    _assert_pair_dirs_identical(local_out, s3_p0_out)
+    assert list(s3_p0_tmp.iterdir()) == []
+
+    # 4. Validation: reject S3 URI with --input-format a3m-dir, bad --s3-prefetch, a3m resume
+    with pytest.raises(ValueError, match="parquet"):
+        main(
+            [
+                "--source",
+                "trrosetta",
+                "--input-dir",
+                s3_uri,
+                "--input-format",
+                "a3m-dir",
+                "--holdout-dir",
+                str(holdout_dir),
+                "--out-dir",
+                str(tmp_path / "err_a3m"),
+                "--mmseqs-bin",
+                str(mmseqs_bin),
+            ]
+        )
+    with pytest.raises(ValueError, match="s3-prefetch"):
+        main(
+            [
+                *base_args,
+                "--input-dir",
+                s3_uri,
+                "--out-dir",
+                str(tmp_path / "err_prefetch"),
+                "--s3-prefetch",
+                "-1",
+            ]
+        )
+    with pytest.raises(ValueError, match="resume-work-dir"):
+        main(
+            [
+                "--source",
+                "trrosetta",
+                "--input-dir",
+                str(local_msa_dir),
+                "--input-format",
+                "a3m-dir",
+                "--holdout-dir",
+                str(holdout_dir),
+                "--out-dir",
+                str(tmp_path / "err_resume_a3m"),
+                "--mmseqs-bin",
+                str(mmseqs_bin),
+                "--resume-work-dir",
+                str(tmp_path / "rw"),
+            ]
+        )
+
+
+def test_stage1_resume_work_dir_recovers_mid_failure_without_redownloading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    holdout_dir = tmp_path / "holdouts"
+    _make_holdout_bundle(holdout_dir, include_bit3=True)
+    mmseqs_bin = tmp_path / "mmseqs"
+    mmseqs_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+    bucket_root = tmp_path / "s3_root"
+    local_msa_dir = bucket_root / "resume-bucket" / "layer1"
+    _, h_contam = _build_multi_shard_layer1_corpus(local_msa_dir)
+    s3_uri = "s3://resume-bucket/layer1"
+
+    log_file = tmp_path / "s5cmd_resume.log"
+    mock_bin_dir = tmp_path / "mock_bin_resume"
+    mock_s5cmd = _make_mock_s5cmd(mock_bin_dir, bucket_root, log_file=log_file)
+    monkeypatch.setenv("PATH", f"{mock_bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    def fake_screen(
+        _mm_bin: Path,
+        query_fa: Path,
+        target_fa: Path,
+        _tmp_dir: Path,
+        **_kwargs: Any,
+    ) -> set[str]:
+        seq_to_qid: dict[str, str] = {}
+        cur_id = ""
+        for line in query_fa.read_text(encoding="utf-8").splitlines():
+            if line.startswith(">"):
+                cur_id = line[1:].strip()
+            elif line.strip():
+                seq_to_qid[line.strip()] = cur_id
+        if target_fa.name == "bit1_struct.fa" and h_contam in seq_to_qid:
+            return {seq_to_qid[h_contam]}
+        return set()
+
+    import tools.evo_data.pair_extractor as pe_mod
+
+    monkeypatch.setattr(pe_mod, "run_mmseqs_screen", fake_screen)
+
+    # 1. Uninterrupted local reference run
+    ref_out = tmp_path / "ref_out"
+    main(
+        [
+            "--source",
+            "uniref50",
+            "--input-dir",
+            str(local_msa_dir),
+            "--input-format",
+            "parquet",
+            "--holdout-dir",
+            str(holdout_dir),
+            "--out-dir",
+            str(ref_out),
+            "--workers",
+            "1",
+            "--mmseqs-bin",
+            str(mmseqs_bin),
+            "--align-backend",
+            "biopython",
+            "--max-proposals",
+            "8",
+            "--c30-cap",
+            "4",
+            "--pairs-per-shard",
+            "4",
+            "--seed",
+            "42",
+        ]
+    )
+    ref_summary = json.loads((ref_out / "summary.json").read_text(encoding="utf-8"))
+
+    # 2. Interrupted Run 1: inject failure on 2nd MSA of shard-00001 after shard-00000 completes
+    orig_extract = pe_mod._extract_pairs_with_stats
+
+    def fail_on_shard1_second_msa(
+        family_id: str,
+        c30_cluster_id: str,
+        source: str,
+        a3m_text: str,
+        **kwargs: Any,
+    ) -> tuple[list[dict[str, Any]], int]:
+        if family_id == "s1_m1":
+            raise RuntimeError("simulated mid-shard crash on shard-00001")
+        return orig_extract(family_id, c30_cluster_id, source, a3m_text, **kwargs)
+
+    monkeypatch.setattr(pe_mod, "_extract_pairs_with_stats", fail_on_shard1_second_msa)
+
+    resume_work = tmp_path / "resume_work"
+    run_tmp = tmp_path / "run_tmp"
+    resumed_out = tmp_path / "resumed_out"
+    with pytest.raises(RuntimeError, match="simulated mid-shard crash"):
+        _run_spilled_pipeline_from_shards(
+            s3_uri,
+            source="uniref50",
+            holdout_dir=holdout_dir,
+            out_dir=resumed_out,
+            exclude_pairs_dirs=[],
+            mmseqs_bin=mmseqs_bin,
+            align_backend="biopython",
+            max_proposals=8,
+            c30_cap=4,
+            pairs_per_shard=4,
+            workers=1,
+            seed=42,
+            screen_bit3=True,
+            spill_buckets=64,
+            spill_flush_rows=1,
+            tmp_parent=run_tmp,
+            resume_work_dir=resume_work,
+            prefetch=1,
+            s5cmd_bin=str(mock_s5cmd),
+        )
+
+    # Verify resuming with mismatched seed or spill_buckets fails loudly instead of corrupting dedup
+    with pytest.raises(ValueError, match="Stage-1 config mismatch"):
+        _run_spilled_pipeline_from_shards(
+            s3_uri,
+            source="uniref50",
+            holdout_dir=holdout_dir,
+            out_dir=resumed_out,
+            exclude_pairs_dirs=[],
+            mmseqs_bin=mmseqs_bin,
+            align_backend="biopython",
+            max_proposals=8,
+            c30_cap=4,
+            pairs_per_shard=4,
+            workers=1,
+            seed=999,
+            screen_bit3=True,
+            spill_buckets=64,
+            spill_flush_rows=1,
+            tmp_parent=run_tmp,
+            resume_work_dir=resume_work,
+            prefetch=1,
+            s5cmd_bin=str(mock_s5cmd),
+        )
+
+    # Verify Run 1 checkpoint state & clean S3 cache
+    done_0 = resume_work / "pair_stage" / "done" / "shard-00000.json"
+    done_1 = resume_work / "pair_stage" / "done" / "shard-00001.json"
+    shard_1_dir = resume_work / "pair_stage" / "shards" / "shard-00001"
+    assert done_0.is_file()
+    marker_0 = json.loads(done_0.read_text(encoding="utf-8"))
+    assert set(marker_0.keys()) == {"shard", "msas", "aligned", "extracted"}
+    assert marker_0["shard"] == "shard-00000"
+    assert marker_0["msas"] == 2
+    assert marker_0["extracted"] > 0
+    assert not done_1.exists()
+    assert shard_1_dir.is_dir() and any(shard_1_dir.glob("b_*.parquet"))
+    # Ephemeral S3 cache must be completely cleaned up even after mid-Stage-1 crash!
+    assert list(run_tmp.iterdir()) == []
+
+    # Plant a corrupt marker file in partial shard-00001 dir and a stale c30_stage dir
+    (shard_1_dir / "corrupt_partial.parquet").write_bytes(b"not a parquet file")
+    stale_c30 = resume_work / "c30_stage"
+    stale_c30.mkdir(parents=True, exist_ok=True)
+    (stale_c30 / "c_00000.parquet").write_bytes(b"stale garbage")
+
+    # 3. Resumed Run 2 via CLI main() with --resume-work-dir
+    monkeypatch.setattr(pe_mod, "_extract_pairs_with_stats", orig_extract)
+    log_file.write_text("", encoding="utf-8")
+
+    main(
+        [
+            "--source",
+            "uniref50",
+            "--input-dir",
+            s3_uri,
+            "--input-format",
+            "parquet",
+            "--holdout-dir",
+            str(holdout_dir),
+            "--out-dir",
+            str(resumed_out),
+            "--workers",
+            "1",
+            "--mmseqs-bin",
+            str(mmseqs_bin),
+            "--align-backend",
+            "biopython",
+            "--max-proposals",
+            "8",
+            "--c30-cap",
+            "4",
+            "--pairs-per-shard",
+            "4",
+            "--seed",
+            "42",
+            "--tmp-dir",
+            str(run_tmp),
+            "--resume-work-dir",
+            str(resume_work),
+            "--s3-prefetch",
+            "1",
+        ]
+    )
+
+    # Completed shard-00000 MUST NOT have been re-downloaded in Run 2!
+    run2_entries = [
+        json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line
+    ]
+    run2_cp_srcs = [entry["args"][1] for entry in run2_entries if entry["args"][0] == "cp"]
+    assert run2_cp_srcs == [
+        f"{s3_uri}/shard-00001.parquet",
+        f"{s3_uri}/shard-00002.parquet",
+    ]
+
+    # Output Parquet tables and summary totals must match uninterrupted run identically!
+    _assert_pair_dirs_identical(ref_out, resumed_out)
+    resumed_summary = json.loads((resumed_out / "summary.json").read_text(encoding="utf-8"))
+    for key in (
+        "msas_processed",
+        "pairs_aligned",
+        "pairs_passed_filters",
+        "pairs_written",
+        "extracted_raw_pairs",
+        "deduped_pairs",
+        "screen_stats",
+    ):
+        assert resumed_summary[key] == ref_summary[key]
+    assert resumed_summary["write_summary"]["bins"] == ref_summary["write_summary"]["bins"]
+    assert list(run_tmp.iterdir()) == []
+    assert list(resume_work.iterdir()) == []
+
+    # 4. Multi-worker pool reuse (workers=2) across multiple shards with --resume-work-dir
+    w2_out = tmp_path / "resumed_w2_out"
+    w2_work = tmp_path / "resume_work_w2"
+    main(
+        [
+            "--source",
+            "uniref50",
+            "--input-dir",
+            s3_uri,
+            "--input-format",
+            "parquet",
+            "--holdout-dir",
+            str(holdout_dir),
+            "--out-dir",
+            str(w2_out),
+            "--workers",
+            "2",
+            "--mmseqs-bin",
+            str(mmseqs_bin),
+            "--align-backend",
+            "biopython",
+            "--max-proposals",
+            "8",
+            "--c30-cap",
+            "4",
+            "--pairs-per-shard",
+            "4",
+            "--seed",
+            "42",
+            "--resume-work-dir",
+            str(w2_work),
+            "--s3-prefetch",
+            "1",
+        ]
+    )
+    _assert_pair_dirs_identical(ref_out, w2_out)
+    assert list(w2_work.iterdir()) == []
