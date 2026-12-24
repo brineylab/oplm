@@ -597,7 +597,9 @@ top-level `model.*` block (the MLM architecture) is not used.
 | `fold.lm_max_chain_length` | `int` | `1024` | Max protein chain length passed to the LM; longer chains are sliced to a centered window of this length with `token_lm_pos` remapped; `≥ 1`. |
 | `fold.model` | `dict` | `{}` | `FoldConfig` overrides (`pair_width`, `trimul_hidden_width`, `trunk_block_type`, `recurrence_type`, `edr_enabled`, `confidence_enabled`, ...). Keys are validated against `FoldConfig.__init__` at `load_config()` time and again in `build_fold_config()` (`oplm.fold.training`): unknown keys raise, the LM identity fields (`lm_name_or_path`, `lm_revision`, `lm_max_chain_length`) may not be set here, and `use_lm` may not conflict with `fold.lm`. `lm_hidden_size` and `lm_num_hidden_states` are inferred from the loaded LM when attached. |
 | `fold.crop_size` | `int` | `384` | Tokens per crop; `≥ 1` (token-axis padding for FlexAttention is handled by `fold.pad_tokens_to_multiple`). |
-| `fold.contiguous_prob` | `float` | `0.5` | Probability a crop is a contiguous window rather than a spatial crop; in `[0, 1]`. |
+| `fold.contiguous_prob` | `float` | `0.2` | Non-negative weight for AF3 SI §2.7 contiguous multi-chain crops; in `[0, 1]`. Normalized with `spatial_prob` and `interface_prob` (sum must be `> 0`). |
+| `fold.spatial_prob` | `float` | `0.4` | Non-negative weight for complex spatial crops around a random resolved token; in `[0, 1]`. Normalized with `contiguous_prob` and `interface_prob` (sum must be `> 0`). |
+| `fold.interface_prob` | `float` | `0.4` | Non-negative weight for spatial-interface crops centered on an inter-chain contact (`< 15 Å`; falls back to spatial on single-chain or separated complexes); in `[0, 1]`. Normalized with `contiguous_prob` and `spatial_prob` (sum must be `> 0`). |
 | `fold.atoms_per_token_budget` | `int` | `24` | Atom-axis budget per token (covers protein heavy atoms up to 14 and standard nucleotides up to 23): upper bound is `atoms_per_token_budget × crop_size` rounded up to `fold.model.atom_pad_multiple` (32), and an example over the budget is rejected, not truncated; `≥ 1`. |
 | `fold.atom_bucket_multiple` | `int \| null` | `512` | Round each batch's max atom count up to this multiple (capped at the atom budget and rounded to `fold.model.atom_pad_multiple`); `null` pads every batch to the fixed atom budget. `≥ 1` when set. |
 | `fold.pad_tokens_to_multiple` | `int \| null` | `null` | Token-axis padding multiple for collation (`null` resolves to `128` on CUDA and `1` on CPU). `≥ 1` when set. |
@@ -609,6 +611,12 @@ top-level `model.*` block (the MLM architecture) is not used.
 | `fold.loss_distogram` | `float` | `0.03` | Weight of the distogram cross-entropy; `≥ 0`. |
 | `fold.loss_confidence` | `float` | `1e-4` | Weight of the confidence composite (pLDDT + PDE + resolved + `loss_pae` × PAE); `0.0` skips the no-grad rollout and confidence head forward during training; `≥ 0`. |
 | `fold.loss_pae` | `float` | `1.0` | Weight of the PAE sub-term inside the confidence composite; `≥ 0`. |
+| `fold.loss_bond` | `float` | `0.0` | Weight of the sparse $O(E_{\text{atom}})$ covalent bond-length MSE over resolved `atom_bonds_{src,dst}` edges; finite and `≥ 0`. |
+| `fold.interface_mse_weight` | `float` | `0.0` | Weight on the optional inter-chain `< 10 Å` interface diffusion MSE added under the same global alignment and EDM weight; finite and `≥ 0`. |
+| `fold.protein_mse_weight` | `float` | `1.0` | Per-atom diffusion MSE and rigid-alignment weight for `MolType.PROTEIN` atoms; finite and `≥ 0`. |
+| `fold.dna_mse_weight` | `float` | `5.0` | Per-atom diffusion MSE and rigid-alignment weight for `MolType.DNA` atoms; finite and `≥ 0`. |
+| `fold.rna_mse_weight` | `float` | `5.0` | Per-atom diffusion MSE and rigid-alignment weight for `MolType.RNA` atoms; finite and `≥ 0`. |
+| `fold.ligand_mse_weight` | `float` | `10.0` | Per-atom diffusion MSE and rigid-alignment weight for `MolType.LIGAND` atoms; finite and `≥ 0`. |
 | `fold.min_distillation_plddt` | `float` | `0.7` | Minimum per-atom reference pLDDT (`[0, 1]`) required to supervise coordinate and distance losses on distillation examples (`is_distillation=True`). |
 | `fold.freeze_trunk` | `bool` | `false` | Freeze every non-confidence submodule in `.eval()` mode, run the trunk under `torch.no_grad()`, skip the noisy diffusion training loop, and train only `confidence_head`. Requires `fold.loss_confidence > 0` and `confidence_enabled=true`. |
 

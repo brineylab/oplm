@@ -24,7 +24,8 @@ src/oplm/fold/
 ├── attention.py            # pair-biased / sliding-window attention: FlexAttention + dense oracle
 ├── diffusion.py            # DiT, EDR recycling wrapper, EDM schedule, Karras sampler
 ├── confidence.py           # pair-only/pairformer confidence + distogram heads, pTM/ipTM
-├── losses.py               # diffusion MSE, smooth lDDT, distogram and confidence losses (fp32)
+├── permutation.py          # HomomerChainRef/Reference, Kuhn-Munkres assignment, chain-permutation alignment
+├── losses.py               # modality-weighted MSE, smooth lDDT, bond, distogram & confidence losses (fp32)
 ├── training.py             # FoldTask, build_fold_config, additive load_initial_head, require_fold
 ├── predict.py              # fold(), mmCIF writer, expandable-segments helper
 ├── cli.py                  # oplm fold predict | eval | compare
@@ -32,7 +33,7 @@ src/oplm/fold/
 │   ├── vocab.py            # 33-class all-atom token vocabulary, MolType, atom-name encoding
 │   ├── ccd.py              # packaged reference conformer templates + vocab re-exports
 │   ├── complex.py          # STRUCTURE_SCHEMA v2 (32-col Parquet), ChainInfo, MolecularComplex
-│   ├── crop.py             # contiguous / spatial single-chain crops
+│   ├── crop.py             # multi-chain atom-budgeted crop_complex + single-chain crop_chain helpers
 │   ├── featurize.py        # ChainSpec (predict) or vectorized MolecularComplex -> FoldFeatures (+ FoldTargets)
 │   ├── collate.py          # FoldBatch with token padding multiple & coarse atom bucketing
 │   └── dataset.py          # zero-scan footer-only StructureDataset on Parquet shards
@@ -248,23 +249,47 @@ round-trip Parquet rows; `atom_names()` decodes `atom_name_chars` back to string
 
 ### Runtime (`StructureDataset`, cropping, featurization, collation)
 
-`StructureDataset(path, crop_size=384, contiguous_prob=0.5, max_chain_length=1024, ...)`
-subclasses `ShardedProteinDataset`: rank/worker striping, per-epoch shuffling, `InterleavedDataset`
-source mixing, and the data-exact resume contract (`set_resume_skip`, `_iter_pass`) are inherited.
-`__init__` reads Parquet footers only (zero row-group reads or column scans), scaling instantly to
-large shard collections.
+`StructureDataset(path, crop_size=384, contiguous_prob=0.2, spatial_prob=0.4, interface_prob=0.4,
+atoms_per_token_budget=24, max_chain_length=1024, ...)` subclasses `ShardedProteinDataset`:
+rank/worker striping, per-epoch shuffling, `InterleavedDataset` source mixing, and the data-exact
+resume contract (`set_resume_skip`, `_iter_pass`) are inherited. `__init__` reads Parquet footers
+only (zero row-group reads or column scans), scaling instantly to large shard collections.
 
 `_read_unit` reads one Parquet row group via `pq.ParquetFile(...).read_row_group(rg_idx)` and
 converts rows via `table_row_to_complex` (Arrow/NumPy buffer slicing, no Python row-dict loops). A
-generator seeded from `(seed, epoch, shard, row)` selects one chain (multi-chain cropping follows in
-milestone 2), crops it with `crop_chain` (contiguous window with probability `contiguous_prob`,
-otherwise spatial crop around a resolved center with unresolved tokens filling last), and calls
-`featurize_complex`. `featurize_complex` slices flat NumPy buffers directly (no Python atom-by-atom
-loop or `ReferenceConformers` lookup), applies one random $SO(3)$ rotation per unique
-`atom_ref_space_uid` so multi-token conformers rotate rigidly, and builds LM rows only for chains
-with non-empty `protein_sequence` (yielding shape `(0, 0)` when none exist). When a protein chain
-exceeds `max_chain_length`, `_build_lm_features` slices a centered window of length
-`max_chain_length` and remaps `token_lm_pos` into it rather than dropping the entry.
+generator seeded from `(seed, epoch, shard, row)` crops the full complex with `crop_complex`
+(`oplm.fold.data.crop`) and calls `featurize_complex(..., full_complex=complex)`. `crop_complex`
+draws one of three modes from `(contiguous_prob, spatial_prob, interface_prob)` normalized by their
+sum (defaults `0.2`, `0.4`, `0.4`):
+
+- **Contiguous multi-chain** (AF3 SI §2.7): shuffles chains, keeps whole ligand chains when they
+  fit, and samples contiguous slices on polymer chains within the remaining token budget.
+- **Complex spatial**: samples a resolved center token across the complex and keeps the nearest
+  tokens (unresolved tokens last).
+- **Spatial-interface**: discovers inter-chain contacts (`asym_i != asym_j`, center-atom distance
+  `< 15 Å`, computed in row tiles of `contact_tile = 1024`), samples an interface center uniformly,
+  and runs the same spatial selection.
+
+Tokens sharing `(asym_id, ref_space_uid)` are grouped into indivisible atomic units so
+non-polymer ligands, glycans, and atom-tokenized modified residues are never bisected. While adding
+units, `crop_complex` tracks cumulative `token_atom_count` against the hard `atom_budget`
+(`atoms_per_token_budget × crop_size` rounded up to `atom_pad_multiple`), preventing mid-epoch
+collation overflows on nucleotide-rich crops. Single-chain complexes or complexes with no
+inter-chain contact `< 15 Å` fall back from interface mode to spatial mode; complexes with no
+resolved center fall back from spatial mode to contiguous mode. `contiguous_crop`, `spatial_crop`,
+and `crop_chain` remain in `crop.py` as single-chain helpers.
+
+`featurize_complex` slices flat NumPy buffers directly (no Python atom-by-atom loop or
+`ReferenceConformers` lookup), applies one random $SO(3)$ rotation per unique `atom_ref_space_uid`
+so multi-token conformers rotate rigidly, populates `FoldFeatures.center_atom_idx` (`CA` protein,
+`C1'` RNA/DNA, self atom for atom-tokenized ligands/ions) alongside `distogram_atom_idx`, and
+builds LM rows only for chains with non-empty `protein_sequence` (yielding shape `(0, 0)` when none
+exist). When a protein chain exceeds `max_chain_length`, `_build_lm_features` slices a centered
+window of length `max_chain_length` and remaps `token_lm_pos` into it rather than dropping the
+entry. When `full_complex` contains repeated `entity_id` chains, `build_homomer_reference`
+(`oplm.fold.permutation`) attaches a compact uncropped `HomomerReference` bundle (per-copy
+`copy_coords`, `copy_resolved`, and `copy_plddt` indexed onto crop atom slots); single-chain and
+pure-heteromer complexes attach `None` with zero overhead.
 
 Rows yield `{"id": "<entry>_<chain ids>", "example": FoldExample(features, targets)}`.
 `collate_rows(rows, crop_size=..., atoms_per_token_budget=24, atom_pad_multiple=32,
@@ -277,7 +302,9 @@ rounded up to `atom_pad_multiple`, default `24 × crop_size` rounded to `32`); s
 truncating. Sparse `token_bonds_*` and `atom_bonds_*` pad to the batch max edge count; LM rows are
 stacked and `lm_rows` is offset only on tokens with `token_mask & (lm_positions > 0)`.
 `FoldTargets` carries `coords`, `resolved`, `plddt`, `frame_atom_idx`, `frame_valid`,
-`atom_bonds_src`, `atom_bonds_dst`, `atom_bonds_mask`, and 1D `is_distillation` `(B,)`.
+`atom_bonds_src`, `atom_bonds_dst`, `atom_bonds_mask`, 1D `is_distillation` `(B,)`,
+`sym_groups` (optional CSR `(groups, offsets)` ligand/glycan automorphism tuples or `None`), and
+`homomer_refs` (per-example `HomomerReference | None`).
 
 ## Losses and training
 
@@ -298,11 +325,28 @@ microbatches execute in 1 pass), and denoised in microbatches of `diffusion_micr
 precomputed 12-layer DiT `pair_biases` across microbatches). When `confidence_enabled=True` and
 `loss_confidence > 0`, a no-grad `confidence_rollout_steps`-step sampler rollout feeds the
 confidence head on detached trunk outputs; otherwise (Stage-1 skip) both the rollout and confidence
-head forward are skipped completely. Planar $C_2$ side-chain atom ambiguities (`ARG`, `ASP`, `GLU`,
-`PHE`, `TYR`) are resolved on the detached target before diffusion MSE, smooth lDDT, and pLDDT
-supervision. For distillation examples (`is_distillation=True`), coordinate and distance losses mask
-out atoms below `fold.min_distillation_plddt` (`0.7`), while `resolved` supervision is averaged only
-over experimental examples (`~is_distillation`). Setting `fold.freeze_trunk=true` (requires
+head forward are skipped completely. Before coordinate, smooth-lDDT, bond, and confidence losses,
+two detached fp32 symmetry passes run under `torch.no_grad()`:
+
+- *Chain-permutation alignment (`align_chain_permutations`, `permutation.py`).* When any example
+  carries a non-empty `HomomerReference`, aligns predicted crops against the uncropped ground-truth
+  complex (anchoring on resolved unique atoms when `>= 3` exist, otherwise choosing an anchor chain
+  by resolvedness tier `>= 3` / `1..2` / `0`, fewest copies, and largest resolved count, and
+  testing every physical copy with `>= 1` resolved atom). Optimal per-entity copy assignment uses a
+  pure-NumPy Kuhn-Munkres solver (`linear_sum_assignment`), propagating copy-specific `coords`,
+  `resolved`, and `plddt` masks before downstream losses (so `resolved_loss` and distillation
+  filtering track the assigned physical copies). Single-chain and pure-heteromer batches
+  short-circuit in $O(1)$.
+- *Atom-level symmetry resolution (`resolve_symmetric_atoms`, `losses.py`).* Applies both
+  vectorized planar $C_2$ side-chain swaps (`ARG`, `ASP`, `GLU`, `PHE`, `TYR`) and optional CSR
+  ligand/glycan automorphism permutations from `FoldTargets.sym_groups` (`(groups, offsets)`
+  triplets `(start, n_atoms, n_perms)`). All swappable atoms are excluded from anchor alignment
+  before rigid alignment (falling back to all masked atoms if fewer than 3 anchors exist), and a
+  residue or component may swap only when every atom in its permutations is masked in.
+
+For distillation examples (`is_distillation=True`), coordinate and distance losses mask out atoms
+below `fold.min_distillation_plddt` (`0.7`), while `resolved` supervision is averaged only over
+experimental examples (`~is_distillation`). Setting `fold.freeze_trunk=true` (requires
 `confidence_enabled=True` and `fold.loss_confidence > 0`) freezes every non-confidence submodule in
 `.eval()` mode, runs the trunk under `torch.no_grad()`, skips the noisy diffusion training loop, and
 optimizes only `confidence_head`. `FoldTrainOutput` returns the weighted loss, detached per-term
@@ -313,10 +357,11 @@ empty masks):
 
 | Term | Definition | Default weight |
 | --- | --- | --- |
-| Diffusion MSE | Reference aligned onto detached prediction, `Σ w ‖Δ‖² / (3 Σ w)` over resolved atoms × EDM weight `(σ² + σ_d²) / (σ σ_d)²` (`σ_d = 16`) | `fold.loss_diffusion_mse` (`4.0`) |
-| Smooth lDDT | Pairs < 15 Å in reference (discovered in `no_grad` row tiles into a sparse 1-D neighbor list), both atoms resolved, `i ≠ j`; `1 − mean ¼ Σ_t sigmoid(t − \|Δd\|)` for `t ∈ {0.5, 1, 2, 4}` Å | `fold.loss_smooth_lddt` (`1.0`) |
-| Distogram | Representative-atom (CB, CA for glycine) distances in 64 bins over 2–22 Å (`distogram_{min,max}_dist`), masked mean cross-entropy | `fold.loss_distogram` (`0.03`) |
-| Confidence | Compacted pLDDT (50 bins, token-contracted readout) + PDE (64 bins, 0–32 Å) + resolved (class 0 = resolved) + `fold.loss_pae` × PAE (token CA in N–CA–C frame, 64 bins, 0–32 Å) | `fold.loss_confidence` (`1e-4`) |
+| Diffusion MSE | Reference aligned onto detached prediction, modality-weighted `Σ w ‖Δ‖² / (3 Σ w)` (`modality_atom_weights`: `fold.protein_mse_weight` `1.0`, `fold.dna_mse_weight` `5.0`, `fold.rna_mse_weight` `5.0`, `fold.ligand_mse_weight` `10.0`) × EDM weight `(σ² + σ_d²) / (σ σ_d)²` (`σ_d = 16`), plus optional `fold.interface_mse_weight` (`0.0`) × inter-chain `< 10 Å` interface MSE under the same global alignment (`interface_atom_mask`, row-tiled `no_grad`; zero on monomers or separated crops) | `fold.loss_diffusion_mse` (`4.0`) |
+| Smooth lDDT | Pairs `< 30 Å` for DNA/RNA row atoms and `< 15 Å` otherwise (discovered in `no_grad` row tiles into a sparse 1-D neighbor list), both atoms resolved, `i ≠ j`; `1 − mean ¼ Σ_t sigmoid(t − \|Δd\|)` for `t ∈ {0.5, 1, 2, 4}` Å | `fold.loss_smooth_lddt` (`1.0`) |
+| Bond | Sparse $O(E_{\text{atom}})$ MSE between predicted and reference covalent bond lengths over resolved `atom_bonds_{src,dst}` edges | `fold.loss_bond` (`0.0`) |
+| Distogram | Representative-atom distances (`CB`/`CA` protein, `C4`/`C2` NA, self for atom-token) in 64 bins over 2–22 Å (`distogram_{min,max}_dist`), masked mean cross-entropy | `fold.loss_distogram` (`0.03`) |
+| Confidence | Compacted pLDDT (50 bins, token-contracted readout, against `center_atom_idx` with 30 Å DNA/RNA and 15 Å protein/ligand cutoffs) + PDE (64 bins, 0–32 Å, representative atoms) + resolved (class 0 = resolved) + `fold.loss_pae` × PAE (64 bins, 0–32 Å, `center_atom_idx` target columns in `token_frame_atoms` frames masked by `frame_valid` so single-atom ion rows are excluded) | `fold.loss_confidence` (`1e-4`) |
 
 Loss parity, rigid-transform recovery, mask, and degeneracy tests run against frozen Boltz-2
 (`boltz==2.2.1`) oracles under [`tests/fold/oracles/`](../tests/fold/oracles/README.md).
