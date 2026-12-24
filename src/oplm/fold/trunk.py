@@ -23,6 +23,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from oplm.fold.ffn import GatedMLP, RowSharedDropout, Transition, map_rows
 from oplm.fold.trimul import Backend, TriangleMultiplication
 
 if TYPE_CHECKING:
@@ -62,89 +63,6 @@ def fp32_autocast_off(device: torch.device) -> contextlib.AbstractContextManager
 def unloaded(p: Tensor) -> bool:
     """True unless transformers already loaded ``p`` (its ``_is_hf_initialized`` flag is set)."""
     return not getattr(p, "_is_hf_initialized", False)
-
-
-class GatedMLP(nn.Module):
-    """``down_proj(silu(a) * b)``, ``a, b = gate_up_proj(x).chunk(2)`` (upstream SwiGLU order)."""
-
-    def __init__(self, width: int, hidden: int) -> None:
-        super().__init__()
-        self.gate_up_proj = nn.Linear(width, 2 * hidden, bias=False)
-        self.down_proj = nn.Linear(hidden, width, bias=False)
-
-    def forward(self, x: Tensor) -> Tensor:
-        a, b = self.gate_up_proj(x).chunk(2, dim=-1)
-        return self.down_proj(F.silu(a) * b)
-
-
-def map_rows(fn: Callable[[slice], Tensor], n: int, rows: int | None) -> Tensor:
-    """``fn(slice(None))``, or ``fn`` over row slices of ``rows`` stitched along axis 1.
-
-    For per-position pair work at inference (docs/FOLD.md, *Inference memory and maximum length*):
-    with gradients off and ``rows < n``, ``fn`` sees one slice of the ``n`` rows at a time and
-    writes into one output, so its intermediates exist for one chunk only. ``fn`` must be per
-    position along axis 1, so the result equals the whole call. Under autograd the whole call runs:
-    block checkpointing already bounds training memory and chunking would only add a concat.
-    """
-    if rows is None or torch.is_grad_enabled() or n <= rows:
-        return fn(slice(None))
-    out: Tensor | None = None
-    for start in range(0, n, rows):
-        sl = slice(start, start + rows)
-        y = fn(sl)
-        if out is None:
-            out = y.new_empty(y.shape[0], n, *y.shape[2:])
-        out[:, sl] = y
-    assert out is not None
-    return out
-
-
-class Transition(nn.Module):
-    """Pre-norm gated MLP returning the delta; the caller adds the residual.
-
-    ``row_chunk_size`` runs it through :func:`map_rows`, so at inference the
-    ``(1 + 2·expansion)``-width intermediates exist for that many rows at a time.
-    """
-
-    def __init__(
-        self,
-        width: int,
-        expansion: int = 4,
-        *,
-        eps: float = 1e-5,
-        row_chunk_size: int | None = None,
-    ) -> None:
-        super().__init__()
-        if expansion < 1:
-            raise ValueError(f"expansion must be >= 1; got {expansion!r}")
-        if row_chunk_size is not None and row_chunk_size < 1:
-            raise ValueError(f"row_chunk_size must be >= 1 or None; got {row_chunk_size!r}")
-        self.norm = nn.LayerNorm(width, eps=eps)
-        self.mlp = GatedMLP(width, expansion * width)
-        self.row_chunk_size = row_chunk_size
-
-    def forward(self, x: Tensor) -> Tensor:
-        return map_rows(lambda sl: self.mlp(self.norm(x[:, sl])), x.shape[1], self.row_chunk_size)
-
-
-class RowSharedDropout(nn.Module):
-    """Dropout with one mask per (batch, column, channel), shared along the row axis.
-
-    AF2-style "row-wise" dropout for the triangle updates; identity in eval or at ``p == 0``.
-    """
-
-    def __init__(self, p: float) -> None:
-        super().__init__()
-        if not 0.0 <= p < 1.0:
-            raise ValueError(f"dropout must be in [0, 1); got {p!r}")
-        self.p = p
-
-    def forward(self, delta: Tensor) -> Tensor:
-        if not self.training or self.p == 0.0:
-            return delta
-        shape = (delta.shape[0], 1, *delta.shape[2:])
-        keep = torch.rand(shape, device=delta.device) >= self.p
-        return delta * keep.to(delta.dtype) / (1.0 - self.p)
 
 
 class PairUpdateBlock(nn.Module):

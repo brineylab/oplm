@@ -65,7 +65,8 @@ def test_pair_update_block_is_the_upstream_residual_composition() -> None:
     torch.testing.assert_close(block(z, mask), expected)
     names = set(block.state_dict())
     assert (
-        "tri_mul_out.proj_bundle.weight" in names
+        "tri_mul_out.proj_in_signal.weight" in names
+        and "tri_mul_out.proj_in_gate.weight" in names
         and "pair_transition.mlp.down_proj.weight" in names
     )
     assert not any("dropout" in n for n in names)

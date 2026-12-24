@@ -43,7 +43,8 @@ def test_names_and_shapes() -> None:
         "input_embedder.single_to_pair_prod_in1.weight",
         "input_embedder.single_to_pair_prod_in2.weight",
         "input_embedder.single_to_pair_prod_out.weight",
-        "folding_trunk.layers.0.tri_mul_out.proj_bundle.weight",
+        "folding_trunk.layers.0.tri_mul_out.proj_in_signal.weight",
+        "folding_trunk.layers.0.tri_mul_out.proj_in_gate.weight",
         "row_attention_pooling.attn_proj.weight",
         "row_attention_pooling.out_proj.weight",
         "plddt_layernorm.weight",
@@ -55,7 +56,7 @@ def test_names_and_shapes() -> None:
         "resolved_layernorm.bias",
         "resolved_weight",
     } <= names
-    assert len(names) == 25 + 18  # 25 head tensors + one PairUpdateBlock (18)
+    assert len(names) == 25 + 20  # 25 head tensors + one PairUpdateBlock (20)
     assert head.boundaries.shape == (4,)
     assert torch.equal(head.boundaries, torch.linspace(3.25, 50.75, 4))
     assert head.dist_bin_pairwise_embed.weight.shape == (5, 32)
@@ -322,7 +323,7 @@ def test_confidence_pair_stack_runs_bf16_on_cuda_for_training_and_inference(grad
     assert out.pae_logits.dtype == torch.float32 and out.plddt_logits.dtype == torch.float32
     if grad:
         out.plddt_logits.sum().backward()
-        assert head.folding_trunk.layers[0].tri_mul_out.proj_bundle.weight.grad is not None
+        assert head.folding_trunk.layers[0].tri_mul_out.proj_in_signal.weight.grad is not None
 
 
 def test_contracted_plddt_and_resolved_readouts_match_gather_backward() -> None:
