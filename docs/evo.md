@@ -127,8 +127,36 @@ oplm eval /path/to/run/checkpoint-7200 --config configs/evo/170m_b2_mlm_anchor.y
 python -m tools.evo_eval.cluster_eval plan \
   --checkpoint /path/to/run/checkpoint-7200/hf_ema \
   --out-dir /mnt/data/briney/oplm-eval/tier2/run-name
+# Optional coevolution/DCA and phylogenetic benchmark stages in the same plan
+python -m tools.evo_eval.cluster_eval plan \
+  --checkpoint /path/to/run/checkpoint-7200/hf_ema \
+  --out-dir /mnt/data/briney/oplm-eval/tier2/run-name \
+  --compute-coevolution \
+  --structures-dir /path/to/structures \
+  --phylogeny-branches-path /path/to/branch_transitions \
+  --phylogeny-trees-path /path/to/tree_recovery_families
 python -m tools.evo_eval.cluster_eval aggregate \
   --out-dir /mnt/data/briney/oplm-eval/tier2/run-name
+
+# Standalone simulated-MSA coevolution (MI+APC and mfDCA+APC) -> coevolution_summary.json
+python -m tools.evo_eval.coevolution \
+  --sim-dir /path/to/sim_msas \
+  --real-dir /path/to/real_msas \
+  --structures-dir /path/to/structures \
+  --out-dir /path/to/coevolution_out
+
+# Standalone phylogenetic branch substitution & tree recovery evals
+python -m tools.evo_eval.phylogeny branches \
+  --checkpoint /path/to/run/checkpoint-7200/hf_ema \
+  --transitions-path /path/to/branch_transitions \
+  --scoring ctmc \
+  --out-dir /path/to/phylogeny_out
+python -m tools.evo_eval.phylogeny trees \
+  --checkpoint /path/to/run/checkpoint-7200/hf_ema \
+  --trees-path /path/to/tree_recovery_families \
+  --methods ctmc_divergence,embedding_evo_cosine,embedding_mlm_cosine,hamming_jc \
+  --t-probe 0.3 \
+  --out-dir /path/to/phylogeny_out
 ```
 
 ### Continuous-time sampling and CTMC VEP
@@ -199,7 +227,20 @@ scores = score_variants_ctmc(
 - **Tier-2 cluster suite (`tools/evo_eval/`):** site conservation JSD and `esmfold2-fast` /
   `boltz-2` foldability on the 553 held-out PEINT TrRosetta trees (and 80 novel-Pfam OOD
   families), Historian indel-length fidelity, and zero lock violations (`0.0%`) on the
-  engineering Pareto stress test.
+  engineering Pareto stress test. When opt-in coevolution is enabled (`--compute-coevolution`
+  on `trees.py` or standalone `tools/evo_eval/coevolution.py`), check `neff_sim` vs.
+  `neff_real`, `mi_vs_real_spearman`, `dca_vs_real_spearman`, `dca_p_at_L` / `dca_p_at_L_2` /
+  `dca_p_at_L_5`, and `dca_contact_recovery_ratio` (with `dca_skipped_long` when alignment width
+  exceeds `--dca-max-len`, and `contact_truth_mismatch` on sequence/structure length mismatch).
+  For phylogenetic benchmarks (`tools/evo_eval/phylogeny.py`), check Pinion-style branch
+  substitution ranking (`site_mutation_auroc`, `next_sub_auroc`, `next_sub_mrr`,
+  `top_10_recall`, `top_50_recall`, `aa_given_site_top1_acc`, `aa_given_site_nll`, and
+  `expected_vs_observed_rate_ratio` for `--scoring ctmc`, plus skip counts for indels,
+  identical pairs, or overly long sequences) and PHYLA-style tree recovery
+  (`patristic_spearman`, `patristic_pearson`, `normalized_rf`, and `split_recovery` across
+  `ctmc_divergence`, `embedding_evo_cosine`, `embedding_mlm_cosine`, and `hamming_jc`;
+  `cluster_eval aggregate` merges optional `phylogeny/{branches,trees}_summary.json` into
+  `tier2_summary.json` under `phylogeny`, or `null` when absent).
 
 ## How to change it
 

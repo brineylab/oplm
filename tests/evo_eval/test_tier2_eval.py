@@ -637,3 +637,138 @@ def test_load_novel_pfam_ids_formats_and_domain_mapping(tmp_path: Path) -> None:
         "novel_ood_fam_list",
         "novel_ood_fam_str",
     }
+
+
+def test_cluster_eval_pr1_opt_in_coevolution_and_phylogeny_stages(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ckpt = Path("/mnt/data/ckpt with spaces/model")
+    out_dir = Path("/mnt/data/eval out")
+    structures_dir = Path("/mnt/data/structures dir")
+    branches_path = Path("/mnt/data/phylo branches")
+    trees_path = Path("/mnt/data/phylo trees")
+
+    # 1. Default invocation preserves the exact original 6 stage keys.
+    default_cmds = build_tier2_eval_cmds(ckpt, out_dir)
+    assert set(default_cmds.keys()) == {
+        "simulate_trees",
+        "engineering_pareto",
+        "fold_esmfold",
+        "fold_boltz2",
+        "score_esmif",
+        "aggregate_summary",
+    }
+    assert "--compute-coevolution" not in default_cmds["simulate_trees"][-1]
+    assert "--structures-dir" not in default_cmds["simulate_trees"][-1]
+
+    # 2. Opt-in flags extend simulate_trees and emit phylogeny_branches / phylogeny_trees.
+    cmds = build_tier2_eval_cmds(
+        ckpt,
+        out_dir,
+        cluster="coreweave-barcelona",
+        train_image="oplm-train:2026.12",
+        compute_coevolution=True,
+        structures_dir=structures_dir,
+        phylogeny_branches_path=branches_path,
+        phylogeny_trees_path=trees_path,
+    )
+    assert set(cmds.keys()) == {
+        "simulate_trees",
+        "engineering_pareto",
+        "phylogeny_branches",
+        "phylogeny_trees",
+        "fold_esmfold",
+        "fold_boltz2",
+        "score_esmif",
+        "aggregate_summary",
+    }
+    sim_script = cmds["simulate_trees"][-1]
+    assert "--compute-coevolution" in sim_script
+    assert "--structures-dir '/mnt/data/structures dir'" in sim_script
+    subprocess.run(["bash", "-n"], input=sim_script, text=True, check=True)
+
+    branches_argv = cmds["phylogeny_branches"]
+    assert branches_argv[:5] == ["flyloft", "job", "submit", "--cluster", "coreweave-barcelona"]
+    assert "--image" in branches_argv and "oplm-train:2026.12" in branches_argv
+    branches_script = branches_argv[-1]
+    assert "tools/evo_eval" in branches_script
+    assert "python -m tools.evo_eval.phylogeny branches" in branches_script
+    assert "--transitions-path '/mnt/data/phylo branches'" in branches_script
+    assert "--out-dir '/mnt/data/eval out/phylogeny'" in branches_script
+    subprocess.run(["bash", "-n"], input=branches_script, text=True, check=True)
+
+    trees_argv = cmds["phylogeny_trees"]
+    assert trees_argv[:5] == ["flyloft", "job", "submit", "--cluster", "coreweave-barcelona"]
+    assert "--image" in trees_argv and "oplm-train:2026.12" in trees_argv
+    trees_script = trees_argv[-1]
+    assert "tools/evo_eval" in trees_script
+    assert "python -m tools.evo_eval.phylogeny trees" in trees_script
+    assert "--trees-path '/mnt/data/phylo trees'" in trees_script
+    assert "--out-dir '/mnt/data/eval out/phylogeny'" in trees_script
+    subprocess.run(["bash", "-n"], input=trees_script, text=True, check=True)
+
+    # 3. CLI `plan` places phylogeny stages in Tier 1 of execution_order.
+    capsys.readouterr()
+    assert (
+        cluster_main(
+            [
+                "plan",
+                "--checkpoint",
+                str(ckpt),
+                "--out-dir",
+                str(out_dir),
+                "--compute-coevolution",
+                "--structures-dir",
+                str(structures_dir),
+                "--phylogeny-branches-path",
+                str(branches_path),
+                "--phylogeny-trees-path",
+                str(trees_path),
+            ]
+        )
+        == 0
+    )
+    plan_payload = json.loads(capsys.readouterr().out)
+    assert plan_payload["execution_order"] == [
+        ["simulate_trees", "engineering_pareto", "phylogeny_branches", "phylogeny_trees"],
+        ["fold_esmfold"],
+        ["score_esmif"],
+        ["aggregate_summary"],
+    ]
+    assert "--compute-coevolution" in plan_payload["commands"]["simulate_trees"][-1]
+    assert "phylogeny_branches" in plan_payload["commands"]
+    assert "phylogeny_trees" in plan_payload["commands"]
+
+    # 4. aggregate_tier2_results sets phylogeny=None when absent and merges when present.
+    agg_absent = aggregate_tier2_results(tmp_path / "agg_absent")
+    assert agg_absent["phylogeny"] is None
+
+    agg_partial_dir = tmp_path / "agg_partial"
+    (agg_partial_dir / "phylogeny").mkdir(parents=True)
+    (agg_partial_dir / "phylogeny" / "branches_summary.json").write_text(
+        json.dumps({"scoring": "ctmc", "next_sub_auroc": 0.77}),
+        encoding="utf-8",
+    )
+    agg_partial = aggregate_tier2_results(agg_partial_dir)
+    assert agg_partial["phylogeny"] == {
+        "branches": {"scoring": "ctmc", "next_sub_auroc": 0.77},
+        "trees": None,
+    }
+
+    agg_full_dir = tmp_path / "agg_full"
+    (agg_full_dir / "phylogeny").mkdir(parents=True)
+    (agg_full_dir / "phylogeny" / "branches_summary.json").write_text(
+        json.dumps({"scoring": "ctmc", "next_sub_auroc": 0.81}),
+        encoding="utf-8",
+    )
+    (agg_full_dir / "phylogeny" / "trees_summary.json").write_text(
+        json.dumps({"methods": {"ctmc_divergence": {"normalized_rf": 0.15}}}),
+        encoding="utf-8",
+    )
+    agg_full = aggregate_tier2_results(agg_full_dir)
+    assert agg_full["phylogeny"] == {
+        "branches": {"scoring": "ctmc", "next_sub_auroc": 0.81},
+        "trees": {"methods": {"ctmc_divergence": {"normalized_rf": 0.15}}},
+    }
+    persisted = json.loads((agg_full_dir / "tier2_summary.json").read_text(encoding="utf-8"))
+    assert persisted["phylogeny"] == agg_full["phylogeny"]
