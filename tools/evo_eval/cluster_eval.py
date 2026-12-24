@@ -66,6 +66,10 @@ def build_tier2_eval_cmds(
     targets_json: Path | None = None,
     use_boltz2: bool = False,
     train_image: str | None = None,
+    compute_coevolution: bool = False,
+    structures_dir: Path | None = None,
+    phylogeny_branches_path: Path | None = None,
+    phylogeny_trees_path: Path | None = None,
 ) -> dict[str, list[str]]:
     """Build dry-run ``flyloft job submit`` commands for Tier-2 offline evaluation.
 
@@ -80,13 +84,23 @@ def build_tier2_eval_cmds(
         use_boltz2: If ``True``, configure downstream ``score_esmif`` and
             ``aggregate_summary`` steps to consume ``fold_boltz2`` outputs
             instead of ``fold_esmfold``.
-        train_image: Optional container image forwarded to ``simulate_trees`` and
-            ``engineering_pareto``.
+        train_image: Optional container image forwarded to ``simulate_trees``,
+            ``engineering_pareto``, and optional ``phylogeny_*`` stages.
+        compute_coevolution: If ``True``, pass ``--compute-coevolution`` to
+            ``simulate_trees`` so MI+APC and mfDCA+APC metrics are recorded.
+        structures_dir: Optional directory of contact-truth structures forwarded
+            to ``simulate_trees`` via ``--structures-dir``.
+        phylogeny_branches_path: Optional path to ancestral branch transitions
+            enabling the ``phylogeny_branches`` stage.
+        phylogeny_trees_path: Optional path to tree-recovery families enabling
+            the ``phylogeny_trees`` stage.
 
     Returns:
-        Mapping of stage name (``simulate_trees``, ``engineering_pareto``,
-        ``fold_esmfold``, ``fold_boltz2``, ``score_esmif``, ``aggregate_summary``)
-        to ``flyloft job submit`` argument lists.
+        Mapping of stage name (default: ``simulate_trees``,
+        ``engineering_pareto``, ``fold_esmfold``, ``fold_boltz2``,
+        ``score_esmif``, ``aggregate_summary``; plus optional
+        ``phylogeny_branches`` and ``phylogeny_trees``) to
+        ``flyloft job submit`` argument lists.
     """
     resolved_zenodo = zenodo_dir if zenodo_dir is not None else _DEFAULT_ZENODO_DIR
     resolved_targets = targets_json if targets_json is not None else _DEFAULT_TARGETS_JSON
@@ -117,14 +131,22 @@ def build_tier2_eval_cmds(
     q_fold_backend = shlex.quote(fold_backend)
     q_esmif_out = shlex.quote(str(out_dir / "esmif_metrics.json"))
 
-    simulate_trees_script = _wrap_script(
-        f"mkdir -p {q_trees_out}",
+    simulate_trees_cmd = (
         'PYTHONPATH="src:.:${PYTHONPATH:-}" python -m tools.evo_eval.trees '
         f"--checkpoint {q_ckpt} "
         f"--families-json {q_families} "
         f"--novel-pfam-json {q_novel_pfam} "
         f"--train-families-json {q_train_families} "
-        f"--out-dir {q_trees_out}",
+        f"--out-dir {q_trees_out}"
+    )
+    if compute_coevolution:
+        simulate_trees_cmd += " --compute-coevolution"
+    if structures_dir is not None:
+        simulate_trees_cmd += f" --structures-dir {shlex.quote(str(structures_dir))}"
+
+    simulate_trees_script = _wrap_script(
+        f"mkdir -p {q_trees_out}",
+        simulate_trees_cmd,
     )
 
     engineering_pareto_script = _wrap_script(
@@ -166,7 +188,7 @@ def build_tier2_eval_cmds(
         f"--fold-backend {q_fold_backend}",
     )
 
-    return {
+    cmds: dict[str, list[str]] = {
         "simulate_trees": _flyloft_submit_cmd(
             cluster=cluster,
             job_name="oplm-evo-simulate-trees",
@@ -181,35 +203,76 @@ def build_tier2_eval_cmds(
             image=train_image,
             gpus=1,
         ),
-        "fold_esmfold": _flyloft_submit_cmd(
-            cluster=cluster,
-            job_name="oplm-evo-fold-esmfold",
-            script=fold_esmfold_script,
-            image=_ESMFOLD_IMAGE,
-            gpus=1,
-        ),
-        "fold_boltz2": _flyloft_submit_cmd(
-            cluster=cluster,
-            job_name="oplm-evo-fold-boltz2",
-            script=fold_boltz2_script,
-            image=_BOLTZ2_IMAGE,
-            gpus=1,
-        ),
-        "score_esmif": _flyloft_submit_cmd(
-            cluster=cluster,
-            job_name="oplm-evo-score-esmif",
-            script=score_esmif_script,
-            image=_ESMIF_IMAGE,
-            gpus=1,
-        ),
-        "aggregate_summary": _flyloft_submit_cmd(
-            cluster=cluster,
-            job_name="oplm-evo-aggregate-summary",
-            script=aggregate_summary_script,
-            image=_DATASCIENCE_IMAGE,
-            gpus=0,
-        ),
     }
+
+    q_phylo_out = shlex.quote(str(out_dir / "phylogeny"))
+    if phylogeny_branches_path is not None:
+        q_phylo_branches = shlex.quote(str(phylogeny_branches_path))
+        phylogeny_branches_script = _wrap_script(
+            f"mkdir -p {q_phylo_out}",
+            'PYTHONPATH="src:.:${PYTHONPATH:-}" python -m tools.evo_eval.phylogeny branches '
+            f"--checkpoint {q_ckpt} "
+            f"--transitions-path {q_phylo_branches} "
+            f"--out-dir {q_phylo_out}",
+        )
+        cmds["phylogeny_branches"] = _flyloft_submit_cmd(
+            cluster=cluster,
+            job_name="oplm-evo-phylogeny-branches",
+            script=phylogeny_branches_script,
+            image=train_image,
+            gpus=1,
+        )
+
+    if phylogeny_trees_path is not None:
+        q_phylo_trees = shlex.quote(str(phylogeny_trees_path))
+        phylogeny_trees_script = _wrap_script(
+            f"mkdir -p {q_phylo_out}",
+            'PYTHONPATH="src:.:${PYTHONPATH:-}" python -m tools.evo_eval.phylogeny trees '
+            f"--checkpoint {q_ckpt} "
+            f"--trees-path {q_phylo_trees} "
+            f"--out-dir {q_phylo_out}",
+        )
+        cmds["phylogeny_trees"] = _flyloft_submit_cmd(
+            cluster=cluster,
+            job_name="oplm-evo-phylogeny-trees",
+            script=phylogeny_trees_script,
+            image=train_image,
+            gpus=1,
+        )
+
+    cmds.update(
+        {
+            "fold_esmfold": _flyloft_submit_cmd(
+                cluster=cluster,
+                job_name="oplm-evo-fold-esmfold",
+                script=fold_esmfold_script,
+                image=_ESMFOLD_IMAGE,
+                gpus=1,
+            ),
+            "fold_boltz2": _flyloft_submit_cmd(
+                cluster=cluster,
+                job_name="oplm-evo-fold-boltz2",
+                script=fold_boltz2_script,
+                image=_BOLTZ2_IMAGE,
+                gpus=1,
+            ),
+            "score_esmif": _flyloft_submit_cmd(
+                cluster=cluster,
+                job_name="oplm-evo-score-esmif",
+                script=score_esmif_script,
+                image=_ESMIF_IMAGE,
+                gpus=1,
+            ),
+            "aggregate_summary": _flyloft_submit_cmd(
+                cluster=cluster,
+                job_name="oplm-evo-aggregate-summary",
+                script=aggregate_summary_script,
+                image=_DATASCIENCE_IMAGE,
+                gpus=0,
+            ),
+        }
+    )
+    return cmds
 
 
 def _read_optional_json(candidates: Sequence[Path]) -> dict[str, Any] | None:
@@ -240,7 +303,7 @@ def aggregate_tier2_results(
     zenodo_dir: Path | None = None,
     fold_backend: str = "esmfold",
 ) -> dict[str, Any]:
-    """Merge Tier-2 simulation, engineering, folding, and ESM-IF1 metrics.
+    """Merge Tier-2 simulation, engineering, folding, ESM-IF1, and phylogeny metrics.
 
     Args:
         out_dir: Root Tier-2 output directory containing stage JSON artifacts.
@@ -250,7 +313,9 @@ def aggregate_tier2_results(
 
     Returns:
         Aggregated Tier-2 summary dictionary, also written to
-        ``out_dir / "tier2_summary.json"``.
+        ``out_dir / "tier2_summary.json"``. Optional ``phylogeny`` outputs from
+        ``phylogeny/branches_summary.json`` and ``phylogeny/trees_summary.json``
+        are merged under ``summary["phylogeny"]`` (or ``None`` when absent).
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     fold_subdir = "fold_boltz2" if fold_backend == "boltz2" else "fold_esmfold"
@@ -265,6 +330,13 @@ def aggregate_tier2_results(
         (out_dir / fold_subdir / "fold_metrics.json", out_dir / "fold_metrics.json")
     )
     esmif_metrics = _read_optional_json((out_dir / "esmif_metrics.json",))
+    phylogeny_branches = _read_optional_json((out_dir / "phylogeny" / "branches_summary.json",))
+    phylogeny_trees = _read_optional_json((out_dir / "phylogeny" / "trees_summary.json",))
+    phylogeny_summary: dict[str, Any] | None = (
+        {"branches": phylogeny_branches, "trees": phylogeny_trees}
+        if (phylogeny_branches is not None or phylogeny_trees is not None)
+        else None
+    )
     baselines = _load_zenodo_baselines(zenodo_dir)
 
     summary: dict[str, Any] = {
@@ -273,6 +345,7 @@ def aggregate_tier2_results(
         "engineering": pareto_summary,
         "foldability": fold_metrics,
         "esmif": esmif_metrics,
+        "phylogeny": phylogeny_summary,
         "baselines": baselines,
     }
     summary_path = out_dir / "tier2_summary.json"
@@ -301,7 +374,32 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--train-image",
         type=str,
         default=None,
-        help="Optional container image for simulate_trees and engineering_pareto stages.",
+        help=(
+            "Optional container image for simulate_trees, engineering_pareto, and phylogeny stages."
+        ),
+    )
+    plan_parser.add_argument(
+        "--compute-coevolution",
+        action="store_true",
+        help="Pass --compute-coevolution to simulate_trees.",
+    )
+    plan_parser.add_argument(
+        "--structures-dir",
+        type=Path,
+        default=None,
+        help="Optional contact-truth structure directory forwarded to simulate_trees.",
+    )
+    plan_parser.add_argument(
+        "--phylogeny-branches-path",
+        type=Path,
+        default=None,
+        help="Optional branch transitions path enabling the phylogeny_branches stage.",
+    )
+    plan_parser.add_argument(
+        "--phylogeny-trees-path",
+        type=Path,
+        default=None,
+        help="Optional tree-recovery families path enabling the phylogeny_trees stage.",
     )
 
     agg_parser = subparsers.add_parser("aggregate", help="Merge Tier-2 metrics into summary JSON.")
@@ -335,11 +433,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         targets_json=args.targets_json,
         use_boltz2=args.use_boltz2,
         train_image=args.train_image,
+        compute_coevolution=args.compute_coevolution,
+        structures_dir=args.structures_dir,
+        phylogeny_branches_path=args.phylogeny_branches_path,
+        phylogeny_trees_path=args.phylogeny_trees_path,
     )
+    tier1_stages = ["simulate_trees", "engineering_pareto"]
+    if args.phylogeny_branches_path is not None:
+        tier1_stages.append("phylogeny_branches")
+    if args.phylogeny_trees_path is not None:
+        tier1_stages.append("phylogeny_trees")
     fold_stage = "fold_boltz2" if args.use_boltz2 else "fold_esmfold"
     plan_output = {
         "execution_order": [
-            ["simulate_trees", "engineering_pareto"],
+            tier1_stages,
             [fold_stage],
             ["score_esmif"],
             ["aggregate_summary"],

@@ -411,7 +411,11 @@ def _project_real_msa_to_root(root_seq: str, real_msa: Sequence[str]) -> list[st
     )
 
 
-def _summarize_family_slice(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def _summarize_family_slice(
+    records: Sequence[dict[str, Any]],
+    *,
+    include_coevolution: bool = False,
+) -> dict[str, Any]:
     hist = _empty_indel_histogram()
     total_leaves = 0
     jsd_vals: list[float] = []
@@ -423,12 +427,18 @@ def _summarize_family_slice(records: Sequence[dict[str, Any]]) -> dict[str, Any]
         for key in INDEL_HISTOGRAM_KEYS:
             hist[key] += int(fam_hist[key])
 
-    return {
+    summary: dict[str, Any] = {
         "n_families": len(records),
         "n_leaves": total_leaves,
         "mean_conservation_jsd": (float(sum(jsd_vals) / len(jsd_vals)) if jsd_vals else None),
         "indel_histogram": hist,
     }
+    if include_coevolution:
+        from tools.evo_eval.coevolution import summarize_coevolution_records
+
+        coev_records = [rec["coevolution"] for rec in records if "coevolution" in rec]
+        summary["coevolution"] = summarize_coevolution_records(coev_records)
+    return summary
 
 
 def _safe_filename(name: str) -> str:
@@ -442,6 +452,11 @@ def evaluate_peint_trees(
     novel_pfam_ids: AbstractSet[str] = frozenset(),
     long_threshold: int = 1022,
     fasta_out_dir: Path | None = None,
+    compute_coevolution: bool = False,
+    structures_dir: Path | None = None,
+    dca_max_len: int = 512,
+    min_seq_sep: int = 24,
+    device: torch.device | None = None,
 ) -> dict[str, Any]:
     """Run tree-guided simulation and conservation/indel evaluation across families.
 
@@ -455,6 +470,15 @@ def evaluate_peint_trees(
             slice (``len(root_seq) > long_threshold``).
         fasta_out_dir: Optional directory where simulated per-family FASTA files
             are written for downstream folding/ESM-IF1 evaluation.
+        compute_coevolution: When ``True``, compute MI+APC and mfDCA+APC
+            coevolution metrics (and contact recovery when ``structures_dir``
+            provides matching truth files). Default ``False`` preserves the
+            existing output schema.
+        structures_dir: Optional directory of PDB/mmCIF/``.npy``/``.npz``
+            contact truth files matched by family ID.
+        dca_max_len: Maximum alignment width for mfDCA inversion.
+        min_seq_sep: Minimum sequence separation for contact recovery scoring.
+        device: Optional torch device override for mfDCA.
 
     Returns:
         Structured report with ``overall``, ``novel_pfam_ood``,
@@ -462,6 +486,16 @@ def evaluate_peint_trees(
     """
     if fasta_out_dir is not None:
         fasta_out_dir.mkdir(parents=True, exist_ok=True)
+
+    contact_index: dict[str, Path] = {}
+    if compute_coevolution:
+        from tools.evo_eval.coevolution import (
+            _index_contact_dir,
+            _load_contact_for_family,
+            evaluate_msa_coevolution,
+        )
+
+        contact_index = _index_contact_dir(structures_dir)
 
     records: list[dict[str, Any]] = []
     for fam in families:
@@ -473,6 +507,8 @@ def evaluate_peint_trees(
         tree = parse_newick(newick_str)
         leaves = simulate_tree_leaves(root_seq, tree, evolve_fn)
         indel_hist = compute_indel_length_histogram(root_seq, leaves)
+        aligned_real: list[str] | None = None
+        aligned_sim: list[str] | None = None
         if real_msa:
             aligned_real = _project_real_msa_to_root(root_seq, real_msa)
             aligned_sim = _align_leaves_to_root(root_seq, list(leaves.values()))
@@ -486,26 +522,52 @@ def evaluate_peint_trees(
             lines = [f">{leaf_id}\n{leaves[leaf_id]}\n" for leaf_id in sorted(leaves)]
             fasta_path.write_text("".join(lines), encoding="utf-8")
 
-        records.append(
-            {
-                "family_id": family_id,
-                "root_length": len(root_seq),
-                "n_leaves": len(leaves),
-                "is_novel_pfam": family_id in novel_pfam_ids,
-                "is_long": len(root_seq) > long_threshold,
-                "conservation_jsd": jsd,
-                "indel_histogram": indel_hist,
-                "fasta_path": str(fasta_path) if fasta_path is not None else None,
-            }
-        )
+        rec: dict[str, Any] = {
+            "family_id": family_id,
+            "root_length": len(root_seq),
+            "n_leaves": len(leaves),
+            "is_novel_pfam": family_id in novel_pfam_ids,
+            "is_long": len(root_seq) > long_threshold,
+            "conservation_jsd": jsd,
+            "indel_histogram": indel_hist,
+            "fasta_path": str(fasta_path) if fasta_path is not None else None,
+        }
+        if compute_coevolution:
+            if aligned_sim is None:
+                aligned_sim = _align_leaves_to_root(root_seq, list(leaves.values()))
+            cmap, valid, mismatch_err = _load_contact_for_family(
+                family_id,
+                contact_index,
+                expected_seq=root_seq,
+                contact_threshold=8.0,
+                use_cbeta=True,
+            )
+            coev = evaluate_msa_coevolution(
+                aligned_sim,
+                real_msa=aligned_real,
+                contact_map=cmap,
+                valid_mask=valid,
+                min_seq_sep=min_seq_sep,
+                dca_max_len=dca_max_len,
+                device=device,
+            )
+            if mismatch_err is not None:
+                coev["contact_truth_mismatch"] = True
+                coev["contact_truth_error"] = mismatch_err
+            rec["coevolution"] = coev
+        records.append(rec)
 
     novel_records = [rec for rec in records if rec["is_novel_pfam"]]
     long_records = [rec for rec in records if rec["is_long"]]
 
     return {
-        "overall": _summarize_family_slice(records),
-        "novel_pfam_ood": _summarize_family_slice(novel_records),
-        "long_proteins": _summarize_family_slice(long_records),
+        "overall": _summarize_family_slice(records, include_coevolution=compute_coevolution),
+        "novel_pfam_ood": _summarize_family_slice(
+            novel_records, include_coevolution=compute_coevolution
+        ),
+        "long_proteins": _summarize_family_slice(
+            long_records, include_coevolution=compute_coevolution
+        ),
         "families": records,
     }
 
@@ -676,6 +738,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--max-families", type=int, default=None)
+    parser.add_argument(
+        "--compute-coevolution",
+        action="store_true",
+        help="Compute MI+APC and mfDCA+APC coevolution metrics on simulated MSAs.",
+    )
+    parser.add_argument(
+        "--structures-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of PDB/mmCIF/.npy/.npz contact truth files.",
+    )
+    parser.add_argument("--dca-max-len", type=int, default=512)
+    parser.add_argument("--min-seq-sep", type=int, default=24)
     return parser
 
 
@@ -715,6 +790,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         novel_pfam_ids=novel_ids,
         long_threshold=args.long_threshold,
         fasta_out_dir=args.out_dir / "fastas",
+        compute_coevolution=args.compute_coevolution,
+        structures_dir=args.structures_dir,
+        dca_max_len=args.dca_max_len,
+        min_seq_sep=args.min_seq_sep,
+        device=resolved_device,
     )
     summary_path = args.out_dir / "trees_summary.json"
     summary_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
