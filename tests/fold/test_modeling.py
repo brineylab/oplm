@@ -73,7 +73,7 @@ def test_default_model_architecture_shapes_and_prefix() -> None:
         3072,
         768,
     )
-    assert sd["confidence_head.plddt_weight"].shape == (14, 384, 50)
+    assert sd["confidence_head.plddt_weight"].shape == (24, 384, 50)
     assert sd["language_model.layer_weights"].shape == (25,)
 
 

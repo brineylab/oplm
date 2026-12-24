@@ -635,17 +635,20 @@ class FoldRunConfig:
     """The ``fold:`` block of a structure-head run (docs/FOLD.md, *Losses and training*).
 
     ``model`` holds ``FoldConfig`` overrides (``pair_width``, ``trunk_blocks``, ...); the
-    ``lm_*`` shape fields are inferred from the loaded LM unless given. Loss weights are spec
-    §6.2's starting values; ``loss_pae`` weights the PAE sub-term of the confidence composite.
+    ``lm_*`` shape fields are inferred from the loaded LM unless given. ``lm=None`` disables the
+    frozen LM for LM-free baseline runs. Loss weights are spec §6.2's starting values; ``loss_pae``
+    weights the PAE sub-term of the confidence composite.
     """
 
-    lm: str = "esmc:esmc_600m"
+    lm: str | None = "esmc:esmc_600m"
     lm_revision: str | None = None
     lm_max_chain_length: int = 1024
     model: Any = field(default_factory=dict)
     crop_size: int = 384
     contiguous_prob: float = 0.5
-    atoms_per_token_budget: int = 14
+    atoms_per_token_budget: int = 24
+    atom_bucket_multiple: int | None = 512
+    pad_tokens_to_multiple: int | None = None
     diffusion_samples: int = 8
     diffusion_microbatch: int | None = 4
     confidence_rollout_steps: int = 20
@@ -658,23 +661,29 @@ class FoldRunConfig:
     freeze_trunk: bool = False
 
     def __post_init__(self) -> None:
-        """Validate the block (crop multiples, probabilities, counts, weights)."""
-        if not self.lm or not str(self.lm).strip():
-            raise ValueError("fold.lm must name a language model (esmc:<name>, a path or a Hub id)")
+        """Validate the block (LM name, crop size, bucketing, probabilities, counts, weights)."""
+        if self.lm is not None and not str(self.lm).strip():
+            raise ValueError(
+                "fold.lm must name a language model (esmc:<name>, a path or a Hub id) or be null"
+            )
         if self.lm_max_chain_length < 1:
             raise ValueError(
                 f"fold.lm_max_chain_length must be >= 1, got {self.lm_max_chain_length}"
             )
-        if self.crop_size < 128 or self.crop_size % 128:
-            raise ValueError(
-                f"fold.crop_size must be a positive multiple of 128, got {self.crop_size}"
-            )
+        if self.crop_size < 1:
+            raise ValueError(f"fold.crop_size must be >= 1, got {self.crop_size}")
         if not 0.0 <= self.contiguous_prob <= 1.0:
             raise ValueError(f"fold.contiguous_prob must be in [0, 1], got {self.contiguous_prob}")
         if self.atoms_per_token_budget < 1:
             raise ValueError(
                 f"fold.atoms_per_token_budget must be >= 1, got {self.atoms_per_token_budget}"
             )
+        for name in ("atom_bucket_multiple", "pad_tokens_to_multiple"):
+            value = getattr(self, name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < 1
+            ):
+                raise ValueError(f"fold.{name} must be an int >= 1 or null, got {value!r}")
         if self.diffusion_samples < 1:
             raise ValueError(f"fold.diffusion_samples must be >= 1, got {self.diffusion_samples}")
         if self.diffusion_microbatch is not None and self.diffusion_microbatch < 1:
@@ -1046,15 +1055,15 @@ def validate_fold_compat(cfg: OplmConfig) -> None:
     when ``cfg.fold is None``.
 
     Raises:
-        ValueError: ``cfg.fold`` is combined with a non-AdamW optimizer or token mode
+        ValueError: ``cfg.fold`` is combined with an unsupported optimizer or token mode
             (``train.batch_tokens``).
     """
     if cfg.fold is None:
         return
-    if cfg.train.optimizer != "adamw":
+    if cfg.train.optimizer not in _VALID_OPTIMIZERS:
         raise ValueError(
-            f"fold runs require train.optimizer='adamw' (got {cfg.train.optimizer!r}); "
-            "Muon / μP defaults apply to MLM pretraining, not the folding head"
+            f"fold runs require train.optimizer in {_VALID_OPTIMIZERS} "
+            f"(got {cfg.train.optimizer!r})"
         )
     if cfg.train.batch_tokens is not None:
         raise ValueError(
@@ -1458,6 +1467,19 @@ def _reject_unknown_model_keys(model_dict: dict[str, Any], model_config_cls: typ
         )
 
 
+def _reject_unknown_fold_model_keys(fold_model_dict: dict[str, Any], fold_config_cls: type) -> None:
+    """Raise on ``fold.model.*`` keys not accepted by ``FoldConfig.__init__``."""
+    params = inspect.signature(fold_config_cls.__init__).parameters
+    allowed = {
+        name
+        for name, p in params.items()
+        if name != "self" and p.kind not in (p.VAR_KEYWORD, p.VAR_POSITIONAL)
+    }
+    unknown = sorted(set(fold_model_dict) - allowed)
+    if unknown:
+        raise ValueError(f"unknown FoldConfig key(s) in fold.model: {unknown}")
+
+
 def load_config(argv: list[str]) -> OplmConfig:
     """Load config from defaults, optional preset, optional YAML file, and CLI overrides.
 
@@ -1536,6 +1558,19 @@ def load_config(argv: list[str]) -> OplmConfig:
         for ov in override_dicts
     )
 
+    # Layer packaged fold defaults between train/base.yaml and user overrides
+    # whenever the overrides activate a non-null `fold:` section (so MLM runs stay
+    # untouched and every user YAML/CLI override wins cleanly).
+    fold_active = False
+    for ov in override_dicts:
+        if isinstance(ov, dict) and "fold" in ov:
+            fold_active = ov["fold"] is not None
+    if fold_active:
+        base = cast(
+            "DictConfig",
+            OmegaConf.merge(base, _load_packaged_yaml("oplm.configs.fold", "base.yaml")),
+        )
+
     # Merge all overrides into base
     for ov in overrides:
         base = cast("DictConfig", OmegaConf.merge(base, ov))
@@ -1553,6 +1588,18 @@ def load_config(argv: list[str]) -> OplmConfig:
         cfg.distill = DistillConfig(**cast("dict[str, Any]", cfg.distill))
     if isinstance(cfg.evo, dict):
         cfg.evo = EvoRunConfig(**cast("dict[str, Any]", cfg.evo))
+
+    if cfg.fold is not None:
+        from oplm.fold.configuration_fold import FoldConfig as FoldModelConfig
+
+        fold_model_dict = {} if cfg.fold.model is None else cfg.fold.model
+        if not isinstance(fold_model_dict, dict):
+            raise ValueError(
+                "fold.model must be a mapping of FoldConfig overrides, "
+                f"got {type(fold_model_dict).__name__}"
+            )
+        cfg.fold.model = fold_model_dict
+        _reject_unknown_fold_model_keys(fold_model_dict, FoldModelConfig)
 
     # Instantiate the HF model config from the merged `model` subtree. HF owns
     # derivation (head_dim, intermediate_size, rope_dim/nope_dim) and validation.
@@ -1579,25 +1626,6 @@ def load_config(argv: list[str]) -> OplmConfig:
                 f"model.max_position_embeddings ({max_pos}); "
                 f"{max_pos} % {ptm} = {max_pos % ptm}"
             )
-
-    # ``configs/train/base.yaml`` sets Muon-tuned MLM defaults
-    # (optimizer=muon, adamw_lr_mult=0.333, weight_decay_to_init=0.1,
-    # embedding_weight_decay=0.01). Folding runs train every parameter with plain
-    # AdamW, so reset those knobs to plain-AdamW neutral values unless the user
-    # explicitly set them in YAML/CLI.
-    if cfg.fold is not None:
-        for knob, default in (
-            ("optimizer", "adamw"),
-            ("adamw_lr_mult", 1.0),
-            ("weight_decay_to_init", 0.0),
-            ("embedding_weight_decay", 0.0),
-        ):
-            user_set = any(
-                _lookup_nested_mapping_value(ov, ("train", knob)) is not _NESTED_VALUE_MISSING
-                for ov in override_dicts
-            )
-            if not user_set:
-                setattr(cfg.train, knob, default)
 
     # Cross-section compatibility (train.parallelism vs data.eval, fold vs distill,
     # fold compat, token mode); also re-checked at Trainer.__init__ for configs built

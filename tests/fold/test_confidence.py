@@ -59,8 +59,8 @@ def test_names_and_shapes() -> None:
     assert head.boundaries.shape == (4,)
     assert torch.equal(head.boundaries, torch.linspace(3.25, 50.75, 4))
     assert head.dist_bin_pairwise_embed.weight.shape == (5, 32)
-    assert head.plddt_weight.shape == (14, 32, 10) and head.plddt_weight.abs().sum() == 0
-    assert head.resolved_weight.shape == (14, 32, 2)
+    assert head.plddt_weight.shape == (24, 32, 10) and head.plddt_weight.abs().sum() == 0
+    assert head.resolved_weight.shape == (24, 32, 2)
     assert head.row_attention_pooling.out_proj.weight.shape == (32, 32)  # token_width // 2
     assert head.pae_head.weight.shape == (8, 32) and head.pae_head.bias is None
 

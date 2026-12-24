@@ -266,12 +266,14 @@ def test_load_config_decouples_fold_adamw_from_muon_defaults_and_validates_compa
     assert overridden.train.weight_decay_to_init == 0.05
     assert overridden.train.embedding_weight_decay == 0.02
 
-    # Muon or token mode on a fold run fails fast in load_config and validate_fold_compat.
-    with pytest.raises(ValueError, match="adamw"):
-        load_config(["--config", str(yaml_path), "train.optimizer=muon"])
+    # Muon is allowed on fold runs; token mode still fails fast in load_config and compat check.
+    muon_cfg = load_config(["--config", str(yaml_path), "train.optimizer=muon"])
+    assert muon_cfg.train.optimizer == "muon"
     bad = tiny_fold_run_cfg(tmp_path / "bad", fixture_dataset, lm_dir)
     bad.train.optimizer = "muon"
-    with pytest.raises(ValueError, match="adamw"):
+    validate_fold_compat(bad)
+    bad.train.optimizer = "sgd"
+    with pytest.raises(ValueError, match="optimizer"):
         validate_fold_compat(bad)
     bad.train.optimizer = "adamw"
     bad.train.batch_tokens = 1024

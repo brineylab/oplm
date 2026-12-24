@@ -16,23 +16,36 @@ __all__ = ["FoldConfig"]
 
 _VALID_TRIMUL_BACKENDS = ("auto", "reference")
 _VALID_ATTENTION_BACKENDS = ("auto", "dense", "flex")
+_VALID_TRUNK_BLOCK_TYPES = ("pair_only", "pairformer")
+_VALID_CONFIDENCE_BLOCK_TYPES = ("pair_only", "pairformer")
+_VALID_NORM_TYPES = ("layernorm", "rmsnorm")
+_VALID_DROPOUT_MODES = ("row_shared", "line", "none")
+_VALID_FFN_TYPES = ("swiglu", "geglu", "relu2")
+_VALID_RECURRENCE_TYPES = ("contractive", "residual", "none")
+_VALID_RECURRENCE_DISTRIBUTIONS = ("poisson", "uniform")
+_VALID_LM_MIX_TYPES = ("static_softmax", "input_gated", "last_layer")
+_VALID_ATOM_ATTN_DTYPES = ("bf16", "fp32")
 
 
 class FoldConfig(PretrainedConfig):
     """Configuration for :class:`~oplm.fold.modeling_fold.OplmForFolding`.
 
-    Widths and block counts follow ESMFold2-Fast (docs/FOLD.md, *Model and prediction*). ``lm_*``
-    fields describe the frozen LM: ``lm_num_hidden_states`` is the number of per-layer states the
-    shim mixes (OPLM: ``len(layer_execution_order) + 1``; ESMC-6B: 81). ``pair_dropout`` is the
-    per-loop elementwise dropout on the LM pair (upstream ``lm_dropout``, training only in this
-    port); ``trunk_dropout`` is the row-shared residual dropout inside every pair-update block
-    (upstream ``DropoutResidual``, 0 in the release). ``inference_num_loops`` counts iterations
-    executed (upstream's ``num_loops + 1``; spec default 10, the release runs 21).
-    ``distogram_{min,max}_dist`` are the training target's bin range (AF3/Boltz: 64 bins over
-    2-22 Å); they do not change the released head. ``inference_chunk_size`` is how many pair rows
-    the per-position work processes at a time when gradients are off (``None``: whole tensor);
-    it bounds inference memory and does not change results
-    (docs/FOLD.md, *Inference memory and maximum length*).
+    Widths and block counts follow ESMFold2-Fast (docs/FOLD.md, *Model and prediction*) with
+    modular overrides for all-atom capacity (``max_atoms_per_token=24``), asymmetric triangular
+    multiplication (``trimul_hidden_width``), Pairformer trunks (``trunk_block_type``),
+    decoupled input/diffusion atom encoders (``input_atom_width``, ``input_atom_heads``,
+    ``diffusion_atom_width``, ``diffusion_atom_heads``, ``inputs_token_width``), recurrence mode,
+    optional LM-free operation (``use_lm``), early diffusion recycling (``edr_*``), and
+    confidence head architecture. ``lm_*`` fields describe the frozen LM: ``lm_num_hidden_states``
+    is the number of per-layer states the shim mixes (OPLM: ``len(layer_execution_order) + 1``;
+    ESMC-6B: 81). ``pair_dropout`` is the per-loop elementwise dropout on the LM pair (upstream
+    ``lm_dropout``, training only in this port); ``trunk_dropout`` is the residual dropout inside
+    every pair-update block. ``inference_num_loops`` counts iterations executed (upstream's
+    ``num_loops + 1``; spec default 10, the release runs 21). ``distogram_{min,max}_dist`` are the
+    training target's bin range (AF3/Boltz: 64 bins over 2-22 Å); they do not change the released
+    head. ``inference_chunk_size`` is how many pair rows the per-position work processes at a time
+    when gradients are off (``None``: whole tensor); it bounds inference memory and does not change
+    results (docs/FOLD.md, *Inference memory and maximum length*).
     """
 
     model_type = "oplm_fold"
@@ -50,15 +63,34 @@ class FoldConfig(PretrainedConfig):
         lm_eos_token_id: int = 2,
         lm_mask_token_id: int = 32,
         lm_input_mask_fraction: float = 0.1,
+        use_lm: bool = True,
+        lm_mix_type: str = "static_softmax",
         num_res_types: int = 33,
         max_atomic_number: int = 128,
         atom_name_chars: int = 4,
         atom_name_vocab: int = 64,
         atom_pad_multiple: int = 32,
-        max_atoms_per_token: int = 14,
+        max_atoms_per_token: int = 24,
         pair_width: int = 256,
+        trimul_hidden_width: int | None = None,
+        trunk_block_type: str = "pair_only",
+        single_width: int = 384,
+        single_heads: int = 16,
+        tri_attn_heads: int = 4,
+        tri_attn_head_dim: int = 32,
+        norm_type: str = "layernorm",
+        dropout_mode: str = "row_shared",
+        pair_ffn_type: str = "swiglu",
+        single_ffn_type: str = "swiglu",
+        diffusion_ffn_type: str = "swiglu",
         token_width: int = 768,
+        inputs_token_width: int | None = None,
         atom_width: int = 128,
+        input_atom_width: int | None = None,
+        input_atom_heads: int | None = None,
+        diffusion_atom_width: int | None = None,
+        atom_ffn_hidden_size: int | None = None,
+        atom_attn_dtype: str = "bf16",
         atom_encoder_blocks: int = 3,
         atom_encoder_heads: int = 4,
         atom_window: int = 128,
@@ -74,6 +106,8 @@ class FoldConfig(PretrainedConfig):
         transition_expansion: int = 4,
         pair_dropout: float = 0.25,
         trunk_dropout: float = 0.0,
+        recurrence_type: str = "contractive",
+        recurrence_distribution: str = "poisson",
         recurrence_poisson_mean: float = 3.0,
         recurrence_min_loops: int = 1,
         recurrence_max_loops: int = 6,
@@ -86,6 +120,10 @@ class FoldConfig(PretrainedConfig):
         diffusion_transition_multiplier: int = 2,
         diffusion_atom_blocks: int = 3,
         diffusion_atom_heads: int = 4,
+        edr_enabled: bool = False,
+        edr_sigma_threshold: float = 16.0,
+        edr_train_max_passes: int = 10,
+        edr_eval_passes: int = 2,
         train_noise_log_mean: float = -1.2,
         train_noise_log_std: float = 1.5,
         inference_num_steps: int = 14,
@@ -101,6 +139,9 @@ class FoldConfig(PretrainedConfig):
         distogram_bins: int = 64,
         distogram_min_dist: float = 2.0,
         distogram_max_dist: float = 22.0,
+        confidence_enabled: bool = True,
+        confidence_block_type: str = "pair_only",
+        confidence_single_residual: bool = True,
         confidence_blocks: int = 4,
         plddt_bins: int = 50,
         pae_bins: int = 64,
@@ -126,6 +167,8 @@ class FoldConfig(PretrainedConfig):
         self.lm_eos_token_id = int(lm_eos_token_id)
         self.lm_mask_token_id = int(lm_mask_token_id)
         self.lm_input_mask_fraction = float(lm_input_mask_fraction)
+        self.use_lm = use_lm
+        self.lm_mix_type = str(lm_mix_type)
         self.num_res_types = int(num_res_types)
         self.max_atomic_number = int(max_atomic_number)
         self.atom_name_chars = int(atom_name_chars)
@@ -133,8 +176,31 @@ class FoldConfig(PretrainedConfig):
         self.atom_pad_multiple = int(atom_pad_multiple)
         self.max_atoms_per_token = int(max_atoms_per_token)
         self.pair_width = int(pair_width)
+        self.trimul_hidden_width = None if trimul_hidden_width is None else int(trimul_hidden_width)
+        self.trunk_block_type = str(trunk_block_type)
+        self.single_width = int(single_width)
+        self.single_heads = int(single_heads)
+        self.tri_attn_heads = int(tri_attn_heads)
+        self.tri_attn_head_dim = int(tri_attn_head_dim)
+        self.norm_type = str(norm_type)
+        self.dropout_mode = str(dropout_mode)
+        self.pair_ffn_type = str(pair_ffn_type)
+        self.single_ffn_type = str(single_ffn_type)
+        self.diffusion_ffn_type = str(diffusion_ffn_type)
         self.token_width = int(token_width)
+        self.inputs_token_width: int = (
+            self.token_width // 2 if inputs_token_width is None else int(inputs_token_width)
+        )
         self.atom_width = int(atom_width)
+        self.input_atom_width = None if input_atom_width is None else int(input_atom_width)
+        self.input_atom_heads = None if input_atom_heads is None else int(input_atom_heads)
+        self.diffusion_atom_width = (
+            None if diffusion_atom_width is None else int(diffusion_atom_width)
+        )
+        self.atom_ffn_hidden_size = (
+            None if atom_ffn_hidden_size is None else int(atom_ffn_hidden_size)
+        )
+        self.atom_attn_dtype = str(atom_attn_dtype)
         self.atom_encoder_blocks = int(atom_encoder_blocks)
         self.atom_encoder_heads = int(atom_encoder_heads)
         self.atom_window = int(atom_window)
@@ -150,6 +216,8 @@ class FoldConfig(PretrainedConfig):
         self.transition_expansion = int(transition_expansion)
         self.pair_dropout = float(pair_dropout)
         self.trunk_dropout = float(trunk_dropout)
+        self.recurrence_type = str(recurrence_type)
+        self.recurrence_distribution = str(recurrence_distribution)
         self.recurrence_poisson_mean = float(recurrence_poisson_mean)
         self.recurrence_min_loops = int(recurrence_min_loops)
         self.recurrence_max_loops = int(recurrence_max_loops)
@@ -162,6 +230,10 @@ class FoldConfig(PretrainedConfig):
         self.diffusion_transition_multiplier = int(diffusion_transition_multiplier)
         self.diffusion_atom_blocks = int(diffusion_atom_blocks)
         self.diffusion_atom_heads = int(diffusion_atom_heads)
+        self.edr_enabled = edr_enabled
+        self.edr_sigma_threshold = float(edr_sigma_threshold)
+        self.edr_train_max_passes = int(edr_train_max_passes)
+        self.edr_eval_passes = int(edr_eval_passes)
         self.train_noise_log_mean = float(train_noise_log_mean)
         self.train_noise_log_std = float(train_noise_log_std)
         self.inference_num_steps = int(inference_num_steps)
@@ -177,6 +249,9 @@ class FoldConfig(PretrainedConfig):
         self.distogram_bins = int(distogram_bins)
         self.distogram_min_dist = float(distogram_min_dist)
         self.distogram_max_dist = float(distogram_max_dist)
+        self.confidence_enabled = confidence_enabled
+        self.confidence_block_type = str(confidence_block_type)
+        self.confidence_single_residual = confidence_single_residual
         self.confidence_blocks = int(confidence_blocks)
         self.plddt_bins = int(plddt_bins)
         self.pae_bins = int(pae_bins)
@@ -195,13 +270,33 @@ class FoldConfig(PretrainedConfig):
         self._validate()
         super().__init__(**kwargs)
 
-    # Derived widths: 768 // 2 + 33 = 417; 3 + 1 + 1 + 128 + 4 * 64 = 389;
-    # 2 * (2 * 32 + 2) + 1 + (2 * 2 + 2) = 139.
     @property
-    def inputs_token_width(self) -> int:
-        """Width of the inputs-embedder atom aggregation (half the diffusion token width)."""
-        return self.token_width // 2
+    def resolved_trimul_hidden_width(self) -> int:
+        """Inner projection width for triangle multiplication (defaults to ``pair_width``)."""
+        return self.pair_width if self.trimul_hidden_width is None else self.trimul_hidden_width
 
+    @property
+    def resolved_inputs_token_width(self) -> int:
+        """Width of the inputs-embedder atom aggregation (defaults to ``token_width // 2``)."""
+        return self.inputs_token_width
+
+    @property
+    def resolved_input_atom_width(self) -> int:
+        """Width of the input atom encoder (defaults to ``atom_width``)."""
+        return self.atom_width if self.input_atom_width is None else self.input_atom_width
+
+    @property
+    def resolved_input_atom_heads(self) -> int:
+        """Attention heads in the input atom encoder (defaults to ``atom_encoder_heads``)."""
+        return self.atom_encoder_heads if self.input_atom_heads is None else self.input_atom_heads
+
+    @property
+    def resolved_diffusion_atom_width(self) -> int:
+        """Width of the diffusion atom encoder/decoder (defaults to ``atom_width``)."""
+        return self.atom_width if self.diffusion_atom_width is None else self.diffusion_atom_width
+
+    # Derived widths: 384 + 33 = 417; 3 + 1 + 1 + 128 + 4 * 64 = 389;
+    # 2 * (2 * 32 + 2) + 1 + (2 * 2 + 2) = 139.
     @property
     def single_inputs_width(self) -> int:
         """Width of ``s_inputs``: atom aggregation + residue-type one-hot."""
@@ -222,30 +317,87 @@ class FoldConfig(PretrainedConfig):
             raise ValueError(
                 f"pair_width must be a positive multiple of 32; got {self.pair_width!r}."
             )
+        if self.resolved_trimul_hidden_width < 1:
+            raise ValueError(
+                f"trimul_hidden_width must be >= 1; got {self.resolved_trimul_hidden_width!r}."
+            )
+        if self.diffusion_heads < 1:
+            raise ValueError(f"diffusion_heads must be >= 1; got {self.diffusion_heads!r}.")
         if self.token_width % 2 or self.token_width % self.diffusion_heads:
             raise ValueError(
                 "token_width must be even and divisible by diffusion_heads; "
                 f"got {self.token_width!r} / {self.diffusion_heads!r}."
             )
-        if self.diffusion_atom_heads != self.atom_encoder_heads:
+        if self.inputs_token_width < 1:
+            raise ValueError(f"inputs_token_width must be >= 1; got {self.inputs_token_width!r}.")
+        if self.single_width < 1:
+            raise ValueError(f"single_width must be >= 1; got {self.single_width!r}.")
+        if self.single_heads < 1:
+            raise ValueError(f"single_heads must be >= 1; got {self.single_heads!r}.")
+        if self.single_width % self.single_heads:
             raise ValueError(
-                "diffusion_atom_heads must equal atom_encoder_heads (the diffusion atom "
-                "encoder/decoder reuse the inputs embedder's RoPE tables); got "
-                f"{self.diffusion_atom_heads!r} vs {self.atom_encoder_heads!r}."
+                f"single_width must be divisible by single_heads; "
+                f"got {self.single_width!r} / {self.single_heads!r}."
             )
-        if self.atom_width % self.atom_encoder_heads:
+
+        rope_pairs = 3 * self.spatial_rope_pairs_per_axis + self.uid_rope_pairs
+        in_atom_w = self.resolved_input_atom_width
+        in_atom_h = self.resolved_input_atom_heads
+        in_w_name = "input_atom_width" if self.input_atom_width is not None else "atom_width"
+        in_h_name = (
+            "input_atom_heads" if self.input_atom_heads is not None else "atom_encoder_heads"
+        )
+        if in_atom_w < 1:
+            raise ValueError(f"{in_w_name} must be >= 1; got {in_atom_w!r}.")
+        if in_atom_h < 1:
+            raise ValueError(f"{in_h_name} must be >= 1; got {in_atom_h!r}.")
+        if in_atom_w % in_atom_h:
             raise ValueError(
-                f"atom_width must be divisible by atom_encoder_heads; got {self.atom_width!r}."
+                f"{in_w_name} must be divisible by {in_h_name}; got {in_atom_w!r} / {in_atom_h!r}."
             )
-        head_dim = self.atom_width // self.atom_encoder_heads
-        if 3 * self.spatial_rope_pairs_per_axis + self.uid_rope_pairs > head_dim // 2:
+        in_head_dim = in_atom_w // in_atom_h
+        if rope_pairs > in_head_dim // 2:
             raise ValueError(
-                "3 * spatial_rope_pairs_per_axis + uid_rope_pairs must fit head_dim // 2."
+                "3 * spatial_rope_pairs_per_axis + uid_rope_pairs must fit input head_dim // 2 "
+                f"({in_head_dim // 2})."
             )
+
+        diff_atom_w = self.resolved_diffusion_atom_width
+        diff_w_name = (
+            "diffusion_atom_width" if self.diffusion_atom_width is not None else "atom_width"
+        )
+        if diff_atom_w < 1:
+            raise ValueError(f"{diff_w_name} must be >= 1; got {diff_atom_w!r}.")
+        if self.diffusion_atom_heads < 1:
+            raise ValueError(
+                f"diffusion_atom_heads must be >= 1; got {self.diffusion_atom_heads!r}."
+            )
+        if diff_atom_w % self.diffusion_atom_heads:
+            raise ValueError(
+                f"{diff_w_name} must be divisible by diffusion_atom_heads; "
+                f"got {diff_atom_w!r} / {self.diffusion_atom_heads!r}."
+            )
+        diff_head_dim = diff_atom_w // self.diffusion_atom_heads
+        if rope_pairs > diff_head_dim // 2:
+            raise ValueError(
+                "3 * spatial_rope_pairs_per_axis + uid_rope_pairs must fit diffusion head_dim // 2"
+                f" ({diff_head_dim // 2})."
+            )
+
+        for name in (
+            "use_lm",
+            "edr_enabled",
+            "confidence_enabled",
+            "confidence_single_residual",
+        ):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a bool; got {getattr(self, name)!r}.")
         for name in (
             "lm_hidden_size",
             "lm_num_hidden_states",
             "atom_window",
+            "tri_attn_heads",
+            "tri_attn_head_dim",
             "trunk_blocks",
             "lm_encoder_blocks",
             "coda_blocks",
@@ -257,6 +409,8 @@ class FoldConfig(PretrainedConfig):
             "fourier_dim",
             "diffusion_blocks",
             "diffusion_atom_blocks",
+            "edr_train_max_passes",
+            "edr_eval_passes",
             "inference_num_steps",
             "inference_num_samples",
             "distogram_bins",
@@ -277,6 +431,7 @@ class FoldConfig(PretrainedConfig):
                 raise ValueError(f"{name} must be in [0, 1); got {getattr(self, name)!r}.")
         for name in (
             "sigma_data",
+            "edr_sigma_threshold",
             "inference_sigma_max",
             "inference_sigma_min",
             "inference_rho",
@@ -294,16 +449,23 @@ class FoldConfig(PretrainedConfig):
             raise ValueError("distogram_min_dist must be positive and below distogram_max_dist.")
         if not 0 < self.confidence_min_dist < self.confidence_max_dist:
             raise ValueError("confidence_min_dist must be positive and below confidence_max_dist.")
-        for name in ("trimul_chunk_size", "inference_chunk_size"):
+        for name in ("trimul_chunk_size", "inference_chunk_size", "atom_ffn_hidden_size"):
             if getattr(self, name) is not None and getattr(self, name) < 1:
                 raise ValueError(f"{name} must be >= 1 or None; got {getattr(self, name)!r}.")
-        if self.trimul_backend not in _VALID_TRIMUL_BACKENDS:
-            raise ValueError(
-                f"trimul_backend must be one of {_VALID_TRIMUL_BACKENDS}; "
-                f"got {self.trimul_backend!r}."
-            )
-        if self.attention_backend not in _VALID_ATTENTION_BACKENDS:
-            raise ValueError(
-                f"attention_backend must be one of {_VALID_ATTENTION_BACKENDS}; "
-                f"got {self.attention_backend!r}."
-            )
+        for name, valid in (
+            ("trimul_backend", _VALID_TRIMUL_BACKENDS),
+            ("attention_backend", _VALID_ATTENTION_BACKENDS),
+            ("trunk_block_type", _VALID_TRUNK_BLOCK_TYPES),
+            ("confidence_block_type", _VALID_CONFIDENCE_BLOCK_TYPES),
+            ("norm_type", _VALID_NORM_TYPES),
+            ("dropout_mode", _VALID_DROPOUT_MODES),
+            ("pair_ffn_type", _VALID_FFN_TYPES),
+            ("single_ffn_type", _VALID_FFN_TYPES),
+            ("diffusion_ffn_type", _VALID_FFN_TYPES),
+            ("recurrence_type", _VALID_RECURRENCE_TYPES),
+            ("recurrence_distribution", _VALID_RECURRENCE_DISTRIBUTIONS),
+            ("lm_mix_type", _VALID_LM_MIX_TYPES),
+            ("atom_attn_dtype", _VALID_ATOM_ATTN_DTYPES),
+        ):
+            if getattr(self, name) not in valid:
+                raise ValueError(f"{name} must be one of {valid}; got {getattr(self, name)!r}.")

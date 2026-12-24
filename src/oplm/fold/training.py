@@ -222,6 +222,10 @@ class FoldTask:
         device = PartialState().device
         assert device is not None  # PartialState always resolves one
         dtype = torch.bfloat16 if device.type == "cuda" else None
+        if run.lm is None:
+            raise NotImplementedError(
+                "fold.lm=None (LM-free training) is not yet wired in FoldTask.build_model"
+            )
         lm = load_frozen_lm(run.lm, revision=run.lm_revision, device=device, dtype=dtype)
         fold_cfg = build_fold_config(run, lm=lm)
         model = (
