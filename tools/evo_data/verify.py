@@ -7,6 +7,8 @@ import hashlib
 import json
 import math
 import os
+import shutil
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +16,12 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+from tools.evo_data.s3_stream import (
+    closing_iterator,
+    is_s3_uri,
+    iter_prefetched_s3_files,
+    list_s3_parquet_uris,
+)
 from tools.evo_data.schemas import (
     BIT_EVO_VALTEST,
     BIT_STRUCTURE,
@@ -36,7 +44,7 @@ from tools.evo_data.schemas import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
 
 _VALID_PROTEIN_RE = r"\A[ACDEFGHIKLMNPQRSTVWY]+\z"
 _VALID_PROTEIN_OPTS = pc.MatchSubstringOptions(pattern=_VALID_PROTEIN_RE)
@@ -175,32 +183,63 @@ def _assert_valid_sequences(seq_col: pa.Array, label: str) -> np.ndarray:
 
 
 def verify_layer1(
-    msa_dir: Path,
+    msa_dir: Path | str,
     *,
     deep_check_shards: int = 20,
     deep_check_rows: int = 500,
     require_all_bits: bool = True,
     require_near_clones: bool = False,
+    endpoint_url: str | None = None,
+    prefetch: int = 1,
+    tmp_dir: Path | None = None,
+    s5cmd_bin: str = "s5cmd",
 ) -> dict[str, Any]:
     """Verify Layer 1 ``MSA_SCHEMA`` Parquet shards against §9 acceptance criteria.
 
     Args:
-        msa_dir: Directory containing Layer 1 ``shard-*.parquet`` files.
+        msa_dir: Local directory or ``s3://`` URI prefix containing Layer 1
+            ``shard-*.parquet`` files.
         deep_check_shards: Maximum number of leading shards to sample for A3M parsing checks.
         deep_check_rows: Maximum total rows to parse and inspect in A3M deep checks.
         require_all_bits: If True, assert non-zero row counts for all four holdout bits (0–3).
         require_near_clones: If True, always require >=1 homolog with 95–99% match-column
             identity; otherwise enforced automatically when ``multi_seq_checked >= 500``.
+        endpoint_url: Optional custom S3 endpoint URL when ``msa_dir`` is an ``s3://`` URI.
+        prefetch: Number of S3 shards to prefetch ahead of verification (``0`` = synchronous).
+        tmp_dir: Optional parent directory for transient S3 download cache.
+        s5cmd_bin: Executable name or path for ``s5cmd``.
 
     Returns:
         Summary dictionary of counts, holdout bit coverage, A3M checks, and autocorrelation.
 
     Raises:
         AssertionError: On any §9 schema, uniqueness, value, A3M, holdout, or shuffle violation.
+        ValueError: If ``prefetch < 0``.
     """
-    shards = sorted(msa_dir.glob("shard-*.parquet"))
-    if not shards:
-        raise AssertionError(f"No shard-*.parquet files found in {msa_dir}")
+    if prefetch < 0:
+        raise ValueError(f"prefetch must be >= 0, got {prefetch}")
+
+    use_s3 = is_s3_uri(msa_dir)
+    shard_uris: list[str] = []
+    local_shards: list[Path] = []
+    if use_s3:
+        try:
+            shard_uris = list_s3_parquet_uris(
+                str(msa_dir),
+                endpoint_url=endpoint_url,
+                pattern="shard-*.parquet",
+                s5cmd_bin=s5cmd_bin,
+            )
+        except FileNotFoundError as exc:
+            if exc.errno is None:
+                raise AssertionError(f"No shard-*.parquet files found in {msa_dir}") from exc
+            raise
+        num_shards = len(shard_uris)
+    else:
+        local_shards = sorted(Path(msa_dir).glob("shard-*.parquet"))
+        if not local_shards:
+            raise AssertionError(f"No shard-*.parquet files found in {msa_dir}")
+        num_shards = len(local_shards)
 
     total_rows = 0
     id_chunks: list[np.ndarray] = []
@@ -214,7 +253,7 @@ def verify_layer1(
         "unflagged": 0,
     }
 
-    spot_shard_limit = min(len(shards), max(0, deep_check_shards))
+    spot_shard_limit = min(num_shards, max(0, deep_check_shards))
     per_shard_budget = (
         max(1, math.ceil(deep_check_rows / spot_shard_limit))
         if (spot_shard_limit > 0 and deep_check_rows > 0)
@@ -238,128 +277,184 @@ def verify_layer1(
         "holdout_flags",
     ]
 
-    for shard_idx, shard_path in enumerate(shards):
-        pf = pq.ParquetFile(shard_path)
-        if not pf.schema_arrow.equals(MSA_SCHEMA):
-            raise AssertionError(
-                f"Schema mismatch in {shard_path}: got {pf.schema_arrow}, expected {MSA_SCHEMA}"
+    cache_root: Path | None = None
+    if use_s3:
+        if tmp_dir is not None:
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+        cache_root = Path(tempfile.mkdtemp(prefix="evo_verify_l1_s3_", dir=tmp_dir))
+
+    try:
+        shard_stream: Iterator[Path]
+        if use_s3:
+            assert cache_root is not None
+            prefetched = iter_prefetched_s3_files(
+                shard_uris,
+                cache_root / "shards",
+                endpoint_url=endpoint_url,
+                prefetch=prefetch,
+                s5cmd_bin=s5cmd_bin,
             )
-        if pf.metadata.num_rows == 0:
-            continue
 
-        # Check null counts across all columns via row-group metadata / streaming.
-        for batch in pf.iter_batches(batch_size=50_000, columns=light_cols):
-            for col_name, col_arr in zip(light_cols, batch.columns, strict=True):
-                if col_arr.null_count > 0:
-                    raise AssertionError(f"Null values found in column {col_name} of {shard_path}")
+            def _s3_paths() -> Iterator[Path]:
+                with closing_iterator(prefetched):
+                    for _name, local_path in prefetched:
+                        yield local_path
 
-            n_batch = batch.num_rows
-            total_rows += n_batch
+            shard_stream = _s3_paths()
+        else:
+            shard_stream = iter(local_shards)
 
-            seq_ids = batch.column(0).to_pylist()
-            _assert_non_empty_strings(batch.column(0), "sequence_id", shard_path)
-            id_chunks.append(_hash_strings_128(seq_ids))
-
-            lengths = _assert_valid_sequences(batch.column(1), f"Layer 1 ({shard_path.name})")
-            len_autocorr.update(lengths)
-
-            depths = batch.column(2).to_numpy(zero_copy_only=False)
-            if np.any(depths < 1):
-                raise AssertionError(f"msa_depth < 1 found in {shard_path}")
-
-            neff = batch.column(3).to_numpy(zero_copy_only=False)
-            if not np.all(np.isfinite(neff) & (neff >= 1.0)):
-                raise AssertionError(f"neff < 1.0 or non-finite found in {shard_path}")
-
-            neff_sqrt_l = batch.column(4).to_numpy(zero_copy_only=False)
-            if not np.all(np.isfinite(neff_sqrt_l) & (neff_sqrt_l > 0.0)):
-                raise AssertionError(f"Invalid neff_sqrt_l found in {shard_path}")
-
-            _assert_non_empty_strings(batch.column(8), "c30_cluster_id", shard_path)
-
-            flags = batch.column(9).to_numpy(zero_copy_only=False)
-            bit_counts["bit0_trrosetta"] += int(np.count_nonzero(flags & BIT_TRROSETTA))
-            bit_counts["bit1_structure"] += int(np.count_nonzero(flags & BIT_STRUCTURE))
-            bit_counts["bit2_uniref_eval"] += int(np.count_nonzero(flags & BIT_UNIREF_EVAL))
-            bit_counts["bit3_evo_valtest"] += int(np.count_nonzero(flags & BIT_EVO_VALTEST))
-            bit_counts["unflagged"] += int(np.count_nonzero(flags == 0))
-
-        # Verify msa_a3m has zero nulls across the whole shard using Parquet metadata if available,
-        # falling back to column scan when statistics are absent.
-        a3m_col_idx = MSA_SCHEMA.get_field_index("msa_a3m")
-        rg_has_nulls = False
-        stats_missing = False
-        for rg_idx in range(pf.metadata.num_row_groups):
-            col_meta = pf.metadata.row_group(rg_idx).column(a3m_col_idx)
-            if not col_meta.is_stats_set or col_meta.statistics is None:
-                stats_missing = True
-                break
-            if col_meta.statistics.null_count > 0:
-                rg_has_nulls = True
-                break
-        if rg_has_nulls:
-            raise AssertionError(f"Null values found in msa_a3m of {shard_path}")
-        if stats_missing:
-            for batch in pf.iter_batches(batch_size=10_000, columns=["msa_a3m"]):
-                if batch.column(0).null_count > 0:
-                    raise AssertionError(f"Null values found in msa_a3m of {shard_path}")
-
-        if shard_idx < spot_shard_limit and deep_checked_rows < deep_check_rows:
-            take_shard = min(per_shard_budget, deep_check_rows - deep_checked_rows)
-            shard_checked = 0
-            for batch in pf.iter_batches(
-                batch_size=min(1000, take_shard),
-                columns=["sequence_id", "sequence", "msa_a3m", "msa_depth"],
-            ):
-                sids = batch.column(0).to_pylist()
-                seqs = batch.column(1).to_pylist()
-                a3ms = batch.column(2).to_pylist()
-                dvals = batch.column(3).to_pylist()
-                for sid, seq, a3m_text, depth in zip(sids, seqs, a3ms, dvals, strict=True):
-                    if a3m_text is None:
-                        raise AssertionError(f"Null msa_a3m in {shard_path}")
-                    records = parse_a3m_text(a3m_text)
-                    if not records:
-                        raise AssertionError(f"Empty parsed A3M for {sid} in {shard_path}")
-                    rec0_id, rec0_seq = records[0]
-                    if rec0_id != sid or rec0_seq != seq:
+        with closing_iterator(shard_stream):
+            for shard_idx, shard_path in enumerate(shard_stream):
+                pf = pq.ParquetFile(shard_path)
+                try:
+                    if not pf.schema_arrow.equals(MSA_SCHEMA):
                         raise AssertionError(
-                            f"Record 0 mismatch for {sid} in {shard_path}: got header {rec0_id!r}"
+                            f"Schema mismatch in {shard_path}: "
+                            f"got {pf.schema_arrow}, expected {MSA_SCHEMA}"
                         )
-                    if int(depth) > 1:
-                        multi_seq_checked += 1
-                        has_ins = False
-                        has_near_clone = False
-                        q_len = len(seq)
-                        for _, hseq in records[1:]:
-                            if not has_ins and any(ch.islower() for ch in hseq):
-                                has_ins = True
-                            if not has_near_clone and q_len > 0:
-                                match_cols = "".join(ch for ch in hseq if not ch.islower())
-                                if len(match_cols) == q_len:
-                                    ident = (
-                                        sum(
-                                            1
-                                            for qa, ha in zip(seq, match_cols, strict=True)
-                                            if qa == ha
-                                        )
-                                        / q_len
-                                    )
-                                    if 0.95 <= ident <= 0.99:
-                                        has_near_clone = True
-                            if has_ins and has_near_clone:
-                                break
-                        if has_ins:
-                            multi_seq_with_insertions += 1
-                        if has_near_clone:
-                            multi_seq_with_near_clones += 1
+                    if pf.metadata.num_rows == 0:
+                        continue
 
-                    deep_checked_rows += 1
-                    shard_checked += 1
-                    if shard_checked >= take_shard or deep_checked_rows >= deep_check_rows:
-                        break
-                if shard_checked >= take_shard or deep_checked_rows >= deep_check_rows:
-                    break
+                    # Check null counts across all columns via row-group metadata / streaming.
+                    for batch in pf.iter_batches(batch_size=50_000, columns=light_cols):
+                        for col_name, col_arr in zip(light_cols, batch.columns, strict=True):
+                            if col_arr.null_count > 0:
+                                raise AssertionError(
+                                    f"Null values found in column {col_name} of {shard_path}"
+                                )
+
+                        n_batch = batch.num_rows
+                        total_rows += n_batch
+
+                        seq_ids = batch.column(0).to_pylist()
+                        _assert_non_empty_strings(batch.column(0), "sequence_id", shard_path)
+                        id_chunks.append(_hash_strings_128(seq_ids))
+
+                        lengths = _assert_valid_sequences(
+                            batch.column(1), f"Layer 1 ({shard_path.name})"
+                        )
+                        len_autocorr.update(lengths)
+
+                        depths = batch.column(2).to_numpy(zero_copy_only=False)
+                        if np.any(depths < 1):
+                            raise AssertionError(f"msa_depth < 1 found in {shard_path}")
+
+                        neff = batch.column(3).to_numpy(zero_copy_only=False)
+                        if not np.all(np.isfinite(neff) & (neff >= 1.0)):
+                            raise AssertionError(f"neff < 1.0 or non-finite found in {shard_path}")
+
+                        neff_sqrt_l = batch.column(4).to_numpy(zero_copy_only=False)
+                        if not np.all(np.isfinite(neff_sqrt_l) & (neff_sqrt_l > 0.0)):
+                            raise AssertionError(f"Invalid neff_sqrt_l found in {shard_path}")
+
+                        _assert_non_empty_strings(batch.column(8), "c30_cluster_id", shard_path)
+
+                        flags = batch.column(9).to_numpy(zero_copy_only=False)
+                        bit_counts["bit0_trrosetta"] += int(np.count_nonzero(flags & BIT_TRROSETTA))
+                        bit_counts["bit1_structure"] += int(np.count_nonzero(flags & BIT_STRUCTURE))
+                        bit_counts["bit2_uniref_eval"] += int(
+                            np.count_nonzero(flags & BIT_UNIREF_EVAL)
+                        )
+                        bit_counts["bit3_evo_valtest"] += int(
+                            np.count_nonzero(flags & BIT_EVO_VALTEST)
+                        )
+                        bit_counts["unflagged"] += int(np.count_nonzero(flags == 0))
+
+                    # Verify msa_a3m has zero nulls across the whole shard using Parquet metadata
+                    # if available, falling back to column scan when statistics are absent.
+                    a3m_col_idx = MSA_SCHEMA.get_field_index("msa_a3m")
+                    rg_has_nulls = False
+                    stats_missing = False
+                    for rg_idx in range(pf.metadata.num_row_groups):
+                        col_meta = pf.metadata.row_group(rg_idx).column(a3m_col_idx)
+                        if not col_meta.is_stats_set or col_meta.statistics is None:
+                            stats_missing = True
+                            break
+                        if col_meta.statistics.null_count > 0:
+                            rg_has_nulls = True
+                            break
+                    if rg_has_nulls:
+                        raise AssertionError(f"Null values found in msa_a3m of {shard_path}")
+                    if stats_missing:
+                        for batch in pf.iter_batches(batch_size=10_000, columns=["msa_a3m"]):
+                            if batch.column(0).null_count > 0:
+                                raise AssertionError(
+                                    f"Null values found in msa_a3m of {shard_path}"
+                                )
+
+                    if shard_idx < spot_shard_limit and deep_checked_rows < deep_check_rows:
+                        take_shard = min(per_shard_budget, deep_check_rows - deep_checked_rows)
+                        shard_checked = 0
+                        for batch in pf.iter_batches(
+                            batch_size=min(1000, take_shard),
+                            columns=["sequence_id", "sequence", "msa_a3m", "msa_depth"],
+                        ):
+                            sids = batch.column(0).to_pylist()
+                            seqs = batch.column(1).to_pylist()
+                            a3ms = batch.column(2).to_pylist()
+                            dvals = batch.column(3).to_pylist()
+                            for sid, seq, a3m_text, depth in zip(
+                                sids, seqs, a3ms, dvals, strict=True
+                            ):
+                                if a3m_text is None:
+                                    raise AssertionError(f"Null msa_a3m in {shard_path}")
+                                records = parse_a3m_text(a3m_text)
+                                if not records:
+                                    raise AssertionError(
+                                        f"Empty parsed A3M for {sid} in {shard_path}"
+                                    )
+                                rec0_id, rec0_seq = records[0]
+                                if rec0_id != sid or rec0_seq != seq:
+                                    raise AssertionError(
+                                        f"Record 0 mismatch for {sid} in {shard_path}: "
+                                        f"got header {rec0_id!r}"
+                                    )
+                                if int(depth) > 1:
+                                    multi_seq_checked += 1
+                                    has_ins = False
+                                    has_near_clone = False
+                                    q_len = len(seq)
+                                    for _, hseq in records[1:]:
+                                        if not has_ins and any(ch.islower() for ch in hseq):
+                                            has_ins = True
+                                        if not has_near_clone and q_len > 0:
+                                            match_cols = "".join(
+                                                ch for ch in hseq if not ch.islower()
+                                            )
+                                            if len(match_cols) == q_len:
+                                                ident = (
+                                                    sum(
+                                                        1
+                                                        for qa, ha in zip(
+                                                            seq, match_cols, strict=True
+                                                        )
+                                                        if qa == ha
+                                                    )
+                                                    / q_len
+                                                )
+                                                if 0.95 <= ident <= 0.99:
+                                                    has_near_clone = True
+                                        if has_ins and has_near_clone:
+                                            break
+                                    if has_ins:
+                                        multi_seq_with_insertions += 1
+                                    if has_near_clone:
+                                        multi_seq_with_near_clones += 1
+
+                                deep_checked_rows += 1
+                                shard_checked += 1
+                                if shard_checked >= take_shard or (
+                                    deep_checked_rows >= deep_check_rows
+                                ):
+                                    break
+                            if shard_checked >= take_shard or deep_checked_rows >= deep_check_rows:
+                                break
+                finally:
+                    del pf
+    finally:
+        if cache_root is not None:
+            shutil.rmtree(cache_root, ignore_errors=True)
 
     if total_rows == 0:
         raise AssertionError(f"Layer 1 shards in {msa_dir} contain 0 total rows")
@@ -410,7 +505,7 @@ def verify_layer1(
     return {
         "layer": "msa",
         "msa_dir": str(msa_dir),
-        "num_shards": len(shards),
+        "num_shards": num_shards,
         "total_rows": total_rows,
         "global_duplicates": 0,
         "holdout_counts": bit_counts,
@@ -765,13 +860,16 @@ def render_hf_dataset_card(layer: str, summary: Mapping[str, Any]) -> str:
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="§9 Layer 1/2 verification and HF card generator.")
     parser.add_argument("--layer", type=int, choices=(1, 2), required=True)
-    parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--data-dir", type=str, required=True)
     parser.add_argument("--source", type=str, default=None)
     parser.add_argument("--exclude-pairs-dir", type=Path, action="append", default=[])
     parser.add_argument("--deep-check-shards", type=int, default=20)
     parser.add_argument("--deep-check-rows", type=int, default=None)
     parser.add_argument("--no-require-all-bits", action="store_true")
     parser.add_argument("--require-near-clones", action="store_true")
+    parser.add_argument("--s3-endpoint", type=str, default=None)
+    parser.add_argument("--s3-prefetch", type=int, default=1)
+    parser.add_argument("--tmp-dir", type=Path, default=None)
     parser.add_argument("--summary-out", type=Path, default=None)
     parser.add_argument("--card-out", type=Path, default=None)
     return parser
@@ -782,22 +880,33 @@ def main(argv: list[str] | None = None) -> None:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
+    if args.s3_prefetch < 0:
+        raise ValueError(f"--s3-prefetch must be >= 0, got {args.s3_prefetch}")
+
     if args.layer == 1:
         deep_rows = 500 if args.deep_check_rows is None else args.deep_check_rows
+        data_target: Path | str = args.data_dir if is_s3_uri(args.data_dir) else Path(args.data_dir)
         summary = verify_layer1(
-            args.data_dir,
+            data_target,
             deep_check_shards=args.deep_check_shards,
             deep_check_rows=deep_rows,
             require_all_bits=not args.no_require_all_bits,
             require_near_clones=args.require_near_clones,
+            endpoint_url=args.s3_endpoint,
+            prefetch=args.s3_prefetch,
+            tmp_dir=args.tmp_dir,
         )
         card = render_hf_dataset_card("msa", summary)
     else:
+        if is_s3_uri(args.data_dir):
+            raise ValueError(
+                f"--layer 2 does not support S3 --data-dir URIs; got {args.data_dir!r}"
+            )
         if not args.source:
             parser.error("--layer 2 requires --source")
         deep_rows = 10_000 if args.deep_check_rows is None else args.deep_check_rows
         summary = verify_layer2(
-            args.data_dir,
+            Path(args.data_dir),
             source=args.source,
             deep_check_rows=deep_rows,
             exclude_pair_ids_dirs=args.exclude_pairs_dir,
