@@ -252,9 +252,11 @@ def resolve_symmetric_atoms(
                     continue
                 active_n: list[Tensor] = []
                 for perms in entries:
-                    if perms.shape[0] <= 1 or not bool(m[n, perms].all()):
+                    if perms.shape[0] <= 1:
                         continue
                     csr_swappable[n, perms.reshape(-1)] = True
+                    if not bool(m[n, perms].all()):
+                        continue
                     active_n.append(perms)
                 if active_n:
                     csr_active.append((n, active_n))

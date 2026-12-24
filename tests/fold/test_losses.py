@@ -693,6 +693,49 @@ def test_resolve_symmetric_atoms_ligand_csr_automorphism_invariance() -> None:
     )
     assert torch.equal(out_partial, partial_target)
 
+    # A partially-resolved CSR group is still excluded from anchor_m so it cannot tilt alignment
+    # of another resolved symmetric group (matching 5-AA swappable semantics).
+    tilt_target = torch.tensor(
+        [
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 5.0, 0.0],
+                [0.0, 6.0, 0.0],
+                [1.0, 5.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [2.0, -1.0, 0.0],
+                [2.0, 1.0, 0.0],
+            ]
+        ],
+        dtype=torch.float32,
+    )
+    tilt_mask = torch.ones(1, 11, dtype=torch.bool)
+    tilt_mask[0, 6] = False
+    tilt_pred = tilt_target.clone()
+    tilt_pred[0, 3] = torch.tensor([0.0, -10.0, 0.0])
+    tilt_pred[0, 4] = torch.tensor([0.0, -11.0, 0.0])
+    tilt_pred[0, 5] = torch.tensor([1.0, -10.0, 0.0])
+    tilt_groups = torch.tensor(
+        [3, 4, 5, 6, 4, 3, 6, 5, 7, 8, 9, 10, 8, 7, 10, 9], dtype=torch.int32
+    )
+    tilt_offsets = torch.tensor([0, 4, 2, 8, 4, 2], dtype=torch.int32)
+    out_tilt = resolve_symmetric_atoms(
+        tilt_pred,
+        tilt_target,
+        tilt_mask,
+        torch.zeros(1, 3, dtype=torch.long),
+        torch.ones(1, 3, dtype=torch.bool),
+        torch.tensor([[0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]], dtype=torch.long),
+        torch.ones(1, 11, dtype=torch.bool),
+        sym_groups=[(tilt_groups, tilt_offsets)],
+    )
+    assert torch.equal(out_tilt[0, 3:7], tilt_target[0, 3:7])
+    assert torch.equal(out_tilt[0, 7:11], tilt_target[0, 7:11])
+
     # Standalone symmetric ligand (0 anchors -> fallback alignment on m stays well-conditioned).
     lig_target = target[:, 5:]
     lig_permuted = permuted[:, 5:]
