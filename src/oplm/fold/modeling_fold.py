@@ -54,7 +54,6 @@ from oplm.fold.diffusion import (
     mask_unresolved_coords,
 )
 from oplm.fold.esmc import parse_esmc_name
-from oplm.fold.ffn import make_fold_norm
 from oplm.fold.lm_shim import (
     LanguageModelShim,
     frozen_lm_hidden_states,
@@ -259,7 +258,6 @@ _FROZEN_TRUNK_SUBMODULES = (
     "folding_trunk",
     "parcae",
     "s_init_proj",
-    "distogram_norm",
     "distogram_head",
     "structure_head",
 )
@@ -288,9 +286,6 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             nn.Linear(config.single_inputs_width, config.single_width, bias=False)
             if config.trunk_block_type == "pairformer"
             else None
-        )
-        self.distogram_norm = make_fold_norm(
-            config.pair_width, norm_type=config.norm_type, eps=config.layer_norm_eps
         )
         self.distogram_head = nn.Linear(config.pair_width, config.distogram_bins, bias=True)
         self.distogram_head._is_output_head = True  # ty: ignore[unresolved-attribute]  # read by optim
@@ -561,9 +556,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 z = z.float()
                 # accelerate's outer autocast would otherwise make logits bf16 (spec §5.4: fp32)
                 with fp32_autocast_off(self.device):
-                    distogram_logits: Tensor | None = symmetrized_distogram(
-                        self.distogram_head, self.distogram_norm(z)
-                    )
+                    distogram_logits: Tensor | None = symmetrized_distogram(self.distogram_head, z)
             else:
                 distogram_logits = None
         if targets is not None:
@@ -786,19 +779,12 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 sigma_mean = sigma.mean().item()
             if run_conf:
                 assert self.confidence_head is not None
-                # Confidence: a no-grad rollout, then the head on detached trunk outputs.
+                # Confidence: a no-grad rollout using eval EDR passes (not the training draw),
+                # then the head on detached trunk outputs.
                 with torch.no_grad():
-                    if edr_passes is None:
-                        rollout = self.structure_head.sample(
-                            base, num_steps=s.confidence_rollout_steps, generator=generator
-                        )
-                    else:
-                        rollout = self.structure_head.sample(
-                            base,
-                            num_steps=s.confidence_rollout_steps,
-                            edr_passes=edr_passes,
-                            generator=generator,
-                        )
+                    rollout = self.structure_head.sample(
+                        base, num_steps=s.confidence_rollout_steps, generator=generator
+                    )
                 conf = self.confidence_head(
                     s_inputs=emb.s_inputs.detach(),
                     z=z.detach(),

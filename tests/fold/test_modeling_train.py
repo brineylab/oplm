@@ -327,7 +327,18 @@ def test_edr_noise_sorting_uses_single_pass_for_low_sigma_microbatches(
         train_noise_log_std=2.0,
     )
     orig_denoise = model.structure_head.denoise
+    orig_randn = torch.randn
     seen: list[tuple[torch.Tensor, int | None]] = []
+
+    def fixed_randn(*size: Any, **kwargs: Any) -> torch.Tensor:
+        if len(size) == 1 and size[0] == 8:
+            # Interleaved low (<0) and high (>0) draws per example before EDR sorting.
+            return torch.tensor(
+                [-1.0, 1.0, -0.5, 0.8, 1.2, -1.5, 0.9, -0.2],
+                device=kwargs.get("device"),
+                dtype=kwargs.get("dtype"),
+            )
+        return orig_randn(*size, **kwargs)
 
     def spy_denoise(
         x_noisy: torch.Tensor, t_hat: torch.Tensor, inp: Any, *, edr_passes: int | None = None
@@ -335,6 +346,7 @@ def test_edr_noise_sorting_uses_single_pass_for_low_sigma_microbatches(
         seen.append((t_hat.detach().clone(), edr_passes))
         return orig_denoise(x_noisy, t_hat, inp, edr_passes=edr_passes)
 
+    monkeypatch.setattr(torch, "randn", fixed_randn)
     monkeypatch.setattr(model.structure_head, "denoise", spy_denoise)
     torch.manual_seed(42)
     out = model(
@@ -357,6 +369,49 @@ def test_edr_noise_sorting_uses_single_pass_for_low_sigma_microbatches(
     for t_chunk, passes in seen:
         expected = 1 if bool((t_chunk < 16.0).all()) else 3
         assert passes == expected
+    assert {passes for _, passes in seen} == {1, 3}
+
+
+def test_confidence_rollout_uses_eval_edr_passes_not_training_draw(
+    batch: FoldBatch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = _model(
+        edr_enabled=True,
+        edr_sigma_threshold=16.0,
+        edr_eval_passes=2,
+        train_noise_log_mean=2.0,
+        train_noise_log_std=0.01,
+    )
+    orig_sample = model.structure_head.sample
+    orig_denoise = model.structure_head.denoise
+    sample_edr_args: list[int | None] = []
+    denoise_edr_args: list[tuple[bool, int | None]] = []
+
+    def spy_sample(*args: Any, **kwargs: Any) -> torch.Tensor:
+        sample_edr_args.append(kwargs.get("edr_passes"))
+        return orig_sample(*args, **kwargs)
+
+    def spy_denoise(
+        x_noisy: torch.Tensor, t_hat: torch.Tensor, inp: Any, *, edr_passes: int | None = None
+    ) -> torch.Tensor:
+        denoise_edr_args.append((torch.is_grad_enabled(), edr_passes))
+        return orig_denoise(x_noisy, t_hat, inp, edr_passes=edr_passes)
+
+    monkeypatch.setattr(model.structure_head, "sample", spy_sample)
+    monkeypatch.setattr(model.structure_head, "denoise", spy_denoise)
+    out = model(
+        batch.features,
+        targets=batch.targets,
+        train=TrainSettings(diffusion_samples=2, confidence_rollout_steps=2),
+        edr_passes=5,
+        num_loops=1,
+    )
+    assert torch.isfinite(out.loss)
+    assert sample_edr_args == [None]
+    grad_passes = [p for grad_on, p in denoise_edr_args if grad_on]
+    rollout_passes = [p for grad_on, p in denoise_edr_args if not grad_on]
+    assert grad_passes == [5]
+    assert rollout_passes and all(p is None for p in rollout_passes)
 
 
 def test_no_lm_forward_train_and_eval(parsed: Callable[[str], MolecularComplex]) -> None:

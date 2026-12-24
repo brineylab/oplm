@@ -500,25 +500,26 @@ class StructureHead(nn.Module):
             raise ValueError("Pairformer StructureHead requires s_trunk.")
         in_head_dim = cfg.resolved_input_atom_width // cfg.resolved_input_atom_heads
         diff_head_dim = cfg.resolved_diffusion_atom_width // cfg.diffusion_atom_heads
-        if diff_head_dim != in_head_dim:
-            if ref_pos is None or ref_space_uid is None:
-                raise ValueError(
-                    "ref_pos and ref_space_uid are required when diffusion atom head_dim "
-                    f"({diff_head_dim}) differs from input atom head_dim ({in_head_dim})."
-                )
-            diff_rope = build_3d_rope(
-                ref_pos,
-                ref_space_uid,
-                head_dim=diff_head_dim,
-                spatial_pairs_per_axis=cfg.spatial_rope_pairs_per_axis,
-                uid_pairs=cfg.uid_rope_pairs,
-                spatial_base=cfg.spatial_rope_base,
-                uid_base=cfg.uid_rope_base,
-                atom_attn_dtype=cfg.atom_attn_dtype,
+        if diff_head_dim != in_head_dim and (ref_pos is None or ref_space_uid is None):
+            raise ValueError(
+                "ref_pos and ref_space_uid are required when diffusion atom head_dim "
+                f"({diff_head_dim}) differs from input atom head_dim ({in_head_dim})."
             )
-        else:
-            diff_rope = rope
         with fp32_autocast_off(s_inputs.device):
+            if diff_head_dim != in_head_dim:
+                assert ref_pos is not None and ref_space_uid is not None
+                diff_rope = build_3d_rope(
+                    ref_pos,
+                    ref_space_uid,
+                    head_dim=diff_head_dim,
+                    spatial_pairs_per_axis=cfg.spatial_rope_pairs_per_axis,
+                    uid_pairs=cfg.uid_rope_pairs,
+                    spatial_base=cfg.spatial_rope_base,
+                    uid_base=cfg.uid_rope_base,
+                    atom_attn_dtype=cfg.atom_attn_dtype,
+                )
+            else:
+                diff_rope = rope
             z_cond = self.conditioning.pair(z_trunk, relpos)
             pair_biases = self.token_transformer.project_pair_biases(z_cond)
             del z_cond
