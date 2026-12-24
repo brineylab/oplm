@@ -24,14 +24,14 @@ def conformers() -> ReferenceConformers:
 
 
 @pytest.fixture(scope="session")
-def parsed(conformers: ReferenceConformers) -> Callable[[str], MolecularComplex]:
+def parsed() -> Callable[[str], MolecularComplex]:
     """``parsed("1crn")`` -> the real wwPDB fixture complex (cached per session)."""
     rows = {str(r["id"]): r for r in pq.read_table(STRUCTURES_PARQUET).to_pylist()}
     cache: dict[str, MolecularComplex] = {}
 
     def _parsed(entry_id: str) -> MolecularComplex:
         if entry_id not in cache:
-            cache[entry_id] = row_to_complex(rows[entry_id], conformers=conformers)
+            cache[entry_id] = row_to_complex(rows[entry_id])
         return cache[entry_id]
 
     return _parsed
