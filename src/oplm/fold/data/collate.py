@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from oplm.fold.data.featurize import FoldExample
+    from oplm.fold.permutation import HomomerReference
 
 __all__ = ["FoldBatch", "atom_budget", "collate_examples", "collate_rows"]
 
@@ -38,6 +39,7 @@ _TOKEN_FIELDS = (
     "res_type",
     "mol_type",
     "token_mask",
+    "center_atom_idx",
     "distogram_atom_idx",
     "lm_rows",
     "lm_positions",
@@ -182,6 +184,15 @@ def collate_examples(
         lm_attention_mask=torch.cat(lm_mask, dim=0),
         chain_ids=chain_ids,
     )
+    sym_groups: list[tuple[Tensor, Tensor] | None] = []
+    homomer_refs: list[HomomerReference | None] = []
+    for ex in examples:
+        ex_batch = int(ex.targets.is_distillation.shape[0])
+        sym_groups.extend(ex.targets.sym_groups if ex.targets.sym_groups else [None] * ex_batch)
+        homomer_refs.extend(
+            ex.targets.homomer_refs if ex.targets.homomer_refs else [None] * ex_batch
+        )
+
     targets = FoldTargets(
         coords=torch.cat([_pad(ex.targets.coords, 1, A) for ex in examples], dim=0),
         resolved=torch.cat([_pad(ex.targets.resolved, 1, A) for ex in examples], dim=0),
@@ -193,6 +204,8 @@ def collate_examples(
             for name in _ATOM_BOND_FIELDS
         },
         is_distillation=torch.cat([ex.targets.is_distillation for ex in examples], dim=0),
+        sym_groups=sym_groups,
+        homomer_refs=homomer_refs,
     )
     return FoldBatch(ids=[ex.id for ex in examples], features=features, targets=targets)
 
