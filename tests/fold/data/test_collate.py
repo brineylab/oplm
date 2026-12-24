@@ -278,3 +278,28 @@ def test_collate_preserves_sym_groups_homomer_refs_and_center_atom_idx(
         ref0 = pinned.targets.homomer_refs[0]
         assert sym0 is not None and sym0[0].is_pinned() and sym0[1].is_pinned()
         assert ref0 is not None and ref0.chains[0].copy_coords.is_pinned()
+
+
+def test_collate_rejects_mismatched_sym_groups_or_homomer_refs_length(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    import dataclasses
+
+    from oplm.fold.data.featurize import FoldExample
+
+    ex = featurize_complex(parsed("1l2y"))
+    bad_sym = FoldExample(
+        id=ex.id,
+        features=ex.features,
+        targets=dataclasses.replace(ex.targets, sym_groups=[None, None]),
+    )
+    with pytest.raises(ValueError, match="sym_groups"):
+        collate_examples([bad_sym], crop_size=32)
+
+    bad_ref = FoldExample(
+        id=ex.id,
+        features=ex.features,
+        targets=dataclasses.replace(ex.targets, homomer_refs=[None, None]),
+    )
+    with pytest.raises(ValueError, match="homomer_refs"):
+        collate_examples([bad_ref], crop_size=32)

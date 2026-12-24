@@ -188,6 +188,16 @@ def collate_examples(
     homomer_refs: list[HomomerReference | None] = []
     for ex in examples:
         ex_batch = int(ex.targets.is_distillation.shape[0])
+        if ex.targets.sym_groups and len(ex.targets.sym_groups) != ex_batch:
+            raise ValueError(
+                f"{ex.id}: sym_groups length ({len(ex.targets.sym_groups)}) must match "
+                f"batch size ({ex_batch})"
+            )
+        if ex.targets.homomer_refs and len(ex.targets.homomer_refs) != ex_batch:
+            raise ValueError(
+                f"{ex.id}: homomer_refs length ({len(ex.targets.homomer_refs)}) must match "
+                f"batch size ({ex_batch})"
+            )
         sym_groups.extend(ex.targets.sym_groups if ex.targets.sym_groups else [None] * ex_batch)
         homomer_refs.extend(
             ex.targets.homomer_refs if ex.targets.homomer_refs else [None] * ex_batch

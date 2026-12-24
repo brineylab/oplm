@@ -967,6 +967,29 @@ def test_bond_loss_exact_mse_and_empty_edges_connected_zero() -> None:
     assert pred_zero_a.grad is not None and pred_zero_a.grad.shape == (2, 0, 3)
 
 
+def test_bond_loss_ignores_nonfinite_coords_on_masked_edges() -> None:
+    target = torch.tensor(
+        [[[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [float("nan"), float("inf"), 0.0]]],
+        dtype=torch.float32,
+    )
+    pred = torch.tensor(
+        [[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [float("inf"), float("nan"), 0.0]]],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    resolved = torch.tensor([[True, True, False]])
+    src = torch.tensor([[0, 0, 0]], dtype=torch.long)
+    dst = torch.tensor([[1, 2, 2]], dtype=torch.long)
+    bond_mask = torch.tensor([[True, True, False]])
+
+    loss = bond_loss(pred, target, resolved, src, dst, bond_mask)
+    assert torch.isfinite(loss).all()
+    torch.testing.assert_close(loss, torch.tensor([0.25]), atol=1e-5, rtol=1e-5)
+    loss.sum().backward()
+    assert pred.grad is not None and torch.isfinite(pred.grad).all()
+    assert torch.equal(pred.grad[0, 2], torch.zeros(3))
+
+
 def test_loss_weights_v1_defaults() -> None:
     w = LossWeights()
     assert (w.bond, w.interface_mse, w.protein_mse, w.dna_mse, w.rna_mse, w.ligand_mse) == (
@@ -1080,8 +1103,9 @@ def test_modality_atom_weights_and_interface_mse_monomer_fallback() -> None:
     # Invalid tile / cutoff rejected.
     with pytest.raises(ValueError, match="tile"):
         interface_atom_mask(coords, asym_id, a2t, valid, tile=0)
-    with pytest.raises(ValueError, match="cutoff"):
-        interface_atom_mask(coords, asym_id, a2t, valid, cutoff=0.0)
+    for bad_cutoff in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="cutoff"):
+            interface_atom_mask(coords, asym_id, a2t, valid, cutoff=bad_cutoff)
 
     # Broadcast base (B=2, ...) metadata onto N=4 rollout coords.
     coords_n4 = coords.repeat_interleave(2, dim=0)
@@ -1130,8 +1154,9 @@ def test_modality_atom_weights_and_interface_mse_monomer_fallback() -> None:
         interface_weight=2.0,
     )
     torch.testing.assert_close(loss_if_n4, loss_if.detach().repeat_interleave(2))
-    with pytest.raises(ValueError, match="interface_weight"):
-        diffusion_mse(pred_base, coords, weights, interface_weight=-0.5)
+    for bad_weight in (-0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="interface_weight"):
+            diffusion_mse(pred_base, coords, weights, interface_weight=bad_weight)
 
 
 def test_smooth_lddt_and_plddt_use_30A_cutoff_for_nucleic_acids_and_15A_for_protein() -> None:

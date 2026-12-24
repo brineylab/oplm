@@ -175,7 +175,13 @@ def build_homomer_reference(
             by_id_sym: dict[tuple[str, int], int] = {}
             by_id: dict[str, list[int]] = defaultdict(list)
             for k, copy_info in enumerate(copies):
-                by_id_sym[(copy_info.chain_id, copy_info.sym_id)] = k
+                key = (copy_info.chain_id, copy_info.sym_id)
+                if key in by_id_sym:
+                    raise ValueError(
+                        f"duplicate (chain_id={copy_info.chain_id!r}, sym_id={copy_info.sym_id}) "
+                        f"within entity {ent} of full complex {full_complex.id!r}"
+                    )
+                by_id_sym[key] = k
                 by_id[copy_info.chain_id].append(k)
             id_sym_lookup[ent] = by_id_sym
             id_lookup[ent] = by_id
@@ -390,6 +396,9 @@ def align_chain_permutations(
     target_resolved: Tensor,
     target_plddt: Tensor,
     homomer_refs: Sequence[HomomerReference | None] | None,
+    *,
+    is_distillation: Tensor | None = None,
+    min_distillation_plddt: float = 0.0,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Select minimum-MSE physical copy assignments for repeated homomer/ligand entities.
 
@@ -397,6 +406,11 @@ def align_chain_permutations(
     ``homomer_refs`` to ``N = pred.shape[0]`` rows (so sample ``n`` uses base example
     ``b = n // (N // B)``). Short-circuits in O(1) when no entry carries a non-empty
     :class:`HomomerReference`.
+
+    When ``is_distillation`` is provided and true for row ``n``, atoms with
+    ``plddt < min_distillation_plddt`` are excluded from anchor selection, Kabsch alignment,
+    copy-assignment costs, and candidate MSE scoring, while the returned ``(coords, resolved,
+    plddt)`` still carry the winning copy's raw tensors.
 
     When a sample has at least 3 resolved unique (non-repeated) atoms, those atoms anchor a
     single rigid alignment before solving optimal copy assignment per repeated entity. Otherwise
@@ -411,6 +425,16 @@ def align_chain_permutations(
         t_res = _broadcast_tensor(n_rows, target_resolved)
         t_plddt = _broadcast_tensor(n_rows, target_plddt).float()
 
+        if is_distillation is not None and (
+            is_distillation.ndim != 1
+            or is_distillation.shape[0] not in (target_coords.shape[0], n_rows)
+        ):
+            raise ValueError(
+                f"is_distillation must be 1D with length matching target batch size "
+                f"({target_coords.shape[0]}) or pred batch size ({n_rows}); "
+                f"got shape {tuple(is_distillation.shape)}"
+            )
+
         if homomer_refs is None or len(homomer_refs) == 0:
             return t_coords.detach(), t_res.detach(), t_plddt.detach()
 
@@ -424,6 +448,11 @@ def align_chain_permutations(
             return t_coords.detach(), t_res.detach(), t_plddt.detach()
 
         device = pred.device
+        is_distill = (
+            None
+            if is_distillation is None
+            else _broadcast_tensor(n_rows, is_distillation.to(device=device, dtype=torch.bool))
+        )
         out_coords: Tensor | None = None
         out_res: Tensor | None = None
         out_plddt: Tensor | None = None
@@ -450,6 +479,7 @@ def align_chain_permutations(
                     )
 
             pred_n = pred[n].float()
+            use_plddt = is_distill is not None and bool(is_distill[n].item())
             ref_atom_indices = [
                 ch.crop_atom_indices.to(device=device, dtype=torch.long) for ch in ref.chains
             ]
@@ -460,24 +490,31 @@ def align_chain_permutations(
                 ch.copy_resolved.to(device=device, dtype=torch.bool) for ch in ref.chains
             ]
             ref_plddt = [ch.copy_plddt.to(device=device, dtype=torch.float32) for ch in ref.chains]
+            ref_align_resolved = [
+                cr & (cp >= min_distillation_plddt) if use_plddt else cr
+                for cr, cp in zip(ref_resolved, ref_plddt, strict=True)
+            ]
 
             unique_mask = t_res[n].bool().clone()
             for idx in ref_atom_indices:
                 unique_mask[idx] = False
-            unique_count = int(unique_mask.sum().item())
+            unique_align_mask = (
+                unique_mask & (t_plddt[n] >= min_distillation_plddt) if use_plddt else unique_mask
+            )
+            unique_count = int(unique_align_mask.sum().item())
 
             candidates: list[tuple[Tensor, Tensor, Tensor, tuple[int, int] | None]] = []
             if unique_count >= 3:
                 u_w = torch.ones(unique_count, device=device, dtype=torch.float32)
                 rot, src_mean, dst_mean = _rigid_transform(
-                    pred_n[unique_mask], t_coords[n, unique_mask], u_w
+                    pred_n[unique_align_mask], t_coords[n, unique_align_mask], u_w
                 )
                 candidates.append((rot, src_mean, dst_mean, None))
             else:
                 anchor_idx = 0
                 best_key: tuple[int, int, int, int] | None = None
                 for ref_idx, ch in enumerate(ref.chains):
-                    cr = ref_resolved[ref_idx]
+                    cr = ref_align_resolved[ref_idx]
                     max_res = int(cr.sum(dim=1).max().item()) if cr.shape[0] > 0 else 0
                     key = (
                         -(1 if max_res >= 3 else 0),
@@ -490,7 +527,7 @@ def align_chain_permutations(
                         anchor_idx = ref_idx
                 a_src = pred_n[ref_atom_indices[anchor_idx]]
                 a_coords = ref_coords[anchor_idx]
-                a_res = ref_resolved[anchor_idx]
+                a_res = ref_align_resolved[anchor_idx]
                 for k_anchor in range(ref.chains[anchor_idx].num_copies):
                     w_k = a_res[k_anchor].float()
                     if float(w_k.sum().item()) == 0.0:
@@ -511,7 +548,7 @@ def align_chain_permutations(
                 total_res_atoms = 0
 
                 if unique_count > 0:
-                    u_diff = pred_aligned[unique_mask] - t_coords[n, unique_mask]
+                    u_diff = pred_aligned[unique_align_mask] - t_coords[n, unique_align_mask]
                     total_sq_err += float((u_diff * u_diff).sum().item())
                     total_res_atoms += unique_count
 
@@ -525,7 +562,7 @@ def align_chain_permutations(
                         assignment[r_fix] = k_fix
                         rem_rows.remove(r_fix)
                         rem_cols.remove(k_fix)
-                        fix_res = ref_resolved[r_fix][k_fix]
+                        fix_res = ref_align_resolved[r_fix][k_fix]
                         fix_count = int(fix_res.sum().item())
                         if fix_count > 0:
                             f_diff = (
@@ -546,7 +583,7 @@ def align_chain_permutations(
                     for ri, ref_idx in enumerate(rem_rows):
                         p_r = pred_aligned[ref_atom_indices[ref_idx]]
                         c_coords = ref_coords[ref_idx][rem_cols_t]
-                        c_res = ref_resolved[ref_idx][rem_cols_t]
+                        c_res = ref_align_resolved[ref_idx][rem_cols_t]
                         sq = ((p_r[None] - c_coords) ** 2).sum(dim=-1)
                         masked_sq_sum = (sq * c_res.float()).sum(dim=-1)
                         counts = c_res.sum(dim=-1)

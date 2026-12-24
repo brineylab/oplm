@@ -132,7 +132,7 @@ def test_two_rank_stage1_muon_edr_and_frozen_confidence(
 
 
 def _write_all_atom_multimer_shards(root: Path, prot) -> Path:
-    """Write two v2 shards with protein homodimer + RNA + bonded symmetric ligand + glycan + ion."""
+    """Write two v2 shards with protein homodimer + RNA + bonded symmetric ligand + ion."""
     root.mkdir(parents=True, exist_ok=True)
     p_tok = prot.num_tokens
     p_atom = prot.num_atoms

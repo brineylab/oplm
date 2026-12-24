@@ -13,10 +13,10 @@ implicitly:
 - Distogram: representative-atom distances bucketized with ``bins − 1`` boundaries evenly spaced
   on ``[min_dist, max_dist]``; masked mean cross-entropy over pairs whose representative atoms are
   both resolved, ``i ≠ j``.
-- pLDDT target: per-atom lDDT (thresholds 0.5, 1, 2, 4 Å) against the token CENTER atoms (CA for
-  protein; the caller passes ``frame_atom_idx[..., 1]``) within ``cutoff`` in the reference, the
-  atom's own center excluded; ``floor(lddt · bins)`` clamped to the last bin; atoms without a
-  scored neighbour are masked out.
+- pLDDT target: per-atom lDDT (thresholds 0.5, 1, 2, 4 Å) against the token CENTER atoms
+  (``center_atom_idx``: CA for protein, C1' for NA, self atom for atom-tokenized ligands/ions)
+  within ``cutoff`` in the reference, the atom's own center excluded; ``floor(lddt · bins)``
+  clamped to the last bin; atoms without a scored neighbour are masked out.
 - PAE target: token ``j``'s CA expressed in token ``i``'s (N, CA, C) frame, reference minus
   prediction, Euclidean norm; ``floor(d · bins / max_dist)`` clamped. A frame row is valid when its
   three atoms are resolved and non-collinear in the reference (|cos| < 0.9063, bond norms > 0.01 Å)
@@ -31,6 +31,7 @@ Rollout tensors (``pred``, logits) have ``N = B · k`` rows for ``k`` rollouts o
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -158,8 +159,8 @@ def interface_atom_mask(
     """
     if tile < 1:
         raise ValueError(f"tile must be >= 1; got {tile!r}")
-    if cutoff <= 0.0:
-        raise ValueError(f"cutoff must be > 0; got {cutoff!r}")
+    if not math.isfinite(cutoff) or not (cutoff > 0.0):
+        raise ValueError(f"cutoff must be finite and > 0; got {cutoff!r}")
     with fp32_autocast_off(coords.device), torch.no_grad():
         N, A, _ = coords.shape
         out = torch.zeros((N, A), dtype=torch.bool, device=coords.device)
@@ -404,13 +405,15 @@ def bond_loss(
         valid = bm & _gather_atoms(res_bool, safe_src) & _gather_atoms(res_bool, safe_dst)
         p_fp32 = pred.float()
         t_fp32 = t_coords.float()
-        p_src = _gather_atoms(p_fp32, safe_src)
-        p_dst = _gather_atoms(p_fp32, safe_dst)
-        t_src = _gather_atoms(t_fp32, safe_src)
-        t_dst = _gather_atoms(t_fp32, safe_dst)
+        valid_xyz = valid[..., None]
+        p_src = torch.where(valid_xyz, _gather_atoms(p_fp32, safe_src), 0.0)
+        p_dst = torch.where(valid_xyz, _gather_atoms(p_fp32, safe_dst), 0.0)
+        t_src = torch.where(valid_xyz, _gather_atoms(t_fp32, safe_src), 0.0)
+        t_dst = torch.where(valid_xyz, _gather_atoms(t_fp32, safe_dst), 0.0)
         d_pred = torch.sqrt(((p_src - p_dst) ** 2).sum(-1) + 1e-8)
         d_true = torch.sqrt(((t_src - t_dst) ** 2).sum(-1) + 1e-8)
-        return masked_mean((d_pred - d_true) ** 2, valid, (-1,)) + zero_hook
+        sq_err = torch.where(valid, (d_pred - d_true) ** 2, torch.zeros_like(d_pred))
+        return masked_mean(sq_err, valid, (-1,)) + zero_hook
 
 
 def diffusion_mse(
@@ -427,8 +430,8 @@ def diffusion_mse(
     or ``(N, A)`` and adds ``interface_weight * interface_mse`` under the same global alignment
     (contributing exact ``0.0`` where a row has no masked interface weight).
     """
-    if interface_weight < 0.0:
-        raise ValueError(f"interface_weight must be >= 0; got {interface_weight!r}")
+    if not math.isfinite(interface_weight) or not (interface_weight >= 0.0):
+        raise ValueError(f"interface_weight must be finite and >= 0; got {interface_weight!r}")
     with fp32_autocast_off(pred.device):
         w = weights.float()
         aligned = weighted_rigid_align(target.float(), pred.detach().float(), w).detach()
@@ -615,8 +618,9 @@ def plddt_loss(
 ) -> Tensor:
     """Per-rollout pLDDT cross-entropy ``(N,)`` (per-atom lDDT target, ``bins`` from the logits).
 
-    ``rep_atom_idx`` picks the atom each token is scored against: the model passes the token
-    center atom (CA), ``frame_atom_idx[..., 1]``. When ``atom_mol_type`` is given, DNA/RNA row
+    ``rep_atom_idx`` picks the atom each token is scored against: the model passes
+    ``center_atom_idx`` (CA for protein, C1' for NA, self atom for atom-tokenized ligands/ions).
+    When ``atom_mol_type`` is given, DNA/RNA row
     atoms use ``na_cutoff`` (30 Å) and all other atoms use ``cutoff`` (15 Å). Target distances
     run under ``torch.no_grad()`` after compacting each row onto its resolved real atoms and valid
     center atoms.

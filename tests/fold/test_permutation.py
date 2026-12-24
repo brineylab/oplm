@@ -552,3 +552,168 @@ def test_align_chain_permutations_validates_entity_copy_count() -> None:
             ex.targets.plddt,
             [bad_ref],
         )
+
+
+def test_align_chain_permutations_distillation_excludes_low_plddt_tail() -> None:
+    # Each copy has 3 high-pLDDT core atoms (0..2), 1 low-pLDDT tail atom (3), and 1 low-pLDDT
+    # atom (4) whose raw resolved flag differs between copy 0 (True) and copy 1 (False).
+    copy_coords = torch.tensor(
+        [
+            [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            [
+                [4.0, 0.0, 0.0],
+                [6.0, 0.0, 0.0],
+                [4.0, 2.0, 0.0],
+                [4.0, 0.0, 100.0],
+                [4.0, 0.0, 0.0],
+            ],
+        ],
+        dtype=torch.float32,
+    )
+    copy_res = torch.tensor(
+        [[True, True, True, True, True], [True, True, True, True, False]],
+        dtype=torch.bool,
+    )
+    copy_plddt = torch.tensor(
+        [[0.95, 0.95, 0.95, 0.2, 0.15], [0.95, 0.95, 0.95, 0.2, 0.15]],
+        dtype=torch.float32,
+    )
+    c0 = HomomerChainRef(0, 0, 2, torch.tensor([0, 1, 2, 3, 4]), copy_coords, copy_res, copy_plddt)
+    c1 = HomomerChainRef(0, 1, 2, torch.tensor([5, 6, 7, 8, 9]), copy_coords, copy_res, copy_plddt)
+    ref = HomomerReference(chains=[c0, c1])
+
+    target_coords = torch.cat([copy_coords[0], copy_coords[1]], dim=0)[None]
+    target_res = torch.cat([copy_res[0], copy_res[1]], dim=0)[None]
+    target_plddt = torch.cat([copy_plddt[0], copy_plddt[1]], dim=0)[None]
+
+    # Core matches swapped assignment (c0 -> 1, c1 -> 0) within 0.2 Å; low-pLDDT tail is placed
+    # so identity (c0 -> 0, c1 -> 1) has much smaller MSE when tails are included.
+    pred = torch.cat(
+        [
+            torch.tensor(
+                [
+                    [4.0, 0.0, 0.0],
+                    [6.0, 0.0, 0.0],
+                    [4.0, 2.0, 0.0],
+                    [4.0, 0.0, 0.0],
+                    [4.0, 0.0, 0.0],
+                ]
+            ),
+            torch.tensor(
+                [
+                    [0.0, 0.0, 0.2],
+                    [2.0, 0.0, 0.2],
+                    [0.0, 2.0, 0.2],
+                    [0.0, 0.0, 100.0],
+                    [0.0, 0.0, 0.0],
+                ]
+            ),
+        ],
+        dim=0,
+    )[None]
+
+    # Non-distillation includes the low-pLDDT tail and therefore selects identity (0, 1).
+    out_exp_c, _, _ = align_chain_permutations(
+        pred,
+        target_coords,
+        target_res,
+        target_plddt,
+        [ref],
+        is_distillation=torch.tensor([False]),
+        min_distillation_plddt=0.7,
+    )
+    torch.testing.assert_close(out_exp_c[0, :5], copy_coords[0])
+    torch.testing.assert_close(out_exp_c[0, 5:], copy_coords[1])
+
+    # Distillation ignores pLDDT < 0.7 during alignment/scoring, selects swapped (1, 0), and still
+    # returns copy 1's raw resolved (atom 4 False) and raw pLDDT (0.2, 0.15).
+    out_c, out_r, out_p = align_chain_permutations(
+        pred,
+        target_coords,
+        target_res,
+        target_plddt,
+        [ref],
+        is_distillation=torch.tensor([True]),
+        min_distillation_plddt=0.7,
+    )
+    torch.testing.assert_close(out_c[0, :5], copy_coords[1])
+    torch.testing.assert_close(out_c[0, 5:], copy_coords[0])
+    assert torch.equal(out_r[0, :5], copy_res[1])
+    assert torch.equal(out_r[0, 5:], copy_res[0])
+    torch.testing.assert_close(out_p[0, :5], copy_plddt[1])
+    torch.testing.assert_close(out_p[0, 5:], copy_plddt[0])
+
+    # Broadcast (B=1,) -> (N=2,) works for multi-sample pred.
+    out_n2_c, out_n2_r, _ = align_chain_permutations(
+        pred.repeat(2, 1, 1),
+        target_coords,
+        target_res,
+        target_plddt,
+        [ref],
+        is_distillation=torch.tensor([True]),
+        min_distillation_plddt=0.7,
+    )
+    torch.testing.assert_close(out_n2_c[1, :5], copy_coords[1])
+    assert torch.equal(out_n2_r[1, :5], copy_res[1])
+
+    # Unique-atom anchor path excludes low-pLDDT unique atoms from Kabsch alignment.
+    u_coords = torch.tensor(
+        [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 100.0]],
+        dtype=torch.float32,
+    )
+    u_res = torch.ones(4, dtype=torch.bool)
+    u_plddt = torch.tensor([0.95, 0.95, 0.95, 0.2], dtype=torch.float32)
+    lig_coords = torch.tensor(
+        [[[5.0, 0.0, 0.0], [6.0, 0.0, 0.0]], [[15.0, 0.0, 0.0], [16.0, 0.0, 0.0]]],
+        dtype=torch.float32,
+    )
+    lig_res = torch.ones((2, 2), dtype=torch.bool)
+    lig_plddt = torch.full((2, 2), 0.95, dtype=torch.float32)
+    l0 = HomomerChainRef(1, 0, 2, torch.tensor([4, 5]), lig_coords, lig_res, lig_plddt)
+    l1 = HomomerChainRef(1, 1, 2, torch.tensor([6, 7]), lig_coords, lig_res, lig_plddt)
+    u_target = torch.cat([u_coords, lig_coords[0], lig_coords[1]], dim=0)[None]
+    u_target_res = torch.cat([u_res, lig_res[0], lig_res[1]], dim=0)[None]
+    u_target_plddt = torch.cat([u_plddt, lig_plddt[0], lig_plddt[1]], dim=0)[None]
+    u_pred = u_target.clone()
+    # Flip the low-pLDDT unique atom 3 so including it tilts Kabsch; swap the two ligands.
+    u_pred[0, 3] = torch.tensor([0.0, 0.0, -100.0])
+    u_pred[0, 4:6] = lig_coords[1]
+    u_pred[0, 6:8] = lig_coords[0]
+    u_out_c, _, u_out_p = align_chain_permutations(
+        u_pred,
+        u_target,
+        u_target_res,
+        u_target_plddt,
+        [HomomerReference(chains=[l0, l1])],
+        is_distillation=torch.tensor([True]),
+        min_distillation_plddt=0.7,
+    )
+    torch.testing.assert_close(u_out_c[0, 4:6], lig_coords[1])
+    torch.testing.assert_close(u_out_c[0, 6:8], lig_coords[0])
+    torch.testing.assert_close(u_out_p[0, :4], u_plddt)
+
+    # Validation on is_distillation shape/length.
+    for bad_distill in (torch.tensor([[True]]), torch.tensor([True, False])):
+        with pytest.raises(ValueError, match="is_distillation"):
+            align_chain_permutations(
+                pred,
+                target_coords,
+                target_res,
+                target_plddt,
+                [ref],
+                is_distillation=bad_distill,
+            )
+
+
+def test_build_homomer_reference_rejects_duplicate_chain_id_sym_id() -> None:
+    cx = _protein_plus_two_ligands()
+    dup_sym = cx.token_sym_id.copy()
+    dup_sym[cx.token_entity_id == 1] = 0
+    dup_chains = [
+        cx.chains[0],
+        ChainInfo("L", int(MolType.LIGAND), ""),
+        ChainInfo("L", int(MolType.LIGAND), ""),
+    ]
+    dup = dataclasses.replace(cx, token_sym_id=dup_sym, chains=dup_chains)
+    with pytest.raises(ValueError, match="duplicate"):
+        build_homomer_reference(dup, dup)

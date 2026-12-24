@@ -782,7 +782,13 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     x_den = x_den.index_put((index,), pred)
                 if has_homomers:
                     t_perm_coords, t_perm_res, t_perm_plddt = align_chain_permutations(
-                        x_den, t.coords, resolved, t.plddt, t.homomer_refs
+                        x_den,
+                        t.coords,
+                        resolved,
+                        t.plddt,
+                        t.homomer_refs,
+                        is_distillation=t.is_distillation,
+                        min_distillation_plddt=s.min_distillation_plddt,
                     )
                     res_s = (
                         t_perm_res
@@ -869,7 +875,13 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 k_rollout = rollout.shape[0] // B
                 if has_homomers:
                     t_r_coords, t_r_res, t_r_plddt = align_chain_permutations(
-                        rollout, t.coords, resolved, t.plddt, t.homomer_refs
+                        rollout,
+                        t.coords,
+                        resolved,
+                        t.plddt,
+                        t.homomer_refs,
+                        is_distillation=t.is_distillation,
+                        min_distillation_plddt=s.min_distillation_plddt,
                     )
                     t_r_res_valid = t_r_res & f.atom_mask.repeat_interleave(k_rollout, 0)
                     r_coord_mask = t_r_res_valid & (
@@ -966,7 +978,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             "loops": float(loops),
             "sigma_mean": sigma_mean,
         }
-        # chains == B: milestone-2 examples are single-chain, so one example is one chain
+        # chains == B counts complexes/examples in StepResult.samples (existing field name).
         return FoldTrainOutput(loss=loss, metrics=metrics, tokens=int(f.token_mask.sum()), chains=B)
 
 

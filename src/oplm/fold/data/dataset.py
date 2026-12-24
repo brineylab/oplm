@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import pyarrow.parquet as pq
@@ -56,10 +57,25 @@ class StructureDataset(ShardedProteinDataset):
         drop_remainder: bool = False,
         atom_pad_multiple: int = 32,
     ) -> None:
-        if atoms_per_token_budget < 1:
-            raise ValueError(f"atoms_per_token_budget must be >= 1, got {atoms_per_token_budget}")
-        if atom_pad_multiple < 1:
-            raise ValueError(f"atom_pad_multiple must be >= 1, got {atom_pad_multiple}")
+        for name, value in (
+            ("crop_size", crop_size),
+            ("atoms_per_token_budget", atoms_per_token_budget),
+            ("atom_pad_multiple", atom_pad_multiple),
+            ("max_chain_length", max_chain_length),
+        ):
+            if isinstance(value, bool) or value < 1:
+                raise ValueError(f"{name} must be >= 1, got {value!r}")
+        for name, value in (
+            ("contiguous_prob", contiguous_prob),
+            ("spatial_prob", spatial_prob),
+            ("interface_prob", interface_prob),
+        ):
+            if isinstance(value, bool) or not math.isfinite(value) or not (0.0 <= value <= 1.0):
+                raise ValueError(f"{name} must be finite and in [0, 1], got {value!r}")
+        if float(contiguous_prob) + float(spatial_prob) + float(interface_prob) <= 0.0:
+            raise ValueError(
+                "crop probabilities (contiguous_prob, spatial_prob, interface_prob) must sum to > 0"
+            )
         super().__init__(
             path,
             shuffle_shards=shuffle_shards,

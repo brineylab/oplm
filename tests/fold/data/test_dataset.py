@@ -243,6 +243,41 @@ def test_empty_directory_raises(tmp_path: Path) -> None:
         StructureDataset(empty)
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"crop_size": 0}, "crop_size"),
+        ({"crop_size": -4}, "crop_size"),
+        ({"crop_size": True}, "crop_size"),
+        ({"atoms_per_token_budget": 0}, "atoms_per_token_budget"),
+        ({"atoms_per_token_budget": False}, "atoms_per_token_budget"),
+        ({"atom_pad_multiple": 0}, "atom_pad_multiple"),
+        ({"atom_pad_multiple": True}, "atom_pad_multiple"),
+        ({"max_chain_length": 0}, "max_chain_length"),
+        ({"max_chain_length": -1}, "max_chain_length"),
+        ({"max_chain_length": True}, "max_chain_length"),
+        ({"contiguous_prob": -0.1}, "contiguous_prob"),
+        ({"contiguous_prob": 1.1}, "contiguous_prob"),
+        ({"contiguous_prob": float("nan")}, "contiguous_prob"),
+        ({"contiguous_prob": float("inf")}, "contiguous_prob"),
+        ({"contiguous_prob": True}, "contiguous_prob"),
+        ({"spatial_prob": -0.1}, "spatial_prob"),
+        ({"spatial_prob": 1.1}, "spatial_prob"),
+        ({"interface_prob": -0.1}, "interface_prob"),
+        ({"interface_prob": 1.1}, "interface_prob"),
+        (
+            {"contiguous_prob": 0.0, "spatial_prob": 0.0, "interface_prob": 0.0},
+            "sum to > 0",
+        ),
+    ],
+)
+def test_structure_dataset_validates_args_eagerly(
+    tmp_path: Path, kwargs: dict[str, object], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        StructureDataset(tmp_path, **kwargs)  # ty: ignore[invalid-argument-type]
+
+
 def test_refill_epoch_seed_produces_distinct_crops_and_rotations(
     tmp_path: Path, single_process: None
 ) -> None:
