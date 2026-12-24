@@ -205,6 +205,7 @@ def sample_evo_bridge(
     p_flip: float = 0.5,
     p_drop_budget: float = 0.50,
     p_indel_only_budget: float = 0.15,
+    p_sub_only_budget: float = 0.10,
     p_lock: float = 0.50,
 ) -> BridgeSample:
     """Sample a continuous-time evolutionary bridge state ``(x_u, t_rem)`` from a CIGAR pair.
@@ -225,11 +226,13 @@ def sample_evo_bridge(
     if (
         p_drop_budget < 0.0
         or p_indel_only_budget < 0.0
-        or (p_drop_budget + p_indel_only_budget) > 1.0 + 1e-9
+        or p_sub_only_budget < 0.0
+        or (p_drop_budget + p_indel_only_budget + p_sub_only_budget) > 1.0 + 1e-9
     ):
         raise ValueError(
-            "p_drop_budget and p_indel_only_budget must be non-negative and sum to <= 1.0; "
-            f"got {p_drop_budget}, {p_indel_only_budget}."
+            "p_drop_budget, p_indel_only_budget, and p_sub_only_budget must be non-negative "
+            f"and sum to <= 1.0; got {p_drop_budget}, {p_indel_only_budget}, "
+            f"{p_sub_only_budget}."
         )
     if distance_t < 0.0:
         raise ValueError(f"distance_t must be >= 0; got {distance_t}.")
@@ -302,6 +305,11 @@ def sample_evo_bridge(
         has_indel_budget = True
         sub_budget = 0.0
         indel_budget = raw_indel_budget
+    elif r_budget < p_drop_budget + p_indel_only_budget + p_sub_only_budget:
+        has_sub_budget = True
+        has_indel_budget = False
+        sub_budget = raw_sub_budget
+        indel_budget = 0.0
     else:
         has_sub_budget = True
         has_indel_budget = True

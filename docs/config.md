@@ -518,6 +518,7 @@ Requires `model.evo_enabled=true`.
 | `t_vep` | `float` | `0.05` | Probe evolutionary time passed to `score_variants_ctmc`; finite and `> 0`. |
 | `batch_size` | `int` | `32` | Mutant sequences per forward pass; in `[1, 1024]`. |
 | `top_k_fraction` | `float` | `0.1` | Top fraction for `top_k_precision`; in `(0, 1]`. |
+| `length_normalize` | `bool` | `true` | Add `(len(mut) - len(wt)) * ln(20)` to each CTMC LLR (before clinical negation) to cancel the per-residue insertion alphabet-entropy offset. |
 
 ### evo_bridge
 
@@ -643,7 +644,8 @@ Backed by `oplm.config.EvoRunConfig`; the evolutionary annealing training block
 | `evo.distill_aux_init_from` | `str \| null` | `null` | Optional path to a checkpoint directory or `distill_aux.pt` sidecar to warm-start `AuxContactManager` when `anchor_mode=distill` (`null` = cold-start). |
 | `evo.p_flip` | `float` | `0.5` | Probability of reversing `(seq_a, seq_b)` and flipping the CIGAR (`I ↔ D`) on each sampled pair; in `[0, 1]`. |
 | `evo.p_drop_budget` | `float` | `0.50` | Probability of dropping both Mode 1a budgets (`has_sub_budget=0`, `has_indel_budget=0` → autonomous Mode 1b); in `[0, 1]`. |
-| `evo.p_indel_only_budget` | `float` | `0.15` | Probability of conditioning on `indel_budget` only (`has_sub_budget=0`, `has_indel_budget=1`); `p_drop_budget + p_indel_only_budget ≤ 1.0`. |
+| `evo.p_indel_only_budget` | `float` | `0.15` | Probability of conditioning on `indel_budget` only (`has_sub_budget=0`, `has_indel_budget=1`); in `[0, 1]`. |
+| `evo.p_sub_only_budget` | `float` | `0.10` | Probability of conditioning on `sub_budget` only (`has_sub_budget=1`, `has_indel_budget=0`); `p_drop_budget + p_indel_only_budget + p_sub_only_budget ≤ 1.0`. |
 | `evo.p_lock` | `float` | `0.50` | Probability of sampling a random per-position `locked_mask` over unchanged residues; in `[0, 1]`. |
 | `evo.t_min` | `float` | `0.005` | Minimum remaining evolutionary time `t_rem` assigned to a bridge sample; finite, `> 0`. |
 | `evo.eps_u` | `float` | `0.02` | Upper endpoint exclusion when drawing bridge progress `u ~ Uniform[0, 1 - eps_u]`; finite, in `(0, 1)`. |

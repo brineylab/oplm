@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -516,6 +517,32 @@ def test_score_variants_ctmc_antisymmetry_and_terminal_compound_indels() -> None
         s_ab = score_variants_ctmc(seq_a, [seq_b], model, tok, torch.device("cpu"), t_vep=0.05)[0]
         s_ba = score_variants_ctmc(seq_b, [seq_a], model, tok, torch.device("cpu"), t_vep=0.05)[0]
         assert s_ab == pytest.approx(-s_ba, abs=1e-4)
+
+    # Length-entropy normalization adds (len(mut) - len(wt)) * ln(20), leaves equal-length
+    # variants unchanged, and preserves exact (wt, mut) antisymmetry.
+    fwd_norm = score_variants_ctmc(
+        wt, variants, model, tok, torch.device("cpu"), t_vep=0.05, length_normalize=True
+    )
+    expected_offset = np.array(
+        [(len(v) - len(wt)) * math.log(len(EVO_AA_ORDER)) for v in variants], dtype=np.float64
+    )
+    np.testing.assert_allclose(fwd_norm, fwd + expected_offset, atol=1e-6)
+    assert fwd_norm[0] == 0.0
+    assert fwd_norm[1] == pytest.approx(fwd[1], abs=1e-12)
+    for v, s_fwd in zip(variants, fwd_norm, strict=True):
+        s_rev = score_variants_ctmc(
+            v, [wt], model, tok, torch.device("cpu"), t_vep=0.05, length_normalize=True
+        )[0]
+        assert s_fwd == pytest.approx(-s_rev, abs=1e-4)
+    with pytest.raises(ValueError, match="length_normalize"):
+        score_variants_ctmc(
+            wt,
+            variants,
+            model,
+            tok,
+            torch.device("cpu"),
+            length_normalize="yes",  # type: ignore[arg-type]
+        )
 
 
 def test_score_variants_ctmc_batching_caching_and_validation() -> None:

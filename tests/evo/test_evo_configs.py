@@ -241,6 +241,7 @@ def test_full_uniref50_production_config() -> None:
     assert cfg.evo is not None
     assert cfg.evo.anchor_mode == "distill"
     assert cfg.evo.anchor_fraction == pytest.approx(0.20)
+    assert cfg.evo.p_sub_only_budget == pytest.approx(0.10)
     assert cfg.evo.diag_every == 100
     assert cfg.distill is not None
     assert cfg.distill.contact_head == "attention"

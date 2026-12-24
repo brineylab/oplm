@@ -29,6 +29,7 @@ _GAP_OPEN = -4
 _GAP_EXTEND = -1
 _NEG_INF = -(10**9)
 _MIN_RATE = 1e-12
+_LOG_NUM_AA = math.log(len(EVO_AA_ORDER))
 
 
 @dataclass(frozen=True)
@@ -391,13 +392,17 @@ def score_variants_ctmc(
     *,
     t_vep: float = 0.05,
     batch_size: int = 32,
+    length_normalize: bool = False,
 ) -> np.ndarray:
     """Compute bidirectional detailed-balance CTMC log-likelihood ratios for variants.
 
     Caches the single autonomous Mode 1b forward pass on ``wildtype`` and batches
     mutant forward passes in chunks of ``batch_size``. Returns a ``(len(mutants),)``
     ``np.float64`` array containing
-    ``log lambda(wt -> mut; t_vep) - log lambda(mut -> wt; t_vep)``.
+    ``log lambda(wt -> mut; t_vep) - log lambda(mut -> wt; t_vep)``. When
+    ``length_normalize=True``, adds ``(len(mut) - len(wildtype)) * ln(20)`` to cancel
+    the per-residue insertion alphabet-entropy offset while preserving exact
+    ``(wt, mut)`` antisymmetry (and leaving equal-length substitutions unchanged).
     """
     if not getattr(model.config, "evo_enabled", False):
         raise ValueError("score_variants_ctmc requires evo_enabled=True on model.config.")
@@ -405,6 +410,8 @@ def score_variants_ctmc(
         raise ValueError(f"t_vep must be finite and > 0; got {t_vep}.")
     if isinstance(batch_size, bool) or batch_size < 1:
         raise ValueError(f"batch_size must be >= 1; got {batch_size}.")
+    if not isinstance(length_normalize, bool):
+        raise ValueError(f"length_normalize must be a bool; got {length_normalize!r}.")
 
     max_seq_len = int(getattr(model.config, "max_position_embeddings", 2048)) - 2
     if not wildtype or len(wildtype) > max_seq_len:
@@ -456,9 +463,12 @@ def score_variants_ctmc(
         mut_rates_list = _forward_rate_arrays(
             chunk_seqs, model, tokenizer, device, t_vep, max_seq_len
         )
-        for out_idx, edits, mut_rates in zip(
-            chunk_indices, chunk_edits, mut_rates_list, strict=True
+        for out_idx, mut_seq, edits, mut_rates in zip(
+            chunk_indices, chunk_seqs, chunk_edits, mut_rates_list, strict=True
         ):
-            scores[out_idx] = _score_pair_llr(edits, wt_rates, mut_rates)
+            score = _score_pair_llr(edits, wt_rates, mut_rates)
+            if length_normalize:
+                score += (len(mut_seq) - len(wildtype)) * _LOG_NUM_AA
+            scores[out_idx] = score
 
     return scores

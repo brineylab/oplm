@@ -213,6 +213,7 @@ def test_evo_run_config_validation_and_roundtrip(tmp_path: Path) -> None:
     assert defaults.p_flip == 0.5
     assert defaults.p_drop_budget == 0.50
     assert defaults.p_indel_only_budget == 0.15
+    assert defaults.p_sub_only_budget == 0.10
     assert defaults.p_lock == 0.50
     assert defaults.t_min == 0.005
     assert defaults.eps_u == 0.02
@@ -235,7 +236,11 @@ def test_evo_run_config_validation_and_roundtrip(tmp_path: Path) -> None:
         {"p_flip": 1.1},
         {"p_drop_budget": -0.1},
         {"p_indel_only_budget": 1.1},
+        {"p_sub_only_budget": -0.1},
+        {"p_sub_only_budget": 1.1},
+        {"p_sub_only_budget": True},
         {"p_drop_budget": 0.7, "p_indel_only_budget": 0.4},
+        {"p_drop_budget": 0.5, "p_indel_only_budget": 0.3, "p_sub_only_budget": 0.3},
         {"p_lock": -0.1},
         {"p_lock": True},
         {"t_min": 0.0},

@@ -35,6 +35,7 @@ evo:
   p_flip: 0.5
   p_drop_budget: 0.50
   p_indel_only_budget: 0.15
+  p_sub_only_budget: 0.10
   p_lock: 0.50
   t_min: 0.005
   eps_u: 0.02

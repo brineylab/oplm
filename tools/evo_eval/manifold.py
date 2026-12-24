@@ -49,6 +49,7 @@ _LOCKED_MODES: frozenset[str] = frozenset({"mode1a_sub_only", "mode1a_sub_and_in
 _VALID_MODES: frozenset[str] = _LOCKED_MODES | {"mode1b_calibrated"}
 
 _MIN_CALIBRATION_IDENTITY = 0.05
+_DEFAULT_MODE1A_INDEL_FRACTION = 0.15
 _AA_INDEX: dict[str, int] = {aa: idx for idx, aa in enumerate(EVO_AA_ORDER)}
 _PFAM_ACC_RE = re.compile(r"^(PF\d+)(?:\.\d+)?$", re.IGNORECASE)
 
@@ -139,6 +140,7 @@ def _build_manifold_config(
     min_len: int,
     max_len: int,
     seed: int,
+    indel_fraction: float = _DEFAULT_MODE1A_INDEL_FRACTION,
 ) -> EvolveConfig:
     t_cal = _calibrated_time(target_identity)
     divergence = 1.0 - target_identity
@@ -155,8 +157,8 @@ def _build_manifold_config(
     if mode == "mode1a_sub_and_indel":
         return EvolveConfig(
             target_t=t_cal,
-            sub_budget=divergence,
-            indel_budget=None,
+            sub_budget=divergence * (1.0 - indel_fraction),
+            indel_budget=divergence * indel_fraction,
             temperature=temperature,
             min_len=min_len,
             max_len=max_len,
@@ -234,15 +236,18 @@ def run_identity_manifold_sweep(
     samples_per_target: int = 16,
     out_dir: Path | None = None,
     temperature: float = 1.0,
+    indel_fraction: float = _DEFAULT_MODE1A_INDEL_FRACTION,
     seed: int = 42,
     device: torch.device | None = None,
 ) -> dict[str, Any]:
     """Sweep 30%-95% target sequence identities across controlled and calibrated modes.
 
     Maps each target identity ``id`` to divergence ``d = 1 - id`` and Poisson/JC time
-    ``t = -ln(max(id, 0.05))``. Enforces ``locked_positions`` on both
-    ``mode1a_sub_only`` and ``mode1a_sub_and_indel`` while leaving
-    ``mode1b_calibrated`` unconstrained (``locks_enforced=False``).
+    ``t = -ln(max(id, 0.05))``. ``mode1a_sub_only`` sets ``(sub_budget=d, indel_budget=0.0)``
+    and ``mode1a_sub_and_indel`` splits ``d`` into an explicit joint budget
+    ``(sub_budget=(1 - indel_fraction) * d, indel_budget=indel_fraction * d)`` so both
+    Mode 1a arms stay strictly in-distribution; both enforce ``locked_positions`` while
+    ``mode1b_calibrated`` remains autonomous and unconstrained (``locks_enforced=False``).
 
     Args:
         model: Loaded ``OplmForMaskedLM`` with ``evo_enabled=True``.
@@ -256,6 +261,8 @@ def run_identity_manifold_sweep(
             per-cell FASTAs, ``manifold_manifest.json``, and
             ``manifold_summary.json`` are written.
         temperature: Sampling temperature ``tau > 0``.
+        indel_fraction: Fraction of total divergence ``1 - target_identity`` allocated to
+            ``indel_budget`` under ``mode1a_sub_and_indel`` (in ``(0, 1)``; default ``0.15``).
         seed: Base RNG seed for deterministic batch sampling.
         device: Optional torch device override.
 
@@ -269,6 +276,12 @@ def run_identity_manifold_sweep(
         raise ValueError("modes must not be empty.")
     if isinstance(samples_per_target, bool) or samples_per_target < 1:
         raise ValueError(f"samples_per_target must be >= 1; got {samples_per_target}.")
+    if (
+        isinstance(indel_fraction, bool)
+        or not math.isfinite(indel_fraction)
+        or not (0.0 < indel_fraction < 1.0)
+    ):
+        raise ValueError(f"indel_fraction must be finite and in (0, 1); got {indel_fraction!r}.")
     seen_target_ids: set[str] = set()
     for target in targets:
         if target.target_id in seen_target_ids:
@@ -335,6 +348,7 @@ def run_identity_manifold_sweep(
                 min_len=min_len,
                 max_len=max_len,
                 seed=cell_seed,
+                indel_fraction=indel_fraction,
             )
             results = evolve_batch(
                 model,
@@ -484,6 +498,7 @@ def run_identity_manifold_sweep(
             "target_identities": [tid for tid, _ in resolved_ids],
             "target_id_pcts": [pct for _, pct in resolved_ids],
             "modes": list(modes),
+            "mode1a_indel_fraction": float(indel_fraction),
             "samples_per_target": samples_per_target,
             "wildtypes_fasta": str(wildtypes_fasta),
             "fastas": manifest_fastas,
@@ -507,6 +522,7 @@ def run_identity_manifold_sweep(
     report: dict[str, Any] = {
         "target_identities": [tid for tid, _ in resolved_ids],
         "target_id_pcts": [pct for _, pct in resolved_ids],
+        "mode1a_indel_fraction": float(indel_fraction),
         "samples_per_target": samples_per_target,
         "n_targets": len(targets),
         "modes": modes_report,
@@ -1322,6 +1338,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     sweep_p.add_argument("--samples-per-target", type=int, default=16)
     sweep_p.add_argument("--temperature", type=float, default=1.0)
+    sweep_p.add_argument(
+        "--indel-fraction",
+        type=float,
+        default=_DEFAULT_MODE1A_INDEL_FRACTION,
+        help="Indel share of total divergence (1 - id) for mode1a_sub_and_indel (in (0, 1)).",
+    )
     sweep_p.add_argument("--seed", type=int, default=42)
     sweep_p.add_argument("--device", type=str, default=None)
 
@@ -1365,6 +1387,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             samples_per_target=args.samples_per_target,
             out_dir=args.out_dir,
             temperature=args.temperature,
+            indel_fraction=args.indel_fraction,
             seed=args.seed,
             device=resolved_device,
         )

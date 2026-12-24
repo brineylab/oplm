@@ -912,6 +912,7 @@ class EvoRunConfig:
     p_flip: float = 0.5
     p_drop_budget: float = 0.50
     p_indel_only_budget: float = 0.15
+    p_sub_only_budget: float = 0.10
     p_lock: float = 0.50
     t_min: float = 0.005
     eps_u: float = 0.02
@@ -956,15 +957,22 @@ class EvoRunConfig:
                 "evo.distill_aux_init_from must be a non-empty path string or null, "
                 f"got {self.distill_aux_init_from!r}"
             )
-        for name in ("p_flip", "p_drop_budget", "p_indel_only_budget", "p_lock"):
+        for name in (
+            "p_flip",
+            "p_drop_budget",
+            "p_indel_only_budget",
+            "p_sub_only_budget",
+            "p_lock",
+        ):
             val = getattr(self, name)
             if isinstance(val, bool) or not math.isfinite(val) or not (0.0 <= val <= 1.0):
                 raise ValueError(f"evo.{name} must be finite and in [0, 1], got {val!r}")
-        if self.p_drop_budget + self.p_indel_only_budget > 1.0 + 1e-9:
+        total_budget_prob = self.p_drop_budget + self.p_indel_only_budget + self.p_sub_only_budget
+        if total_budget_prob > 1.0 + 1e-9:
             raise ValueError(
-                "evo.p_drop_budget + evo.p_indel_only_budget must be <= 1.0, got "
-                f"{self.p_drop_budget} + {self.p_indel_only_budget} = "
-                f"{self.p_drop_budget + self.p_indel_only_budget}"
+                "evo.p_drop_budget + evo.p_indel_only_budget + evo.p_sub_only_budget "
+                f"must be <= 1.0, got {self.p_drop_budget} + {self.p_indel_only_budget} + "
+                f"{self.p_sub_only_budget} = {total_budget_prob}"
             )
         if isinstance(self.t_min, bool) or not math.isfinite(self.t_min) or self.t_min <= 0.0:
             raise ValueError(f"evo.t_min must be finite and > 0, got {self.t_min!r}")

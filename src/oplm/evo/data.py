@@ -394,6 +394,7 @@ def _bridge_kwargs_from_cfg(cfg: OplmConfig) -> dict[str, float]:
         "p_flip": float(getattr(evo_cfg, "p_flip", 0.5)),
         "p_drop_budget": float(getattr(evo_cfg, "p_drop_budget", 0.50)),
         "p_indel_only_budget": float(getattr(evo_cfg, "p_indel_only_budget", 0.15)),
+        "p_sub_only_budget": float(getattr(evo_cfg, "p_sub_only_budget", 0.10)),
         "p_lock": float(getattr(evo_cfg, "p_lock", 0.50)),
         "t_min": float(getattr(evo_cfg, "t_min", default_t_min)),
         "eps_u": float(getattr(evo_cfg, "eps_u", 0.02)),
@@ -414,6 +415,7 @@ class EvoCollator:
         p_flip: float = 0.5,
         p_drop_budget: float = 0.50,
         p_indel_only_budget: float = 0.15,
+        p_sub_only_budget: float = 0.10,
         p_lock: float = 0.50,
         t_min: float = 0.005,
         eps_u: float = 0.02,
@@ -427,6 +429,7 @@ class EvoCollator:
         self._p_flip = p_flip
         self._p_drop_budget = p_drop_budget
         self._p_indel_only_budget = p_indel_only_budget
+        self._p_sub_only_budget = p_sub_only_budget
         self._p_lock = p_lock
         self._t_min = t_min
         self._eps_u = eps_u
@@ -456,6 +459,7 @@ class EvoCollator:
                 p_flip=self._p_flip,
                 p_drop_budget=self._p_drop_budget,
                 p_indel_only_budget=self._p_indel_only_budget,
+                p_sub_only_budget=self._p_sub_only_budget,
                 p_lock=self._p_lock,
             )
             for row in rows
@@ -484,6 +488,7 @@ class EvoTokenBatcher(IterableDataset[dict[str, Any]]):
         p_flip: float = 0.5,
         p_drop_budget: float = 0.50,
         p_indel_only_budget: float = 0.15,
+        p_sub_only_budget: float = 0.10,
         p_lock: float = 0.50,
         t_min: float = 0.005,
         eps_u: float = 0.02,
@@ -504,6 +509,7 @@ class EvoTokenBatcher(IterableDataset[dict[str, Any]]):
         self._p_flip = p_flip
         self._p_drop_budget = p_drop_budget
         self._p_indel_only_budget = p_indel_only_budget
+        self._p_sub_only_budget = p_sub_only_budget
         self._p_lock = p_lock
         self._t_min = t_min
         self._eps_u = eps_u
@@ -567,6 +573,7 @@ class EvoTokenBatcher(IterableDataset[dict[str, Any]]):
                 p_flip=self._p_flip,
                 p_drop_budget=self._p_drop_budget,
                 p_indel_only_budget=self._p_indel_only_budget,
+                p_sub_only_budget=self._p_sub_only_budget,
                 p_lock=self._p_lock,
             )
             length = len(sample.seq_u) + 2
