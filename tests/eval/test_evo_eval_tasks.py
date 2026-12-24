@@ -624,10 +624,11 @@ def test_proteingym_indels_eval_task_dms_and_clinical(tmp_path: Path) -> None:
         extra={"clinical": True, "t_vep": 0.05, "batch_size": 2},
     )
     clin_metrics = task_cls(clin_entry, cfg).evaluate(model, accelerator)
-    for key in ("spearman", "auroc", "top_k_precision"):
+    for key in ("spearman", "auroc", "pooled_auroc", "top_k_precision"):
         assert key in clin_metrics
         assert math.isfinite(clin_metrics[key])
     assert 0.0 <= clin_metrics["auroc"] <= 1.0
+    assert clin_metrics["pooled_auroc"] == pytest.approx(clin_metrics["auroc"], abs=1e-6)
 
     # Non-evo model must fail cleanly.
     non_evo = _make_evo_model(evo_enabled=False, max_position_embeddings=128)
@@ -1222,7 +1223,7 @@ def test_evo_bridge_load_pair_rows_filters_invalid_distance_t_and_ck_skips_gotoh
 
 
 def test_load_indel_variant_assays_parent_reference_files_layout(tmp_path: Path) -> None:
-    """Resolve WT from ProteinGym's ../../reference_files/DMS_indels.csv layout."""
+    """Resolve WT from ProteinGym's ../../reference_files/{DMS,clinical}_indels.csv layout."""
     indels_dir = tmp_path / "ProteinGym" / "DMS" / "indels"
     ref_dir = tmp_path / "ProteinGym" / "reference_files"
     _write_csv(
@@ -1243,6 +1244,75 @@ def test_load_indel_variant_assays_parent_reference_files_layout(tmp_path: Path)
     assert len(assays) == 1
     assert assays[0].name == "CAPSD_TEST"
     assert assays[0].wildtype == _WT_SHORT
+
+
+def test_clinical_indels_official_proteingym_schemas_and_pooled_auroc(tmp_path: Path) -> None:
+    """Support official ProteinGym clinical/indels schemas and pooled AUROC across 1-class genes."""
+    from accelerate import Accelerator
+
+    import oplm.eval.tasks  # noqa: F401
+
+    clin_dir = tmp_path / "ProteinGym" / "clinical" / "indels"
+    ref_dir = tmp_path / "ProteinGym" / "reference_files"
+    _write_csv(
+        ref_dir / "clinical_indels.csv",
+        ["DMS_id", "DMS_filename", "target_seq", "mutated_sequence_column", "dataset"],
+        [
+            ["NP_000007.1", "NP_000007.1.csv", _WT_SHORT, "mutated_sequence", "ClinVar"],
+            ["NP_001077072.1", "NP_001077072.1.csv", _WT_SHORT, "mutated_sequence", "ClinVar"],
+            ["UPI0000001", "UPI0000001.csv", _WT_ALT, "mutated_sequence", "gnomAD"],
+        ],
+    )
+    # Standard ClinVar clinical/indels schema (DMS_score_bin + protein_sequence), Pathogenic-only
+    _write_csv(
+        clin_dir / "NP_000007.1.csv",
+        ["protein_sequence", "mutated_sequence", "DMS_score_bin"],
+        [
+            [_WT_SHORT, _WT_SHORT[3:], "Pathogenic"],
+            [_WT_SHORT, _WT_SHORT[:10] + _WT_SHORT[13:], "Pathogenic"],
+        ],
+    )
+    # ClinVar edge-case schema with protein_sequence_mutated + DMS_score_bin
+    _write_csv(
+        clin_dir / "NP_001077072.1.csv",
+        ["protein_sequence", "protein_sequence_mutated", "DMS_score_bin"],
+        [
+            [_WT_SHORT, "GG" + _WT_SHORT, "Pathogenic"],
+        ],
+    )
+    # gnomAD UPI schema (no protein_sequence column, label "0" benign; WT from clinical_indels.csv)
+    _write_csv(
+        clin_dir / "UPI0000001.csv",
+        ["mutated_sequence", "DMS_score_bin"],
+        [
+            [_WT_ALT[:-2], "0"],
+            [_WT_ALT + "AA", "0"],
+        ],
+    )
+
+    loaded = {a.name: a for a in load_indel_variant_assays(clin_dir, clinical=True)}
+    assert sorted(loaded) == ["NP_000007.1", "NP_001077072.1", "UPI0000001"]
+    assert loaded["NP_000007.1"].labels.tolist() == pytest.approx([1.0, 1.0])
+    assert loaded["NP_001077072.1"].wildtype == _WT_SHORT
+    assert loaded["NP_001077072.1"].mutated_sequences == ["GG" + _WT_SHORT]
+    assert loaded["UPI0000001"].wildtype == _WT_ALT
+    assert loaded["UPI0000001"].labels.tolist() == pytest.approx([0.0, 0.0])
+
+    # Every individual file is single-class, so per-gene auroc is 0.0, while pooled_auroc
+    # scores all 5 ClinVar Pathogenic + gnomAD Benign variants together cleanly.
+    task_cls = get_eval_task_class("proteingym_indels")
+    cfg = _make_run_cfg(max_position_embeddings=128)
+    model = _make_evo_model(evo_enabled=True, max_position_embeddings=128)
+    entry = EvalDatasetEntry(
+        name="pg_clin_official",
+        path=str(clin_dir),
+        type="proteingym_indels",
+        schedule=ScheduleSpec("steps", 1),
+        extra={"clinical": True, "t_vep": 0.05, "batch_size": 2},
+    )
+    res = task_cls(entry, cfg).evaluate(model, Accelerator(cpu=True))
+    assert res["auroc"] == 0.0
+    assert math.isfinite(res["pooled_auroc"]) and 0.0 <= res["pooled_auroc"] <= 1.0
 
 
 def test_proteingym_indels_distributed_large_assay_sharding_exactness(

@@ -109,6 +109,9 @@ data:
       ck_num_sequences: 256
       ck_dt_max: 0.05
       rollout_num_sequences: 64
+      trees_dir: /mnt/data/briney/oplm-data/oplm-evo-data/eval/peint_mini_trees
+      tree_max_families: 16
+      tree_max_leaves: 32
     proteingym_indels:
       path: /mnt/data/datasets/plm-training-data/ProteinGym/DMS/indels
       type: proteingym_indels
@@ -124,7 +127,7 @@ data:
       mask_batch_size: 64
       top_k_fraction: 0.1
     proteingym_subs_ctmc:
-      path: /mnt/data/datasets/plm-training-data/ProteinGym/DMS/substitutions
+      path: /mnt/data/datasets/plm-training-data/ProteinGym/eval/dms_substitutions
       type: proteingym
       every: {steps: 2000, at_start: true, at_end: true}
       scoring: ctmc
@@ -132,7 +135,7 @@ data:
       mask_batch_size: 64
       top_k_fraction: 0.1
     proteingym_clinical_subs:
-      path: /mnt/data/datasets/plm-training-data/ProteinGym/clinical/substitutions
+      path: /mnt/data/datasets/plm-training-data/ProteinGym/eval/clinical_substitutions
       type: proteingym_clinical
       every: {steps: 2000, at_start: true, at_end: true}
       scoring: ctmc
