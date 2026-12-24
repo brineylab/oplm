@@ -488,17 +488,14 @@ def evaluate_peint_trees(
         fasta_out_dir.mkdir(parents=True, exist_ok=True)
 
     contact_index: dict[str, Path] = {}
-    preloaded_structs: dict[str, Any] = {}
     if compute_coevolution:
         from tools.evo_eval.coevolution import (
             _index_contact_dir,
             _load_contact_for_family,
-            _preload_structures_map,
             evaluate_msa_coevolution,
         )
 
         contact_index = _index_contact_dir(structures_dir)
-        preloaded_structs = _preload_structures_map(structures_dir)
 
     records: list[dict[str, Any]] = []
     for fam in families:
@@ -541,7 +538,6 @@ def evaluate_peint_trees(
             cmap, valid, mismatch_err = _load_contact_for_family(
                 family_id,
                 contact_index,
-                preloaded_structs,
                 expected_seq=root_seq,
                 contact_threshold=8.0,
                 use_cbeta=True,

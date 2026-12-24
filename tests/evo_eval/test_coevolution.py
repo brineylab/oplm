@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -21,9 +21,6 @@ from tools.evo_eval.coevolution import main as coevolution_main
 from tools.evo_eval.trees import evaluate_peint_trees
 
 from oplm.model.evo_modules import EVO_AA_ORDER
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def _encode_seqs(seqs: list[str]) -> np.ndarray:
@@ -160,6 +157,10 @@ def test_load_contact_truth_and_nan_masking(tmp_path: Path) -> None:
     dist_map[9, 1] = 6.5
     dist_map[0, :] = np.nan
     dist_map[:, 0] = np.nan
+    dist_map[2, 9] = np.nan
+    dist_map[9, 2] = np.nan
+    dist_map[3, 9] = np.inf
+    dist_map[9, 3] = np.inf
     npz_dist_path = tmp_path / "dist.npz"
     np.savez(npz_dist_path, dist_map=dist_map)
     c3, v3 = load_contact_truth(
@@ -169,14 +170,21 @@ def test_load_contact_truth_and_nan_masking(tmp_path: Path) -> None:
     )
     assert c3[1, 9] == pytest.approx(1.0)
     assert c3[2, 8] == pytest.approx(0.0)
+    assert np.isnan(c3[0, 1])
+    assert np.isnan(c3[2, 9])
+    assert np.isnan(c3[3, 9])
     assert not bool(v3[0])
     assert bool(v3[1:].all())
 
-    # High-scoring pair involving invalid residue 0 must be dropped, not counted as FP.
+    # High-scoring pairs involving invalid residue 0 or partial NaN/Inf entries must be dropped.
     # With l_valid = 9, k = max(1, 9 // 5) = 1, so unmasked scoring would give 0.0.
     scores = np.zeros((length, length), dtype=np.float64)
     scores[0, 9] = 1e6
     scores[9, 0] = 1e6
+    scores[2, 9] = 1e5
+    scores[9, 2] = 1e5
+    scores[3, 9] = 1e5
+    scores[9, 3] = 1e5
     scores[1, 9] = 5.0
     scores[9, 1] = 5.0
     rec_masked = score_contact_recovery(scores, contact_map=c3, valid_mask=v3, min_seq_sep=6)
@@ -319,3 +327,73 @@ def test_trees_opt_in_coevolution_and_cli(tmp_path: Path) -> None:
     assert summary["overall"]["n_families"] == 1
     assert math.isfinite(summary["overall"]["mean_mi_vs_real_spearman"])
     assert math.isfinite(summary["overall"]["mean_dca_p_at_L_5"])
+
+
+def test_on_demand_contact_loading_skips_unrelated_and_uses_sorted_stem(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tools.evo_eval.coevolution as coev_mod
+
+    # Partial NaN/Inf in a binary contact map .npy also stays NaN rather than 0.0.
+    bin_cmap = np.zeros((10, 10), dtype=np.float32)
+    bin_cmap[1, 9] = 1.0
+    bin_cmap[9, 1] = 1.0
+    bin_cmap[2, 9] = np.nan
+    bin_cmap[9, 2] = np.nan
+    bin_cmap[3, 9] = -np.inf
+    bin_cmap[9, 3] = -np.inf
+    bin_path = tmp_path / "binary_partial.npy"
+    np.save(bin_path, bin_cmap)
+    loaded_bin, loaded_bin_valid = load_contact_truth(bin_path, expected_seq="A" * 10)
+    assert loaded_bin[1, 9] == pytest.approx(1.0)
+    assert np.isnan(loaded_bin[2, 9])
+    assert np.isnan(loaded_bin[3, 9])
+    assert bool(loaded_bin_valid.all())
+
+    # On-demand loading never parses unrelated PDBs and prefers first sorted file per stem.
+    struct_dir = tmp_path / "structs"
+    struct_dir.mkdir()
+    (struct_dir / "unrelated.pdb").write_text("NOT A VALID PDB", encoding="utf-8")
+    (struct_dir / "fam_dup.pdb").write_text("NOT A VALID PDB", encoding="utf-8")
+    fam_cmap = np.zeros((10, 10), dtype=np.float32)
+    fam_cmap[1, 9] = 1.0
+    fam_cmap[9, 1] = 1.0
+    np.save(struct_dir / "fam_dup.npy", fam_cmap)
+
+    sim_dir = tmp_path / "sim"
+    sim_dir.mkdir()
+    seq = "ACDEFGHIKL"
+    (sim_dir / "fam_dup.fasta").write_text(f">s0\n{seq}\n>s1\n{seq}\n", encoding="utf-8")
+    out_dir = tmp_path / "out"
+
+    called_dirs: list[Path] = []
+    real_load_structures = coev_mod.load_structures
+
+    def _spy_load_structures(
+        directory: str | Path, max_structures: int | None = None
+    ) -> list[object]:
+        called_dirs.append(Path(directory))
+        return real_load_structures(directory, max_structures=max_structures)
+
+    monkeypatch.setattr(coev_mod, "load_structures", _spy_load_structures)
+    rc = coev_mod.main(
+        [
+            "--sim-dir",
+            str(sim_dir),
+            "--structures-dir",
+            str(struct_dir),
+            "--out-dir",
+            str(out_dir),
+            "--min-seq-sep",
+            "6",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc == 0
+    # fam_dup.npy sorts before fam_dup.pdb, so load_structures must never be called at all.
+    assert called_dirs == []
+    summary = json.loads((out_dir / "coevolution_summary.json").read_text(encoding="utf-8"))
+    assert summary["overall"]["n_families"] == 1
+    assert summary["overall"]["n_contact_truth_mismatch"] == 0

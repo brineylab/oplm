@@ -421,10 +421,13 @@ def _array_to_contact_truth(
         off_diag = ~np.eye(length, dtype=bool)
         valid = (np.isfinite(data) & off_diag).any(axis=1)
 
+    finite = np.isfinite(data)
     if is_distance:
-        cmap = np.where(np.isfinite(data) & (data < contact_threshold), 1.0, 0.0).astype(np.float32)
+        cmap = np.where(finite, (data < contact_threshold).astype(np.float32), np.nan).astype(
+            np.float32
+        )
     else:
-        cmap = np.where(np.isfinite(data) & (data > 0.0), 1.0, 0.0).astype(np.float32)
+        cmap = np.where(finite, (data > 0.0).astype(np.float32), np.nan).astype(np.float32)
     return cmap, valid.astype(bool)
 
 
@@ -714,7 +717,6 @@ def _index_contact_dir(directory: Path | None) -> dict[str, Path]:
 def _load_contact_for_family(
     family_id: str,
     contact_index: Mapping[str, Path],
-    preloaded_structs: Mapping[str, StructureData],
     *,
     expected_seq: str | None,
     contact_threshold: float,
@@ -722,17 +724,6 @@ def _load_contact_for_family(
 ) -> tuple[np.ndarray | None, np.ndarray | None, str | None]:
     safe_id = "".join(ch if ch.isalnum() or ch in ("-", "_", ".") else "_" for ch in family_id)
     for key in (family_id, safe_id):
-        if key in preloaded_structs:
-            try:
-                cmap, valid = _structure_to_contact_truth(
-                    preloaded_structs[key],
-                    expected_seq=expected_seq,
-                    contact_threshold=contact_threshold,
-                    use_cbeta=use_cbeta,
-                )
-                return cmap, valid, None
-            except ValueError as exc:
-                return None, None, str(exc)
         if key in contact_index:
             try:
                 cmap, valid = load_contact_truth(
@@ -745,17 +736,6 @@ def _load_contact_for_family(
             except ValueError as exc:
                 return None, None, str(exc)
     return None, None, None
-
-
-def _preload_structures_map(directory: Path | None) -> dict[str, StructureData]:
-    if directory is None or not directory.is_dir():
-        return {}
-    has_struct_files = any(
-        p.is_file() and p.suffix.lower() in _STRUCTURE_SUFFIXES for p in directory.iterdir()
-    )
-    if not has_struct_files:
-        return {}
-    return {struct.name: struct for struct in load_structures(directory)}
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -799,7 +779,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     sim_index = _index_msa_dir(args.sim_dir)
     real_index = _index_msa_dir(args.real_dir) if args.real_dir is not None else {}
     contact_index = _index_contact_dir(args.structures_dir)
-    preloaded_structs = _preload_structures_map(args.structures_dir)
 
     family_ids = sorted(sim_index)
     if args.max_families is not None:
@@ -834,7 +813,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         cmap, valid, mismatch_err = _load_contact_for_family(
             fam_id,
             contact_index,
-            preloaded_structs,
             expected_seq=expected_seq,
             contact_threshold=args.contact_threshold,
             use_cbeta=use_cbeta,
