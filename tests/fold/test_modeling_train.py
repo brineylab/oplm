@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pytest
 import torch
 
 from oplm.fold.data.collate import collate_examples
+from oplm.fold.data.complex import ChainInfo, MolecularComplex
 from oplm.fold.data.featurize import featurize_complex
+from oplm.fold.data.vocab import RNA_RES_TYPES, UNK_RES_TYPE, MolType, encode_atom_name
+from oplm.fold.diffusion import random_rotations
 from oplm.fold.losses import LossWeights
 from oplm.fold.modeling_fold import (
     FoldOutput,
@@ -24,7 +29,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from oplm.fold.data.collate import FoldBatch
-    from oplm.fold.data.complex import MolecularComplex
 
 _TINY: dict[str, Any] = dict(
     plddt_bins=10,
@@ -69,6 +73,7 @@ def test_training_forward_returns_loss_metrics_and_counts(batch: FoldBatch) -> N
         "pde",
         "pae",
         "resolved",
+        "bond",
         "loops",
         "sigma_mean",
     }
@@ -470,3 +475,471 @@ def test_no_lm_pairformer_decoupled_atom_width_residual_recurrence(
     with torch.no_grad():
         eval_out = model(ex.features, num_samples=1, num_steps=2, num_loops=1)
     assert torch.isfinite(eval_out.coords).all()
+
+
+def _append_all_atom_chains(
+    prot: MolecularComplex,
+    *,
+    entry_id: str,
+    include_homomer: bool,
+    include_glycan: bool,
+    n_rna: int = 2,
+    prot_shift: tuple[float, float, float] = (14.0, -3.0, 2.0),
+) -> MolecularComplex:
+    """Extend a real protein complex with optional homomer copy, RNA, ligand, glycan, and ion."""
+    p_tok = prot.num_tokens
+    p_atom = prot.num_atoms
+    next_uid = int(prot.atom_ref_space_uid.max()) + 1 if p_atom > 0 else 0
+    next_ent = int(prot.token_entity_id.max()) + 1 if p_tok > 0 else 0
+
+    tok_res_type = list(prot.token_res_type.tolist())
+    tok_mol_type = list(prot.token_mol_type.tolist())
+    tok_asym_id = list(prot.token_asym_id.tolist())
+    tok_entity_id = list(prot.token_entity_id.tolist())
+    tok_sym_id = list(prot.token_sym_id.tolist())
+    tok_residue_idx = list(prot.token_residue_index.tolist())
+    tok_center = list(prot.token_center_atom.tolist())
+    tok_rep = list(prot.token_rep_atom.tolist())
+    tok_start = list(prot.token_atom_start.tolist())
+    tok_count = list(prot.token_atom_count.tolist())
+    tok_frame = prot.token_frame_atoms.tolist()
+    tok_frame_valid = list(prot.token_frame_valid.tolist())
+    tok_lm_pos = list(prot.token_lm_pos.tolist())
+    chains = list(prot.chains)
+
+    atom_coords = prot.atom_coords.tolist()
+    atom_resolved = list(prot.atom_resolved.tolist())
+    atom_plddt = list(prot.atom_plddt.tolist())
+    atom_element = list(prot.atom_element.tolist())
+    atom_charge = list(prot.atom_charge.tolist())
+    atom_names = prot.atom_name_chars.tolist()
+    atom_ref_pos = prot.atom_ref_pos.tolist()
+    atom_uid = list(prot.atom_ref_space_uid.tolist())
+
+    tb_src: list[int] = list(prot.token_bonds_src.tolist())
+    tb_dst: list[int] = list(prot.token_bonds_dst.tolist())
+    ab_src: list[int] = list(prot.atom_bonds_src.tolist())
+    ab_dst: list[int] = list(prot.atom_bonds_dst.tolist())
+
+    if include_homomer:
+        shift = np.asarray(prot_shift, dtype=np.float32)
+        c_idx = len(chains)
+        chains.append(ChainInfo("B", int(MolType.PROTEIN), prot.chains[0].protein_sequence))
+        for i in range(p_tok):
+            s = int(prot.token_atom_start[i])
+            cnt = int(prot.token_atom_count[i])
+            base_atom = len(atom_coords)
+            tok_res_type.append(int(prot.token_res_type[i]))
+            tok_mol_type.append(int(prot.token_mol_type[i]))
+            tok_asym_id.append(c_idx)
+            tok_entity_id.append(int(prot.token_entity_id[i]))
+            tok_sym_id.append(1)
+            tok_residue_idx.append(int(prot.token_residue_index[i]))
+            tok_center.append(base_atom + int(prot.token_center_atom[i]) - s)
+            tok_rep.append(base_atom + int(prot.token_rep_atom[i]) - s)
+            tok_start.append(base_atom)
+            tok_count.append(cnt)
+            f_row = prot.token_frame_atoms[i]
+            tok_frame.append([base_atom + int(f_row[k]) - s for k in range(3)])
+            tok_frame_valid.append(bool(prot.token_frame_valid[i]))
+            tok_lm_pos.append(int(prot.token_lm_pos[i]))
+            for j in range(cnt):
+                a_src = s + j
+                atom_coords.append((prot.atom_coords[a_src] + shift).tolist())
+                atom_resolved.append(bool(prot.atom_resolved[a_src]))
+                atom_plddt.append(float(prot.atom_plddt[a_src]))
+                atom_element.append(int(prot.atom_element[a_src]))
+                atom_charge.append(int(prot.atom_charge[a_src]))
+                atom_names.append(prot.atom_name_chars[a_src].tolist())
+                atom_ref_pos.append(prot.atom_ref_pos[a_src].tolist())
+                atom_uid.append(next_uid)
+            next_uid += 1
+
+    # RNA chain (23 heavy atoms per nucleotide exercises full nucleotide budget).
+    rna_asym = len(chains)
+    rna_ent = next_ent
+    next_ent += 1
+    chains.append(ChainInfo("R", int(MolType.RNA), ""))
+    rna_codes = (RNA_RES_TYPES["A"], RNA_RES_TYPES["G"], RNA_RES_TYPES["C"])
+    for r_idx in range(n_rna):
+        base_atom = len(atom_coords)
+        base_xyz = np.array([float(r_idx) * 4.5, 5.0, 1.0], dtype=np.float32)
+        offsets = np.array(
+            [[(j % 5) * 1.2, ((j // 5) % 5) * 1.2, (j // 25) * 1.2] for j in range(23)],
+            dtype=np.float32,
+        )
+        # Ensure first 3 atoms are non-collinear for PAE frames.
+        offsets[1] = np.array([1.4, 0.0, 0.0], dtype=np.float32)
+        offsets[2] = np.array([0.0, 1.5, 0.0], dtype=np.float32)
+        centered = offsets - offsets.mean(axis=0, keepdims=True)
+        tok_res_type.append(rna_codes[r_idx % len(rna_codes)])
+        tok_mol_type.append(int(MolType.RNA))
+        tok_asym_id.append(rna_asym)
+        tok_entity_id.append(rna_ent)
+        tok_sym_id.append(0)
+        tok_residue_idx.append(r_idx)
+        tok_center.append(base_atom)
+        tok_rep.append(base_atom + 1)
+        tok_start.append(base_atom)
+        tok_count.append(23)
+        tok_frame.append([base_atom, base_atom + 1, base_atom + 2])
+        tok_frame_valid.append(True)
+        tok_lm_pos.append(-1)
+        for j in range(23):
+            atom_coords.append((base_xyz + offsets[j]).tolist())
+            atom_resolved.append(True)
+            atom_plddt.append(1.0)
+            atom_element.append(7 if j % 4 == 0 else (8 if j % 4 == 1 else 6))
+            atom_charge.append(0)
+            atom_names.append(list(encode_atom_name(f"N{j:02d}" if j % 2 == 0 else f"C{j:02d}")))
+            atom_ref_pos.append(centered[j].tolist())
+            atom_uid.append(next_uid)
+        next_uid += 1
+
+    # Covalently bonded 4-atom symmetric ligand (entity_id=lig_ent, shared ref_space_uid).
+    lig_asym = len(chains)
+    lig_ent = next_ent
+    next_ent += 1
+    chains.append(ChainInfo("L", int(MolType.LIGAND), ""))
+    lig_uid = next_uid
+    next_uid += 1
+    lig_tok_start = len(tok_res_type)
+    lig_atom_start = len(atom_coords)
+    lig_xyz = np.array(
+        [
+            [2.0, 2.0, 0.0],
+            [2.0, 4.4, 0.0],
+            [3.4, 2.0, 0.5],
+            [3.4, 4.4, 0.5],
+        ],
+        dtype=np.float32,
+    )
+    lig_ref = lig_xyz - lig_xyz.mean(axis=0, keepdims=True)
+    for j, (name, elem) in enumerate((("C1", 6), ("C2", 6), ("O1", 8), ("O2", 8))):
+        atom_idx = len(atom_coords)
+        tok_res_type.append(UNK_RES_TYPE)
+        tok_mol_type.append(int(MolType.LIGAND))
+        tok_asym_id.append(lig_asym)
+        tok_entity_id.append(lig_ent)
+        tok_sym_id.append(0)
+        tok_residue_idx.append(0)
+        tok_center.append(atom_idx)
+        tok_rep.append(atom_idx)
+        tok_start.append(atom_idx)
+        tok_count.append(1)
+        tok_frame.append([lig_atom_start, lig_atom_start + 1, lig_atom_start + 2])
+        tok_frame_valid.append(True)
+        tok_lm_pos.append(-1)
+        atom_coords.append(lig_xyz[j].tolist())
+        atom_resolved.append(True)
+        atom_plddt.append(1.0)
+        atom_element.append(elem)
+        atom_charge.append(0)
+        atom_names.append(list(encode_atom_name(name)))
+        atom_ref_pos.append(lig_ref[j].tolist())
+        atom_uid.append(lig_uid)
+    # Internal ligand bonds + covalent linkage to protein token 0's CA atom.
+    for u, v in ((0, 1), (0, 2), (1, 3)):
+        tb_src.append(lig_tok_start + u)
+        tb_dst.append(lig_tok_start + v)
+        ab_src.append(lig_atom_start + u)
+        ab_dst.append(lig_atom_start + v)
+    tb_src.append(0)
+    tb_dst.append(lig_tok_start)
+    ab_src.append(int(prot.token_center_atom[0]))
+    ab_dst.append(lig_atom_start)
+
+    # CSR automorphism: identity and (0<->1, 2<->3) swap on the 4 ligand atoms.
+    a0, a1, a2, a3 = (lig_atom_start + k for k in range(4))
+    sym_groups = np.asarray([a0, a1, a2, a3, a1, a0, a3, a2], dtype=np.int32)
+    sym_offsets = np.asarray([0, 4, 2], dtype=np.int32)
+
+    if include_glycan:
+        gly_asym = len(chains)
+        gly_ent = next_ent
+        next_ent += 1
+        chains.append(ChainInfo("G", int(MolType.LIGAND), ""))
+        gly_uid = next_uid
+        next_uid += 1
+        gly_tok_start = len(tok_res_type)
+        gly_atom_start = len(atom_coords)
+        gly_xyz = np.array([[5.0, 2.0, 3.0], [6.4, 2.0, 3.2]], dtype=np.float32)
+        gly_ref = gly_xyz - gly_xyz.mean(axis=0, keepdims=True)
+        for j, (name, elem) in enumerate((("C1", 6), ("O1", 8))):
+            atom_idx = len(atom_coords)
+            tok_res_type.append(UNK_RES_TYPE)
+            tok_mol_type.append(int(MolType.LIGAND))
+            tok_asym_id.append(gly_asym)
+            tok_entity_id.append(gly_ent)
+            tok_sym_id.append(0)
+            tok_residue_idx.append(0)
+            tok_center.append(atom_idx)
+            tok_rep.append(atom_idx)
+            tok_start.append(atom_idx)
+            tok_count.append(1)
+            tok_frame.append([atom_idx, atom_idx, atom_idx])
+            tok_frame_valid.append(False)
+            tok_lm_pos.append(-1)
+            atom_coords.append(gly_xyz[j].tolist())
+            atom_resolved.append(True)
+            atom_plddt.append(1.0)
+            atom_element.append(elem)
+            atom_charge.append(0)
+            atom_names.append(list(encode_atom_name(name)))
+            atom_ref_pos.append(gly_ref[j].tolist())
+            atom_uid.append(gly_uid)
+        tb_src.extend([gly_tok_start, 1 if p_tok > 1 else 0])
+        tb_dst.extend([gly_tok_start + 1, gly_tok_start])
+        ab_src.extend([gly_atom_start, int(prot.token_center_atom[1 if p_tok > 1 else 0])])
+        ab_dst.extend([gly_atom_start + 1, gly_atom_start])
+
+    # Single-atom Zn2+ ion (frame_valid=False).
+    ion_asym = len(chains)
+    ion_ent = next_ent
+    chains.append(ChainInfo("Z", int(MolType.LIGAND), ""))
+    ion_atom = len(atom_coords)
+    tok_res_type.append(UNK_RES_TYPE)
+    tok_mol_type.append(int(MolType.LIGAND))
+    tok_asym_id.append(ion_asym)
+    tok_entity_id.append(ion_ent)
+    tok_sym_id.append(0)
+    tok_residue_idx.append(0)
+    tok_center.append(ion_atom)
+    tok_rep.append(ion_atom)
+    tok_start.append(ion_atom)
+    tok_count.append(1)
+    tok_frame.append([ion_atom, ion_atom, ion_atom])
+    tok_frame_valid.append(False)
+    tok_lm_pos.append(-1)
+    atom_coords.append([1.0, 3.0, 2.0])
+    atom_resolved.append(True)
+    atom_plddt.append(1.0)
+    atom_element.append(30)
+    atom_charge.append(2)
+    atom_names.append(list(encode_atom_name("ZN")))
+    atom_ref_pos.append([0.0, 0.0, 0.0])
+    atom_uid.append(next_uid)
+
+    return MolecularComplex(
+        id=entry_id,
+        is_distillation=False,
+        token_res_type=np.asarray(tok_res_type, dtype=np.int8),
+        token_mol_type=np.asarray(tok_mol_type, dtype=np.int8),
+        token_asym_id=np.asarray(tok_asym_id, dtype=np.int32),
+        token_entity_id=np.asarray(tok_entity_id, dtype=np.int32),
+        token_sym_id=np.asarray(tok_sym_id, dtype=np.int32),
+        token_residue_index=np.asarray(tok_residue_idx, dtype=np.int32),
+        token_center_atom=np.asarray(tok_center, dtype=np.int32),
+        token_rep_atom=np.asarray(tok_rep, dtype=np.int32),
+        token_atom_start=np.asarray(tok_start, dtype=np.int32),
+        token_atom_count=np.asarray(tok_count, dtype=np.int32),
+        token_frame_atoms=np.asarray(tok_frame, dtype=np.int32),
+        token_frame_valid=np.asarray(tok_frame_valid, dtype=np.bool_),
+        token_lm_pos=np.asarray(tok_lm_pos, dtype=np.int32),
+        atom_coords=np.asarray(atom_coords, dtype=np.float32),
+        atom_resolved=np.asarray(atom_resolved, dtype=np.bool_),
+        atom_plddt=np.asarray(atom_plddt, dtype=np.float32),
+        atom_element=np.asarray(atom_element, dtype=np.uint8),
+        atom_charge=np.asarray(atom_charge, dtype=np.int8),
+        atom_name_chars=np.asarray(atom_names, dtype=np.uint8),
+        atom_ref_pos=np.asarray(atom_ref_pos, dtype=np.float32),
+        atom_ref_space_uid=np.asarray(atom_uid, dtype=np.int32),
+        token_bonds_src=np.asarray(tb_src, dtype=np.int32),
+        token_bonds_dst=np.asarray(tb_dst, dtype=np.int32),
+        atom_bonds_src=np.asarray(ab_src, dtype=np.int32),
+        atom_bonds_dst=np.asarray(ab_dst, dtype=np.int32),
+        chains=chains,
+        sym_atom_groups=sym_groups,
+        sym_group_offsets=sym_offsets,
+    )
+
+
+def test_train_branch_all_atom_multimer_with_bonds_ion_and_symmetry(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    """Real 1crn (with C2 side chains) + RNA + bonded symmetric ligand + Zn ion + homomer copy."""
+    crn = parsed("1crn")
+    cplx = _append_all_atom_chains(
+        crn, entry_id="crn_all_atom", include_homomer=True, include_glycan=False, n_rna=2
+    )
+    ex_all = featurize_complex(cplx, full_complex=cplx)
+    ex_crn = featurize_complex(crn)
+    # Mixed batch (homomer+sym_groups alongside monomer+None) with S=2 exercises row matching.
+    mixed = collate_examples([ex_all, ex_crn], crop_size=128)
+    model = _model(edr_enabled=True, edr_sigma_threshold=16.0, edr_eval_passes=2)
+    settings = TrainSettings(
+        diffusion_samples=2,
+        diffusion_microbatch=1,
+        confidence_rollout_steps=2,
+        weights=LossWeights(bond=1.0, interface_mse=0.5, confidence=1e-4),
+    )
+    out = model(mixed.features, targets=mixed.targets, train=settings, num_loops=1)
+    assert torch.isfinite(out.loss)
+    assert "bond" in out.metrics
+    assert math.isfinite(out.metrics["bond"]) and out.metrics["bond"] >= 0.0
+    out.loss.backward()
+    missing = [n for n, p in model.named_parameters() if p.grad is None]
+    assert not missing, missing
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters())
+
+
+def test_train_branch_asymmetric_homomer_crop_and_ligand_symmetry_invariance(
+    parsed: Callable[[str], MolecularComplex], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review Focus #1 & #5: asymmetric 4hhb copy swap, ligand CSR swap, and E_atom == 0."""
+    import oplm.fold.modeling_fold as modeling
+
+    hhb = parsed("4hhb")
+    tok_a = hhb.chain_tokens(0)
+    tok_c = hhb.chain_tokens(2)
+    resolved = hhb.atom_resolved.copy()
+    plddt = np.full(hhb.atom_resolved.shape, 0.9, dtype=np.float32)
+    for res_off in (8, 9, 10):
+        t_idx = int(tok_c[res_off])
+        s, cnt = int(hhb.token_atom_start[t_idx]), int(hhb.token_atom_count[t_idx])
+        resolved[s : s + cnt] = False
+    for t_idx in tok_a:
+        s, cnt = int(hhb.token_atom_start[int(t_idx)]), int(hhb.token_atom_count[int(t_idx)])
+        plddt[s : s + cnt] = 0.95
+    for t_idx in tok_c:
+        s, cnt = int(hhb.token_atom_start[int(t_idx)]), int(hhb.token_atom_count[int(t_idx)])
+        plddt[s : s + cnt] = 0.42
+    hhb_mod = dataclasses.replace(hhb, atom_resolved=resolved, atom_plddt=plddt)
+    crop = hhb_mod.select_tokens(np.concatenate([tok_a[:12], tok_c[6:22]]))
+    ex_hhb = featurize_complex(crop, full_complex=hhb_mod)
+    ref = ex_hhb.targets.homomer_refs[0]
+    assert ref is not None and len(ref.chains) == 2
+    c_a, c_c = ref.chains
+
+    gen = torch.Generator().manual_seed(17)
+    rot = random_rotations(1, device=torch.device("cpu"), dtype=torch.float32, generator=gen)[0]
+    shift = torch.tensor([6.0, -4.0, 2.5])
+    pred_orig = ex_hhb.targets.coords @ rot.T + shift
+    pred_swap = ex_hhb.targets.coords.clone()
+    pred_swap[0, c_a.crop_atom_indices] = c_a.copy_coords[1] @ rot.T + shift
+    pred_swap[0, c_c.crop_atom_indices] = c_c.copy_coords[0] @ rot.T + shift
+    # Verify swap actually changes geometry (not degenerate).
+    assert not torch.allclose(pred_orig, pred_swap)
+
+    model = _model(pair_dropout=0.0, lm_input_mask_fraction=0.0)
+    settings = TrainSettings(
+        diffusion_samples=2,
+        diffusion_microbatch=None,
+        confidence_rollout_steps=1,
+        weights=LossWeights(bond=1.0, interface_mse=0.5, confidence=1e-4),
+    )
+
+    seen_res: list[torch.Tensor] = []
+    real_resolved_loss = modeling.resolved_loss
+
+    def spy_resolved(logits: torch.Tensor, res_t: torch.Tensor, am: torch.Tensor) -> torch.Tensor:
+        seen_res.append(res_t.detach().clone())
+        return real_resolved_loss(logits, res_t, am)
+
+    monkeypatch.setattr(modeling, "resolved_loss", spy_resolved)
+
+    def run_with_preds(p_den: torch.Tensor, p_roll: torch.Tensor) -> FoldTrainOutput:
+        monkeypatch.setattr(model.structure_head, "denoise", lambda *_a, **_kw: p_den.clone())
+        monkeypatch.setattr(model.structure_head, "sample", lambda *_a, **_kw: p_roll.clone())
+        torch.manual_seed(99)
+        return model(
+            ex_hhb.features,
+            targets=ex_hhb.targets,
+            train=settings,
+            num_loops=1,
+            generator=torch.Generator().manual_seed(99),
+        )
+
+    # Fix confidence logits to zero-error / top bins so confidence loss invariance tests target
+    # alignment directly (confidence_head inputs depend on rollout coordinates, so its random
+    # logits differ slightly when asymmetric crop slots swap).
+    orig_conf_fwd = model.confidence_head.forward
+
+    def fixed_conf_fwd(*args: Any, **kwargs: Any) -> Any:
+        c_out = orig_conf_fwd(*args, **kwargs)
+        plddt_l = torch.zeros_like(c_out.plddt_logits)
+        plddt_l[..., -1] = 50.0
+        pde_l = torch.zeros_like(c_out.pde_logits)
+        pde_l[..., 0] = 50.0
+        pae_l = torch.zeros_like(c_out.pae_logits)
+        pae_l[..., 0] = 50.0
+        return dataclasses.replace(c_out, plddt_logits=plddt_l, pde_logits=pde_l, pae_logits=pae_l)
+
+    monkeypatch.setattr(model.confidence_head, "forward", fixed_conf_fwd)
+
+    out_orig = run_with_preds(pred_orig.repeat(2, 1, 1), pred_orig)
+    out_swap = run_with_preds(pred_swap.repeat(2, 1, 1), pred_swap)
+    assert out_orig.metrics["diffusion_mse"] < 1e-5
+    assert out_swap.metrics["diffusion_mse"] < 1e-5
+    for key in ("diffusion_mse", "smooth_lddt", "bond", "plddt", "pde", "pae"):
+        assert out_swap.metrics[key] == pytest.approx(out_orig.metrics[key], abs=1e-4), key
+    assert out_swap.metrics["plddt"] < 1e-4
+    assert out_swap.metrics["pde"] < 1e-4
+    assert out_swap.metrics["pae"] < 1e-4
+    # Differing resolved masks between physical copies A and C must follow the winning assignment.
+    assert len(seen_res) == 2
+    assert bool(seen_res[0][0, c_a.crop_atom_indices].all())
+    assert not bool(seen_res[1][0, c_a.crop_atom_indices].all())
+    assert torch.equal(
+        seen_res[1][0, c_a.crop_atom_indices],
+        c_a.copy_resolved[1] & ex_hhb.features.atom_mask[0, c_a.crop_atom_indices],
+    )
+    assert torch.equal(
+        seen_res[1][0, c_c.crop_atom_indices],
+        c_c.copy_resolved[0] & ex_hhb.features.atom_mask[0, c_c.crop_atom_indices],
+    )
+
+    # Ligand CSR automorphism invariance through _train_branch (S=2 exercises sym_groups expand).
+    prot_small = parsed("1crn").select_tokens(np.arange(6))
+    cplx_lig = _append_all_atom_chains(
+        prot_small, entry_id="lig_sym", include_homomer=False, include_glycan=False, n_rna=1
+    )
+    ex_lig = featurize_complex(cplx_lig, full_complex=cplx_lig)
+    assert ex_lig.targets.sym_groups[0] is not None
+    sg_vals = ex_lig.targets.sym_groups[0][0].long()
+    a0, a1, a2, a3 = (int(x) for x in sg_vals[:4].tolist())
+    lig_orig = ex_lig.targets.coords @ rot.T + shift
+    lig_perm = ex_lig.targets.coords.clone()
+    lig_perm[0, [a0, a1, a2, a3]] = lig_perm[0, [a1, a0, a3, a2]]
+    lig_perm = lig_perm @ rot.T + shift
+
+    def run_lig(p_den: torch.Tensor, p_roll: torch.Tensor) -> FoldTrainOutput:
+        monkeypatch.setattr(model.structure_head, "denoise", lambda *_a, **_kw: p_den.clone())
+        monkeypatch.setattr(model.structure_head, "sample", lambda *_a, **_kw: p_roll.clone())
+        torch.manual_seed(99)
+        return model(
+            ex_lig.features,
+            targets=ex_lig.targets,
+            train=settings,
+            num_loops=1,
+            generator=torch.Generator().manual_seed(99),
+        )
+
+    out_lig_orig = run_lig(lig_orig.repeat(2, 1, 1), lig_orig)
+    out_lig_perm = run_lig(lig_perm.repeat(2, 1, 1), lig_perm)
+    assert out_lig_orig.metrics["diffusion_mse"] < 1e-5
+    assert out_lig_perm.metrics["diffusion_mse"] < 1e-5
+    for key in ("diffusion_mse", "smooth_lddt", "bond", "plddt", "pde", "pae"):
+        assert out_lig_perm.metrics[key] == pytest.approx(out_lig_orig.metrics[key], abs=1e-4), key
+    assert out_lig_perm.metrics["plddt"] < 1e-4
+    assert out_lig_perm.metrics["pde"] < 1e-4
+    assert out_lig_perm.metrics["pae"] < 1e-4
+
+    # E_atom == 0 with loss_bond=1.0 returns finite loss, bond metric 0.0, and finite grads.
+    monkeypatch.undo()
+    crn_ex = featurize_complex(parsed("1crn"))
+    assert crn_ex.targets.atom_bonds_mask.shape[1] == 0
+    model.zero_grad(set_to_none=True)
+    out_zero_bonds = model(
+        crn_ex.features,
+        targets=crn_ex.targets,
+        train=TrainSettings(
+            diffusion_samples=2,
+            confidence_rollout_steps=1,
+            weights=LossWeights(bond=1.0, interface_mse=0.5, confidence=1e-4),
+        ),
+        num_loops=1,
+    )
+    assert torch.isfinite(out_zero_bonds.loss) and out_zero_bonds.metrics["bond"] == 0.0
+    out_zero_bonds.loss.backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())

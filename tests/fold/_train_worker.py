@@ -26,6 +26,7 @@ def main(config_path: str, result_dir: str) -> None:
         loops: list[float] = []
         edr_passes: list[int | None] = []
         sigma_mean: list[float] = []
+        bond_losses: list[float] = []
 
         def step(self, model, batch):
             seen_edr: list[int | None] = []
@@ -44,6 +45,8 @@ def main(config_path: str, result_dir: str) -> None:
             self.loops.append(result.metrics["loops"])
             self.edr_passes.append(seen_edr[-1] if seen_edr else None)
             self.sigma_mean.append(result.metrics["sigma_mean"])
+            if "bond" in result.metrics:
+                self.bond_losses.append(result.metrics["bond"])
             return result
 
     task = _Recording()
@@ -64,6 +67,7 @@ def main(config_path: str, result_dir: str) -> None:
         "loops": task.loops,
         "edr_passes": task.edr_passes,
         "sigma_mean": task.sigma_mean,
+        "bond_losses": task.bond_losses,
         "ema_n_averaged": None if trainer._ema is None else int(trainer._ema.n_averaged),
         "is_ddp": type(trainer.model).__name__ == "DistributedDataParallel",
     }

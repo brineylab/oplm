@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import TYPE_CHECKING
 
+import numpy as np
+import pyarrow.parquet as pq
 import pytest
 import torch
 
 from oplm.config import FoldRunConfig
 from oplm.fold.configuration_fold import FoldConfig
+from oplm.fold.data.complex import ChainInfo, MolecularComplex, complex_to_row, rows_to_table
+from oplm.fold.data.vocab import RNA_RES_TYPES, UNK_RES_TYPE, MolType, encode_atom_name
 from oplm.fold.modeling_fold import OplmForFolding
 from oplm.fold.training import FoldTask, build_fold_config, load_initial_head, require_fold
 from oplm.training.task import StepResult
@@ -861,3 +866,347 @@ def test_step_draws_rank_identical_edr_passes_and_uniform_loops(
             torch.manual_seed(300 + i)
             task1.step(model1, batch)
     assert seen1 == seen0[6:10]
+
+
+def _make_all_atom_multimer(
+    prot: MolecularComplex, *, entry_id: str, n_rna: int = 2
+) -> MolecularComplex:
+    """Extend a real protein with a homodimer copy, RNA, symmetric ligand, glycan, bonds, ion."""
+    p_tok = prot.num_tokens
+    p_atom = prot.num_atoms
+    next_uid = int(prot.atom_ref_space_uid.max()) + 1 if p_atom > 0 else 0
+    next_ent = int(prot.token_entity_id.max()) + 1 if p_tok > 0 else 0
+
+    tok_res_type = list(prot.token_res_type.tolist())
+    tok_mol_type = list(prot.token_mol_type.tolist())
+    tok_asym_id = list(prot.token_asym_id.tolist())
+    tok_entity_id = list(prot.token_entity_id.tolist())
+    tok_sym_id = list(prot.token_sym_id.tolist())
+    tok_residue_idx = list(prot.token_residue_index.tolist())
+    tok_center = list(prot.token_center_atom.tolist())
+    tok_rep = list(prot.token_rep_atom.tolist())
+    tok_start = list(prot.token_atom_start.tolist())
+    tok_count = list(prot.token_atom_count.tolist())
+    tok_frame = prot.token_frame_atoms.tolist()
+    tok_frame_valid = list(prot.token_frame_valid.tolist())
+    tok_lm_pos = list(prot.token_lm_pos.tolist())
+    chains = list(prot.chains)
+
+    atom_coords = prot.atom_coords.tolist()
+    atom_resolved = list(prot.atom_resolved.tolist())
+    atom_plddt = list(prot.atom_plddt.tolist())
+    atom_element = list(prot.atom_element.tolist())
+    atom_charge = list(prot.atom_charge.tolist())
+    atom_names = prot.atom_name_chars.tolist()
+    atom_ref_pos = prot.atom_ref_pos.tolist()
+    atom_uid = list(prot.atom_ref_space_uid.tolist())
+    tb_src: list[int] = list(prot.token_bonds_src.tolist())
+    tb_dst: list[int] = list(prot.token_bonds_dst.tolist())
+    ab_src: list[int] = list(prot.atom_bonds_src.tolist())
+    ab_dst: list[int] = list(prot.atom_bonds_dst.tolist())
+
+    shift = np.asarray([10.0, -2.0, 1.5], dtype=np.float32)
+    b_asym = len(chains)
+    chains.append(ChainInfo("B", int(MolType.PROTEIN), prot.chains[0].protein_sequence))
+    for i in range(p_tok):
+        s = int(prot.token_atom_start[i])
+        cnt = int(prot.token_atom_count[i])
+        base = len(atom_coords)
+        tok_res_type.append(int(prot.token_res_type[i]))
+        tok_mol_type.append(int(prot.token_mol_type[i]))
+        tok_asym_id.append(b_asym)
+        tok_entity_id.append(int(prot.token_entity_id[i]))
+        tok_sym_id.append(1)
+        tok_residue_idx.append(int(prot.token_residue_index[i]))
+        tok_center.append(base + int(prot.token_center_atom[i]) - s)
+        tok_rep.append(base + int(prot.token_rep_atom[i]) - s)
+        tok_start.append(base)
+        tok_count.append(cnt)
+        f_row = prot.token_frame_atoms[i]
+        tok_frame.append([base + int(f_row[k]) - s for k in range(3)])
+        tok_frame_valid.append(bool(prot.token_frame_valid[i]))
+        tok_lm_pos.append(int(prot.token_lm_pos[i]))
+        for j in range(cnt):
+            a_src = s + j
+            atom_coords.append((prot.atom_coords[a_src] + shift).tolist())
+            atom_resolved.append(bool(prot.atom_resolved[a_src]))
+            atom_plddt.append(float(prot.atom_plddt[a_src]))
+            atom_element.append(int(prot.atom_element[a_src]))
+            atom_charge.append(int(prot.atom_charge[a_src]))
+            atom_names.append(prot.atom_name_chars[a_src].tolist())
+            atom_ref_pos.append(prot.atom_ref_pos[a_src].tolist())
+            atom_uid.append(next_uid)
+        next_uid += 1
+
+    rna_asym = len(chains)
+    rna_ent = next_ent
+    next_ent += 1
+    chains.append(ChainInfo("R", int(MolType.RNA), ""))
+    rna_codes = (RNA_RES_TYPES["A"], RNA_RES_TYPES["G"], RNA_RES_TYPES["C"])
+    for r_idx in range(n_rna):
+        base = len(atom_coords)
+        base_xyz = np.array([float(r_idx) * 4.5, 4.0, 0.5], dtype=np.float32)
+        offsets = np.array(
+            [[(j % 5) * 1.2, ((j // 5) % 5) * 1.2, (j // 25) * 1.2] for j in range(23)],
+            dtype=np.float32,
+        )
+        offsets[1] = np.array([1.4, 0.0, 0.0], dtype=np.float32)
+        offsets[2] = np.array([0.0, 1.5, 0.0], dtype=np.float32)
+        centered = offsets - offsets.mean(axis=0, keepdims=True)
+        tok_res_type.append(rna_codes[r_idx % len(rna_codes)])
+        tok_mol_type.append(int(MolType.RNA))
+        tok_asym_id.append(rna_asym)
+        tok_entity_id.append(rna_ent)
+        tok_sym_id.append(0)
+        tok_residue_idx.append(r_idx)
+        tok_center.append(base)
+        tok_rep.append(base + 1)
+        tok_start.append(base)
+        tok_count.append(23)
+        tok_frame.append([base, base + 1, base + 2])
+        tok_frame_valid.append(True)
+        tok_lm_pos.append(-1)
+        for j in range(23):
+            atom_coords.append((base_xyz + offsets[j]).tolist())
+            atom_resolved.append(True)
+            atom_plddt.append(1.0)
+            atom_element.append(7 if j % 4 == 0 else (8 if j % 4 == 1 else 6))
+            atom_charge.append(0)
+            atom_names.append(list(encode_atom_name(f"N{j:02d}" if j % 2 == 0 else f"C{j:02d}")))
+            atom_ref_pos.append(centered[j].tolist())
+            atom_uid.append(next_uid)
+        next_uid += 1
+
+    lig_asym = len(chains)
+    lig_ent = next_ent
+    next_ent += 1
+    chains.append(ChainInfo("L", int(MolType.LIGAND), ""))
+    lig_uid = next_uid
+    next_uid += 1
+    lig_tok_start = len(tok_res_type)
+    lig_atom_start = len(atom_coords)
+    lig_xyz = np.array(
+        [[2.0, 2.0, 0.0], [2.0, 4.4, 0.0], [3.4, 2.0, 0.5], [3.4, 4.4, 0.5]], dtype=np.float32
+    )
+    lig_ref = lig_xyz - lig_xyz.mean(axis=0, keepdims=True)
+    for j, (name, elem) in enumerate((("C1", 6), ("C2", 6), ("O1", 8), ("O2", 8))):
+        a_idx = len(atom_coords)
+        tok_res_type.append(UNK_RES_TYPE)
+        tok_mol_type.append(int(MolType.LIGAND))
+        tok_asym_id.append(lig_asym)
+        tok_entity_id.append(lig_ent)
+        tok_sym_id.append(0)
+        tok_residue_idx.append(0)
+        tok_center.append(a_idx)
+        tok_rep.append(a_idx)
+        tok_start.append(a_idx)
+        tok_count.append(1)
+        tok_frame.append([lig_atom_start, lig_atom_start + 1, lig_atom_start + 2])
+        tok_frame_valid.append(True)
+        tok_lm_pos.append(-1)
+        atom_coords.append(lig_xyz[j].tolist())
+        atom_resolved.append(True)
+        atom_plddt.append(1.0)
+        atom_element.append(elem)
+        atom_charge.append(0)
+        atom_names.append(list(encode_atom_name(name)))
+        atom_ref_pos.append(lig_ref[j].tolist())
+        atom_uid.append(lig_uid)
+    for u, v in ((0, 1), (0, 2), (1, 3)):
+        tb_src.append(lig_tok_start + u)
+        tb_dst.append(lig_tok_start + v)
+        ab_src.append(lig_atom_start + u)
+        ab_dst.append(lig_atom_start + v)
+    tb_src.append(0)
+    tb_dst.append(lig_tok_start)
+    ab_src.append(int(prot.token_center_atom[0]))
+    ab_dst.append(lig_atom_start)
+    a0, a1, a2, a3 = (lig_atom_start + k for k in range(4))
+    sym_groups = np.asarray([a0, a1, a2, a3, a1, a0, a3, a2], dtype=np.int32)
+    sym_offsets = np.asarray([0, 4, 2], dtype=np.int32)
+
+    gly_asym = len(chains)
+    gly_ent = next_ent
+    next_ent += 1
+    chains.append(ChainInfo("G", int(MolType.LIGAND), ""))
+    gly_uid = next_uid
+    next_uid += 1
+    gly_tok_start = len(tok_res_type)
+    gly_atom_start = len(atom_coords)
+    gly_xyz = np.array([[5.0, 2.0, 3.0], [6.4, 2.0, 3.2]], dtype=np.float32)
+    gly_ref = gly_xyz - gly_xyz.mean(axis=0, keepdims=True)
+    for j, (name, elem) in enumerate((("C1", 6), ("O1", 8))):
+        a_idx = len(atom_coords)
+        tok_res_type.append(UNK_RES_TYPE)
+        tok_mol_type.append(int(MolType.LIGAND))
+        tok_asym_id.append(gly_asym)
+        tok_entity_id.append(gly_ent)
+        tok_sym_id.append(0)
+        tok_residue_idx.append(0)
+        tok_center.append(a_idx)
+        tok_rep.append(a_idx)
+        tok_start.append(a_idx)
+        tok_count.append(1)
+        tok_frame.append([a_idx, a_idx, a_idx])
+        tok_frame_valid.append(False)
+        tok_lm_pos.append(-1)
+        atom_coords.append(gly_xyz[j].tolist())
+        atom_resolved.append(True)
+        atom_plddt.append(1.0)
+        atom_element.append(elem)
+        atom_charge.append(0)
+        atom_names.append(list(encode_atom_name(name)))
+        atom_ref_pos.append(gly_ref[j].tolist())
+        atom_uid.append(gly_uid)
+    tb_src.extend([gly_tok_start, 1])
+    tb_dst.extend([gly_tok_start + 1, gly_tok_start])
+    ab_src.extend([gly_atom_start, int(prot.token_center_atom[1])])
+    ab_dst.extend([gly_atom_start + 1, gly_atom_start])
+
+    ion_asym = len(chains)
+    ion_ent = next_ent
+    chains.append(ChainInfo("Z", int(MolType.LIGAND), ""))
+    ion_atom = len(atom_coords)
+    tok_res_type.append(UNK_RES_TYPE)
+    tok_mol_type.append(int(MolType.LIGAND))
+    tok_asym_id.append(ion_asym)
+    tok_entity_id.append(ion_ent)
+    tok_sym_id.append(0)
+    tok_residue_idx.append(0)
+    tok_center.append(ion_atom)
+    tok_rep.append(ion_atom)
+    tok_start.append(ion_atom)
+    tok_count.append(1)
+    tok_frame.append([ion_atom, ion_atom, ion_atom])
+    tok_frame_valid.append(False)
+    tok_lm_pos.append(-1)
+    atom_coords.append([1.0, 3.0, 2.0])
+    atom_resolved.append(True)
+    atom_plddt.append(1.0)
+    atom_element.append(30)
+    atom_charge.append(2)
+    atom_names.append(list(encode_atom_name("ZN")))
+    atom_ref_pos.append([0.0, 0.0, 0.0])
+    atom_uid.append(next_uid)
+
+    return MolecularComplex(
+        id=entry_id,
+        is_distillation=False,
+        token_res_type=np.asarray(tok_res_type, dtype=np.int8),
+        token_mol_type=np.asarray(tok_mol_type, dtype=np.int8),
+        token_asym_id=np.asarray(tok_asym_id, dtype=np.int32),
+        token_entity_id=np.asarray(tok_entity_id, dtype=np.int32),
+        token_sym_id=np.asarray(tok_sym_id, dtype=np.int32),
+        token_residue_index=np.asarray(tok_residue_idx, dtype=np.int32),
+        token_center_atom=np.asarray(tok_center, dtype=np.int32),
+        token_rep_atom=np.asarray(tok_rep, dtype=np.int32),
+        token_atom_start=np.asarray(tok_start, dtype=np.int32),
+        token_atom_count=np.asarray(tok_count, dtype=np.int32),
+        token_frame_atoms=np.asarray(tok_frame, dtype=np.int32),
+        token_frame_valid=np.asarray(tok_frame_valid, dtype=np.bool_),
+        token_lm_pos=np.asarray(tok_lm_pos, dtype=np.int32),
+        atom_coords=np.asarray(atom_coords, dtype=np.float32),
+        atom_resolved=np.asarray(atom_resolved, dtype=np.bool_),
+        atom_plddt=np.asarray(atom_plddt, dtype=np.float32),
+        atom_element=np.asarray(atom_element, dtype=np.uint8),
+        atom_charge=np.asarray(atom_charge, dtype=np.int8),
+        atom_name_chars=np.asarray(atom_names, dtype=np.uint8),
+        atom_ref_pos=np.asarray(atom_ref_pos, dtype=np.float32),
+        atom_ref_space_uid=np.asarray(atom_uid, dtype=np.int32),
+        token_bonds_src=np.asarray(tb_src, dtype=np.int32),
+        token_bonds_dst=np.asarray(tb_dst, dtype=np.int32),
+        atom_bonds_src=np.asarray(ab_src, dtype=np.int32),
+        atom_bonds_dst=np.asarray(ab_dst, dtype=np.int32),
+        chains=chains,
+        sym_atom_groups=sym_groups,
+        sym_group_offsets=sym_offsets,
+    )
+
+
+def test_trainer_all_atom_multimer_overfit_and_resume(
+    tmp_path: Path, parsed, lm_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v2 shard with protein+RNA+ligand+glycan+bonds+ion+homodimer trains and resumes cleanly."""
+    from oplm.fold.data.dataset import StructureDataset
+    from oplm.training.trainer import Trainer
+
+    configure_accelerator_device("cpu", monkeypatch)
+    shard_dir = tmp_path / "all_atom_shards"
+    shard_dir.mkdir()
+    small = _make_all_atom_multimer(
+        parsed("1crn").select_tokens(np.arange(6)), entry_id="aa_small", n_rna=2
+    )
+    large = _make_all_atom_multimer(
+        parsed("1crn").select_tokens(np.arange(18)), entry_id="aa_large", n_rna=4
+    )
+    pq.write_table(
+        rows_to_table([complex_to_row(small), complex_to_row(large)]),
+        shard_dir / "shard-00000.parquet",
+        row_group_size=1,
+    )
+
+    def make_cfg(out_dir: Path, *, max_steps: int, resume_from: str | None = None):
+        cfg = tiny_fold_run_cfg(
+            out_dir,
+            shard_dir,
+            lm_dir,
+            max_steps=max_steps,
+            batch_size=1,
+            save_every=2,
+            seed=5,
+            ema_decay=0.5,
+            resume_from=resume_from,
+        )
+        assert cfg.fold is not None
+        cfg.fold.crop_size = 32
+        cfg.fold.contiguous_prob = 0.25
+        cfg.fold.spatial_prob = 0.35
+        cfg.fold.interface_prob = 0.40
+        cfg.fold.atoms_per_token_budget = 24
+        cfg.fold.loss_bond = 1.0
+        cfg.fold.interface_mse_weight = 0.5
+        cfg.fold.protein_mse_weight = 1.0
+        cfg.fold.dna_mse_weight = 4.0
+        cfg.fold.rna_mse_weight = 6.0
+        cfg.fold.ligand_mse_weight = 8.0
+        cfg.fold.diffusion_samples = 2
+        cfg.fold.diffusion_microbatch = 1
+        cfg.fold.confidence_rollout_steps = 1
+        return cfg
+
+    # Verify FoldTask forwards cropping/budget knobs into StructureDataset and weights into model.
+    probe_task = FoldTask()
+    probe_cfg = make_cfg(tmp_path / "probe", max_steps=1)
+    probe_task.build_model(probe_cfg, None)
+    assert probe_task.settings.weights.bond == 1.0
+    assert probe_task.settings.weights.interface_mse == 0.5
+    assert probe_task.settings.weights.protein_mse == 1.0
+    assert probe_task.settings.weights.dna_mse == 4.0
+    assert probe_task.settings.weights.rna_mse == 6.0
+    assert probe_task.settings.weights.ligand_mse == 8.0
+    probe_loader = probe_task.build_dataloader(probe_cfg)
+    assert isinstance(probe_loader.dataset, StructureDataset)
+    assert probe_loader.dataset._contiguous_prob == 0.25
+    assert probe_loader.dataset._spatial_prob == 0.35
+    assert probe_loader.dataset._interface_prob == 0.40
+    assert probe_loader.dataset._atoms_per_token_budget == 24
+
+    full_task = _Recording()
+    full_cb = FullRecordingCallback()
+    Trainer(make_cfg(tmp_path / "full", max_steps=4), task=full_task, callbacks=[full_cb]).train()
+    assert len(full_cb.train_logs) == 4
+    for _, metrics in full_cb.train_logs:
+        assert math.isfinite(metrics["train/loss"])
+        assert "train/bond" in metrics and math.isfinite(metrics["train/bond"])
+
+    first_task = _Recording()
+    Trainer(make_cfg(tmp_path / "split", max_steps=2), task=first_task).train()
+    ckpt = tmp_path / "split" / "checkpoint-2"
+    second_task = _Recording()
+    resumed = Trainer(
+        make_cfg(tmp_path / "split", max_steps=4, resume_from=str(ckpt)), task=second_task
+    )
+    assert resumed.global_step == 2
+    resumed.train()
+    assert first_task.ids + second_task.ids == full_task.ids
+    assert int(resumed._ema.n_averaged) == 4

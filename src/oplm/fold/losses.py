@@ -748,8 +748,7 @@ def pde_loss(
 def resolved_loss(logits: Tensor, resolved: Tensor, atom_mask: Tensor) -> Tensor:
     """Per-rollout two-class cross-entropy ``(N,)``; class 0 is "resolved"."""
     with fp32_autocast_off(logits.device):
-        k = logits.shape[0] // resolved.shape[0]
-        res, am = _repeat(k, resolved, atom_mask)
+        res, am = _match_rows(logits.shape[0], resolved, atom_mask)
         ce = F.cross_entropy(
             logits.float().reshape(-1, 2), (~res).long().reshape(-1), reduction="none"
         )
