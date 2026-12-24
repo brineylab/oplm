@@ -650,6 +650,42 @@ def test_load_initial_head_additive_stage2_and_strict_mismatch(tmp_path: Path) -
     with pytest.raises(ValueError, match="edr_enabled"):
         load_initial_head(stage2_dir, stage1_cfg)
 
+    # False -> True confidence allows Stage-2 confidence-only overrides (e.g. pairformer, blocks=2).
+    stage2_pf_cfg = build_fold_config(
+        FoldRunConfig(
+            model={
+                **TINY_FOLD_MODEL,
+                "edr_enabled": True,
+                "confidence_enabled": True,
+                "confidence_block_type": "pairformer",
+                "confidence_blocks": 2,
+            }
+        ),
+        lm=tiny_lm(),
+    )
+    loaded_pf = load_initial_head(stage1_dir, stage2_pf_cfg)
+    assert loaded_pf.config.confidence_block_type == "pairformer"
+    assert loaded_pf.confidence_head is not None
+    assert loaded_pf.confidence_head.is_pairformer is True
+    assert len(loaded_pf.confidence_head.folding_trunk.layers) == 2
+    for k, v in source.state_dict().items():
+        assert torch.equal(v, loaded_pf.state_dict()[k]), k
+
+    # True -> True confidence still rejects changing confidence_blocks.
+    stage2_more_conf_cfg = build_fold_config(
+        FoldRunConfig(
+            model={
+                **TINY_FOLD_MODEL,
+                "edr_enabled": True,
+                "confidence_enabled": True,
+                "confidence_blocks": 2,
+            }
+        ),
+        lm=tiny_lm(),
+    )
+    with pytest.raises(ValueError, match="confidence_blocks"):
+        load_initial_head(stage2_dir, stage2_more_conf_cfg)
+
     # Unexpected key is rejected.
     extra_dir = tmp_path / "extra"
     stage2_tensors = load_file(str(stage2_dir / "model.safetensors"))
@@ -690,8 +726,14 @@ def test_build_fold_config_no_lm_validation() -> None:
     """fold.lm=None sets use_lm=False and rejects conflicting explicit use_lm flags."""
     cfg_no_lm = build_fold_config(FoldRunConfig(lm=None, model=dict(TINY_FOLD_MODEL)))
     assert cfg_no_lm.use_lm is False and cfg_no_lm.lm_name_or_path is None
+    cfg_no_lm_false = build_fold_config(
+        FoldRunConfig(lm=None, model={**TINY_FOLD_MODEL, "use_lm": False})
+    )
+    assert cfg_no_lm_false.use_lm is False
     with pytest.raises(ValueError, match="use_lm"):
         build_fold_config(FoldRunConfig(lm=None, model={**TINY_FOLD_MODEL, "use_lm": True}))
+    with pytest.raises(ValueError, match="use_lm"):
+        build_fold_config(FoldRunConfig(lm=None, model={**TINY_FOLD_MODEL, "use_lm": "true"}))
     with pytest.raises(ValueError, match="use_lm"):
         build_fold_config(FoldRunConfig(lm="x", model={**TINY_FOLD_MODEL, "use_lm": False}))
 

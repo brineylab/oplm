@@ -83,6 +83,20 @@ _STAGE_MUTABLE_FIELDS = (
     "train_noise_log_mean",
     "train_noise_log_std",
 )
+_CONFIDENCE_ONLY_FIELDS = frozenset(
+    {
+        "confidence_block_type",
+        "confidence_single_residual",
+        "confidence_blocks",
+        "plddt_bins",
+        "pae_bins",
+        "pde_bins",
+        "pae_max_dist",
+        "confidence_dist_bins",
+        "confidence_min_dist",
+        "confidence_max_dist",
+    }
+)
 _MASK32 = 0xFFFF_FFFF
 
 
@@ -159,7 +173,7 @@ def build_fold_config(run: FoldRunConfig, *, lm: nn.Module | None = None) -> Fol
             "use fold.lm / fold.lm_revision / fold.lm_max_chain_length"
         )
     if run.lm is None:
-        if overrides.get("use_lm") is True:
+        if "use_lm" in overrides and overrides["use_lm"] is not False:
             raise ValueError("fold.lm=None requires use_lm=False (or omit use_lm)")
         overrides["use_lm"] = False
     elif overrides.get("use_lm") is False:
@@ -200,6 +214,7 @@ def load_initial_head(source: Path | str, target: FoldConfig) -> OplmForFolding:
         mutable.add("edr_enabled")
     if enable_confidence:
         mutable.add("confidence_enabled")
+        mutable.update(_CONFIDENCE_ONLY_FIELDS)
     architecture = [
         name
         for name, p in inspect.signature(FoldConfig.__init__).parameters.items()
@@ -222,6 +237,9 @@ def load_initial_head(source: Path | str, target: FoldConfig) -> OplmForFolding:
     # with the new stage's settings; clear lm_name_or_path so nothing attaches an LM here.
     for name in _STAGE_MUTABLE_FIELDS:
         setattr(saved, name, getattr(target, name))
+    if enable_confidence:
+        for name in _CONFIDENCE_ONLY_FIELDS:
+            setattr(saved, name, getattr(target, name))
     saved.edr_enabled = target.edr_enabled
     saved.confidence_enabled = target.confidence_enabled
     saved.lm_name_or_path = None
