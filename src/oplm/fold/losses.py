@@ -43,10 +43,13 @@ from oplm.fold.diffusion import weighted_rigid_align
 from oplm.fold.trunk import fp32_autocast_off
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from torch import Tensor
 
 __all__ = [
     "LossWeights",
+    "bond_loss",
     "diffusion_mse",
     "distogram_loss",
     "edm_weight",
@@ -136,6 +139,36 @@ def _gather_atoms(values: Tensor, index: Tensor) -> Tensor:
     return torch.gather(values, 1, index[..., None].expand(-1, -1, values.shape[-1]))
 
 
+def _parse_csr_sym_groups(
+    groups: Tensor, offsets: Tensor, num_atoms: int, device: torch.device
+) -> list[Tensor]:
+    """Validate one CSR ``(groups, offsets)`` tuple and return ``(n_perms, n_atoms)`` tensors."""
+    if offsets.numel() % 3 != 0:
+        raise ValueError(f"sym_group_offsets length must be a multiple of 3, got {offsets.numel()}")
+    if offsets.numel() == 0:
+        return []
+    groups_dev = groups.reshape(-1).to(device=device, dtype=torch.long)
+    total_groups = groups_dev.numel()
+    triplets = offsets.detach().cpu().reshape(-1).tolist()
+    parsed: list[Tensor] = []
+    for i in range(0, len(triplets), 3):
+        start, n_atoms, n_perms = int(triplets[i]), int(triplets[i + 1]), int(triplets[i + 2])
+        if start < 0 or n_atoms <= 0 or n_perms <= 0:
+            raise ValueError(
+                f"invalid sym_group triplet (start={start}, n_atoms={n_atoms}, n_perms={n_perms})"
+            )
+        end = start + n_perms * n_atoms
+        if end > total_groups:
+            raise ValueError(
+                f"sym_group slice [{start}:{end}] exceeds groups length {total_groups}"
+            )
+        perms = groups_dev[start:end].view(n_perms, n_atoms)
+        if bool(((perms < 0) | (perms >= num_atoms)).any()):
+            raise ValueError(f"sym_group atom indices must lie in [0, {num_atoms})")
+        parsed.append(perms)
+    return parsed
+
+
 def resolve_symmetric_atoms(
     pred: Tensor,
     target: Tensor,
@@ -144,14 +177,21 @@ def resolve_symmetric_atoms(
     token_mask: Tensor,
     atom_to_token: Tensor,
     atom_mask: Tensor,
+    *,
+    sym_groups: Sequence[tuple[Tensor, Tensor] | None] | None = None,
 ) -> Tensor:
-    """Resolve planar C2 side-chain atom ambiguities (ARG, ASP, GLU, PHE, TYR) on ``target``.
+    """Resolve planar C2 side-chain (ARG, ASP, GLU, PHE, TYR) and CSR ligand/glycan symmetries.
 
     Aligns ``target`` onto detached ``pred`` using non-swappable masked atoms (so rigid
-    transformations and flipped rotamers do not perturb the frame) and independently chooses
-    between keeping or flipping each symmetric residue's coupled swap pairs. A residue may swap
-    only when every atom in its swap pairs is masked-in, preventing a resolved atom from ever
-    being paired with an unresolved ``(0, 0, 0)`` coordinate.
+    transformations and flipped rotamers do not perturb the frame; falls back to all masked atoms
+    when fewer than 3 anchors exist) and independently chooses the minimum-error automorphism for
+    each symmetric residue or CSR component. A residue or component may swap only when every atom
+    in its permutations is masked-in, preventing a resolved atom from ever being paired with an
+    unresolved ``(0, 0, 0)`` coordinate.
+
+    ``sym_groups``, when non-empty, has length ``target.shape[0]`` (broadcast to ``N``) or ``N``,
+    with each non-``None`` entry holding ``(groups, offsets)`` CSR tensors of ``(start, n_atoms,
+    n_perms)`` triplets.
 
     Returns a detached ``(N, A, 3)`` fp32 copy of ``target`` in its original coordinate frame.
     """
@@ -163,6 +203,25 @@ def resolve_symmetric_atoms(
         )
         t_fp32 = t_coords.float()
         L = r_type.shape[1]
+
+        has_csr = False
+        csr_by_sample: list[list[Tensor] | None] = []
+        if sym_groups:
+            sg_len = len(sym_groups)
+            if sg_len not in (target.shape[0], N):
+                raise ValueError(
+                    f"sym_groups length {sg_len} must match target batch {target.shape[0]} "
+                    f"or pred batch {N}"
+                )
+            if any(entry is not None for entry in sym_groups):
+                parsed_entries = [
+                    None if entry is None else _parse_csr_sym_groups(entry[0], entry[1], A, device)
+                    for entry in sym_groups
+                ]
+                repeat = 1 if sg_len == N else N // sg_len
+                csr_by_sample = [parsed_entries[n // repeat] for n in range(N)]
+                has_csr = any(entries for entries in csr_by_sample)
+
         if A == 0 or L == 0:
             return t_fp32.detach()
 
@@ -185,7 +244,24 @@ def resolve_symmetric_atoms(
         )
         partner_idx = (torch.arange(A, device=device)[None, :] + partner_offset).clamp(0, A - 1)
 
-        anchor_m = m & ~swappable
+        csr_active: list[tuple[int, list[Tensor]]] = []
+        if has_csr:
+            csr_swappable = torch.zeros(N, A, dtype=torch.bool, device=device)
+            for n, entries in enumerate(csr_by_sample):
+                if not entries:
+                    continue
+                active_n: list[Tensor] = []
+                for perms in entries:
+                    if perms.shape[0] <= 1 or not bool(m[n, perms].all()):
+                        continue
+                    csr_swappable[n, perms.reshape(-1)] = True
+                    active_n.append(perms)
+                if active_n:
+                    csr_active.append((n, active_n))
+            anchor_m = m & ~(swappable | csr_swappable)
+        else:
+            anchor_m = m & ~swappable
+
         align_w = torch.where(anchor_m.sum(dim=-1, keepdim=True) >= 3, anchor_m, m).float()
         p_fp32 = pred.detach().float()
         t_aligned = weighted_rigid_align(t_fp32, p_fp32, align_w)
@@ -202,7 +278,49 @@ def resolve_symmetric_atoms(
         )
         do_swap_tok = can_swap_tok & (err_swap_tok < err_keep_tok)
         do_swap_atom = do_swap_tok.gather(1, a2t) & swappable
-        return torch.where(do_swap_atom[..., None], t_swapped, t_fp32).detach()
+        t_out = torch.where(do_swap_atom[..., None], t_swapped, t_fp32)
+        for n, active_groups in csr_active:
+            for perms in active_groups:
+                base_idx = perms[0]
+                err = ((p_fp32[n, base_idx][None] - t_aligned[n, perms]) ** 2).sum((-1, -2))
+                best = int(torch.argmin(err).item())
+                t_out[n, base_idx] = t_fp32[n, perms[best]]
+        return t_out.detach()
+
+
+def bond_loss(
+    pred: Tensor,
+    target: Tensor,
+    resolved: Tensor,
+    src: Tensor,
+    dst: Tensor,
+    bond_mask: Tensor,
+) -> Tensor:
+    """Per-sample masked MSE between predicted and reference covalent bond lengths ``(N,)``.
+
+    Broadcasts base-batch ``(B, ...)`` tensors to ``N = pred.shape[0]``. Returns a finite fp32
+    zero still connected to ``pred`` when ``E == 0``, ``A == 0``, or no valid bond exists.
+    """
+    with fp32_autocast_off(pred.device):
+        N, A, _ = pred.shape
+        t_coords, res, s_idx, d_idx, b_mask = _match_rows(N, target, resolved, src, dst, bond_mask)
+        zero_hook = pred[:, :0].sum(dim=(1, 2)).float()
+        if b_mask.shape[1] == 0 or A == 0:
+            return pred.new_zeros((N,), dtype=torch.float32) + zero_hook
+        bm = b_mask.bool()
+        safe_src = torch.where(bm, s_idx.long(), 0)
+        safe_dst = torch.where(bm, d_idx.long(), 0)
+        res_bool = res.bool()
+        valid = bm & _gather_atoms(res_bool, safe_src) & _gather_atoms(res_bool, safe_dst)
+        p_fp32 = pred.float()
+        t_fp32 = t_coords.float()
+        p_src = _gather_atoms(p_fp32, safe_src)
+        p_dst = _gather_atoms(p_fp32, safe_dst)
+        t_src = _gather_atoms(t_fp32, safe_src)
+        t_dst = _gather_atoms(t_fp32, safe_dst)
+        d_pred = torch.sqrt(((p_src - p_dst) ** 2).sum(-1) + 1e-8)
+        d_true = torch.sqrt(((t_src - t_dst) ** 2).sum(-1) + 1e-8)
+        return masked_mean((d_pred - d_true) ** 2, valid, (-1,)) + zero_hook
 
 
 def diffusion_mse(pred: Tensor, target: Tensor, weights: Tensor) -> Tensor:

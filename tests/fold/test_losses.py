@@ -14,6 +14,7 @@ from oplm.fold.data.featurize import featurize_complex
 from oplm.fold.diffusion import random_rotations
 from oplm.fold.losses import (
     LossWeights,
+    bond_loss,
     diffusion_mse,
     distogram_loss,
     edm_weight,
@@ -22,6 +23,7 @@ from oplm.fold.losses import (
     pair_distances,
     pde_loss,
     plddt_loss,
+    resolve_symmetric_atoms,
     resolved_loss,
     smooth_lddt,
     token_frames,
@@ -591,3 +593,329 @@ def test_empty_mask_smooth_lddt_and_plddt_stay_fp32_and_ignore_masked_inf() -> N
     assert p_loss.dtype == torch.float32 and torch.equal(p_loss, torch.zeros(1))
     p_loss.sum().backward()
     assert logits_bf16.grad is not None and torch.isfinite(logits_bf16.grad).all()
+
+
+def test_resolve_symmetric_atoms_ligand_csr_automorphism_invariance() -> None:
+    """CSR ligand automorphisms pick the optimal perm, skip partial resolution, and broadcast."""
+    # 5 asymmetric anchor atoms (0..4) + 4 symmetric ligand atoms (5..8).
+    target = torch.tensor(
+        [
+            [
+                [0.0, 0.0, 0.0],
+                [1.8, 0.2, 0.1],
+                [0.4, 2.3, -0.3],
+                [-1.1, 0.7, 1.9],
+                [2.5, -1.4, 0.8],
+                [5.0, 0.0, 0.0],
+                [5.0, 2.4, 0.0],
+                [6.4, 0.0, 0.5],
+                [6.4, 2.4, 0.5],
+            ]
+        ],
+        dtype=torch.float32,
+    )
+    mask = torch.ones(1, 9, dtype=torch.bool)
+    res_type = torch.zeros(1, 2, dtype=torch.long)  # non-5-AA tokens (e.g. UNK / ligand)
+    token_mask = torch.ones(1, 2, dtype=torch.bool)
+    atom_to_token = torch.tensor([[0, 0, 0, 0, 0, 1, 1, 1, 1]], dtype=torch.long)
+    atom_mask = torch.ones(1, 9, dtype=torch.bool)
+
+    # 2 automorphisms on atoms [5, 6, 7, 8]: identity and (5<->6, 7<->8).
+    groups = torch.tensor([5, 6, 7, 8, 6, 5, 8, 7], dtype=torch.int32)
+    offsets = torch.tensor([0, 4, 2], dtype=torch.int32)
+
+    permuted = target.clone()
+    permuted[0, [5, 6, 7, 8]] = target[0, [6, 5, 8, 7]]
+    rot = random_rotations(
+        1, device=target.device, dtype=target.dtype, generator=torch.Generator().manual_seed(13)
+    )
+    pred = torch.einsum("bad,bds->bas", permuted, rot) + torch.tensor([[[-6.0, 3.5, 9.0]]])
+
+    assert float(diffusion_mse(pred, target, mask.float())) > 1e-2
+
+    # Empty / all-None sym_groups behave identically to None.
+    for empty_sg in (None, [], [None]):
+        out_none = resolve_symmetric_atoms(
+            pred, target, mask, res_type, token_mask, atom_to_token, atom_mask, sym_groups=empty_sg
+        )
+        assert torch.equal(out_none, target)
+
+    # Anchor atoms stay excluded from alignment while CSR picks the exact automorphism.
+    resolved = resolve_symmetric_atoms(
+        pred,
+        target,
+        mask,
+        res_type,
+        token_mask,
+        atom_to_token,
+        atom_mask,
+        sym_groups=[(groups, offsets)],
+    )
+    assert resolved.dtype == torch.float32 and not resolved.requires_grad
+    torch.testing.assert_close(resolved, permuted)
+    assert float(diffusion_mse(pred, resolved, mask.float())) < 1e-5
+
+    # Anchor exclusion: distort symmetric ligand coords in pred so rigid alignment on anchors
+    # still aligns the frame exactly (whereas including ligand atoms would tilt the frame).
+    distorted = permuted.clone()
+    distorted[0, [5, 7]] += torch.tensor([0.0, 4.0, 0.0])
+    pred_distorted = torch.einsum("bad,bds->bas", distorted, rot) + torch.tensor(
+        [[[2.0, -1.0, 4.0]]]
+    )
+    out_distorted = resolve_symmetric_atoms(
+        pred_distorted,
+        target,
+        mask,
+        res_type,
+        token_mask,
+        atom_to_token,
+        atom_mask,
+        sym_groups=[(groups, offsets)],
+    )
+    torch.testing.assert_close(out_distorted, permuted)
+
+    # Partial-resolution guard: unresolved atom 8 at (0,0,0) skips swap even if pred pulls atom 7.
+    partial_target = target.clone()
+    partial_mask = mask.clone()
+    partial_mask[0, 8] = False
+    partial_target[0, 8] = 0.0
+    partial_pred = partial_target.clone()
+    partial_pred[0, 7] = 0.0
+    out_partial = resolve_symmetric_atoms(
+        partial_pred,
+        partial_target,
+        partial_mask,
+        res_type,
+        token_mask,
+        atom_to_token,
+        atom_mask,
+        sym_groups=[(groups, offsets)],
+    )
+    assert torch.equal(out_partial, partial_target)
+
+    # Standalone symmetric ligand (0 anchors -> fallback alignment on m stays well-conditioned).
+    lig_target = target[:, 5:]
+    lig_permuted = permuted[:, 5:]
+    lig_pred = torch.einsum("bad,bds->bas", lig_permuted, rot) + torch.tensor([[[1.0, 2.0, 3.0]]])
+    lig_groups = torch.tensor([0, 1, 2, 3, 1, 0, 3, 2], dtype=torch.int32)
+    lig_resolved = resolve_symmetric_atoms(
+        lig_pred,
+        lig_target,
+        torch.ones(1, 4, dtype=torch.bool),
+        torch.zeros(1, 1, dtype=torch.long),
+        torch.ones(1, 1, dtype=torch.bool),
+        torch.zeros(1, 4, dtype=torch.long),
+        torch.ones(1, 4, dtype=torch.bool),
+        sym_groups=[(lig_groups, offsets)],
+    )
+    assert torch.isfinite(lig_resolved).all()
+    assert float(diffusion_mse(lig_pred, lig_resolved, torch.ones(1, 4))) < 1e-5
+
+    # Multi-sample N = B * S broadcast (B=2, S=2 -> N=4; row 0 has CSR, row 1 has None).
+    target_b2 = target.repeat(2, 1, 1)
+    mask_b2 = mask.repeat(2, 1)
+    res_b2 = res_type.repeat(2, 1)
+    tok_b2 = token_mask.repeat(2, 1)
+    a2t_b2 = atom_to_token.repeat(2, 1)
+    am_b2 = atom_mask.repeat(2, 1)
+    pred_n4 = torch.cat([pred, target, pred, target], dim=0)
+    out_n4 = resolve_symmetric_atoms(
+        pred_n4,
+        target_b2,
+        mask_b2,
+        res_b2,
+        tok_b2,
+        a2t_b2,
+        am_b2,
+        sym_groups=[(groups, offsets), None],
+    )
+    torch.testing.assert_close(out_n4[0], permuted[0])
+    torch.testing.assert_close(out_n4[1], target[0])
+    torch.testing.assert_close(out_n4[2], target[0])  # row 1 of B=2 has sym_groups=None
+    torch.testing.assert_close(out_n4[3], target[0])
+
+    # Explicit N-length sym_groups (one entry per rollout) and n_perms=1 identity triplet.
+    id_offsets = torch.tensor([0, 4, 1], dtype=torch.int32)
+    out_n4_explicit = resolve_symmetric_atoms(
+        pred_n4,
+        target_b2,
+        mask_b2,
+        res_b2,
+        tok_b2,
+        a2t_b2,
+        am_b2,
+        sym_groups=[(groups, offsets), (groups[:4], id_offsets), None, (groups, offsets)],
+    )
+    torch.testing.assert_close(out_n4_explicit[0], permuted[0])
+    torch.testing.assert_close(out_n4_explicit[1], target[0])  # n_perms=1 -> unchanged
+    torch.testing.assert_close(out_n4_explicit[2], target[0])
+    torch.testing.assert_close(out_n4_explicit[3], target[0])
+
+    # Validation errors on bad sym_groups length and malformed CSR tuples.
+    with pytest.raises(ValueError, match="sym_groups length"):
+        resolve_symmetric_atoms(
+            pred_n4,
+            target_b2,
+            mask_b2,
+            res_b2,
+            tok_b2,
+            a2t_b2,
+            am_b2,
+            sym_groups=[None, None, None],
+        )
+    for bad_groups, bad_offsets in (
+        (groups, torch.tensor([0, 4], dtype=torch.int32)),  # not divisible by 3
+        (groups, torch.tensor([-1, 4, 2], dtype=torch.int32)),  # negative start
+        (groups, torch.tensor([0, 0, 2], dtype=torch.int32)),  # n_atoms <= 0
+        (groups, torch.tensor([0, 4, 0], dtype=torch.int32)),  # n_perms <= 0
+        (groups, torch.tensor([2, 4, 2], dtype=torch.int32)),  # exceeds groups.numel()
+        (torch.tensor([5, 6, 7, 9, 6, 5, 9, 7], dtype=torch.int32), offsets),  # OOB index
+        (torch.tensor([5, 6, 7, -1, 6, 5, -1, 7], dtype=torch.int32), offsets),  # negative index
+    ):
+        with pytest.raises(ValueError):
+            resolve_symmetric_atoms(
+                pred,
+                target,
+                mask,
+                res_type,
+                token_mask,
+                atom_to_token,
+                atom_mask,
+                sym_groups=[(bad_groups, bad_offsets)],
+            )
+
+
+def test_resolve_symmetric_atoms_combined_5aa_and_ligand_csr(batch: FoldBatch) -> None:
+    """5-AA planar C2 swaps and ligand CSR automorphisms resolve together in one pass."""
+    from oplm.fold.data.ccd import PROTEIN_RES_TYPES, SYMMETRIC_SWAP_PAIRS
+
+    f, t = batch.features, batch.targets
+    # Row 0 is 1crn (contains all 5 C2 amino acids); append 4 ligand atoms as a new token.
+    A0 = f.num_atoms
+    L0 = f.num_tokens
+    lig_coords = torch.tensor(
+        [[[10.0, 10.0, 10.0], [10.0, 12.4, 10.0], [11.4, 10.0, 10.5], [11.4, 12.4, 10.5]]]
+    )
+    coords = torch.cat([t.coords[:1], lig_coords], dim=1)
+    mask = torch.cat([t.resolved[:1], torch.ones(1, 4, dtype=torch.bool)], dim=1)
+    atom_mask = torch.cat([f.atom_mask[:1], torch.ones(1, 4, dtype=torch.bool)], dim=1)
+    res_type = torch.cat([f.res_type[:1], torch.zeros(1, 1, dtype=torch.long)], dim=1)
+    token_mask = torch.cat([f.token_mask[:1], torch.ones(1, 1, dtype=torch.bool)], dim=1)
+    atom_to_token = torch.cat(
+        [f.atom_to_token[:1], torch.full((1, 4), L0, dtype=torch.long)], dim=1
+    )
+
+    flipped = coords.clone()
+    sym_ids = {PROTEIN_RES_TYPES[code]: pairs for code, pairs in SYMMETRIC_SWAP_PAIRS.items()}
+    for tok in range(L0):
+        if not f.token_mask[0, tok]:
+            continue
+        rt = int(f.res_type[0, tok].item())
+        if rt not in sym_ids:
+            continue
+        for i_slot, j_slot in sym_ids[rt]:
+            ai = _atom_slot_index(f.atom_to_token[0], tok, i_slot)
+            aj = _atom_slot_index(f.atom_to_token[0], tok, j_slot)
+            flipped[0, ai], flipped[0, aj] = flipped[0, aj].clone(), flipped[0, ai].clone()
+    # Permute appended ligand atoms (A0..A0+3).
+    flipped[0, [A0, A0 + 1, A0 + 2, A0 + 3]] = coords[0, [A0 + 1, A0, A0 + 3, A0 + 2]]
+
+    rot = random_rotations(
+        1, device=coords.device, dtype=coords.dtype, generator=torch.Generator().manual_seed(21)
+    )
+    pred = torch.einsum("bad,bds->bas", flipped, rot) + torch.tensor([[[-3.0, 8.0, -5.0]]])
+
+    lig_groups = torch.tensor(
+        [A0, A0 + 1, A0 + 2, A0 + 3, A0 + 1, A0, A0 + 3, A0 + 2], dtype=torch.int32
+    )
+    lig_offsets = torch.tensor([0, 4, 2], dtype=torch.int32)
+    t_sym = resolve_symmetric_atoms(
+        pred,
+        coords,
+        mask,
+        res_type,
+        token_mask,
+        atom_to_token,
+        atom_mask,
+        sym_groups=[(lig_groups, lig_offsets)],
+    )
+    assert float(diffusion_mse(pred, t_sym, mask.float())) < 1e-5
+
+    # Overlap guard: if a CSR group touches a 5-AA residue, CSR reads from original t_fp32
+    # rather than double-permuting the 5-AA output.
+    asp_id = PROTEIN_RES_TYPES["ASP"]
+    asp_tok = int((f.res_type[0] == asp_id).nonzero(as_tuple=True)[0][0].item())
+    od1 = _atom_slot_index(f.atom_to_token[0], asp_tok, 6)
+    od2 = _atom_slot_index(f.atom_to_token[0], asp_tok, 7)
+    overlap_groups = torch.tensor([od1, od2, od2, od1], dtype=torch.int32)
+    overlap_offsets = torch.tensor([0, 2, 2], dtype=torch.int32)
+    t_overlap = resolve_symmetric_atoms(
+        pred,
+        coords,
+        mask,
+        res_type,
+        token_mask,
+        atom_to_token,
+        atom_mask,
+        sym_groups=[(overlap_groups, overlap_offsets)],
+    )
+    torch.testing.assert_close(t_overlap[0, [od1, od2]], coords[0, [od2, od1]])
+
+
+def test_bond_loss_exact_mse_and_empty_edges_connected_zero() -> None:
+    """Exact masked bond MSE, OOB safety on masked edges, broadcast, and connected empty zero."""
+    target = torch.tensor(
+        [
+            [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [3.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0]],
+        ],
+        dtype=torch.float32,
+    )
+    resolved = torch.tensor([[True, True, False], [True, False, False]])
+    src = torch.tensor([[0, 0, 999], [0, 1, 2]], dtype=torch.long)
+    dst = torch.tensor([[1, 2, -1], [1, 2, 0]], dtype=torch.long)
+    bond_mask = torch.tensor([[True, True, False], [True, False, False]])
+
+    # Row 0: bond (0,1) true=1.5, pred=2.0 -> (0.5)^2 = 0.25; (0,2) unresolved; (999,-1) masked.
+    # Row 1: bond (0,1) unresolved -> exact 0.0.
+    pred_b2 = torch.tensor(
+        [
+            [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [9.0, 0.0, 0.0]],
+        ],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    loss_b2 = bond_loss(pred_b2, target, resolved, src, dst, bond_mask)
+    assert loss_b2.shape == (2,) and loss_b2.dtype == torch.float32
+    torch.testing.assert_close(loss_b2, torch.tensor([0.25, 0.0]), atol=1e-5, rtol=1e-5)
+    loss_b2.sum().backward()
+    assert pred_b2.grad is not None and torch.isfinite(pred_b2.grad).all()
+    assert float(pred_b2.grad[0, 1, 0]) > 0.0
+    assert torch.equal(pred_b2.grad[1], torch.zeros_like(pred_b2.grad[1]))
+
+    # Broadcast B=2 base tensors to N=4 rollouts.
+    pred_n4 = pred_b2.detach().repeat_interleave(2, dim=0)
+    loss_n4 = bond_loss(pred_n4, target, resolved, src, dst, bond_mask)
+    torch.testing.assert_close(loss_n4, torch.tensor([0.25, 0.25, 0.0, 0.0]), atol=1e-5, rtol=1e-5)
+
+    # E_atom == 0 (Review Focus #5) returns finite fp32 zero still connected to pred.
+    pred_empty = torch.zeros(2, 3, 3, dtype=torch.bfloat16, requires_grad=True)
+    empty_idx = torch.zeros(2, 0, dtype=torch.long)
+    empty_mask = torch.zeros(2, 0, dtype=torch.bool)
+    loss_empty = bond_loss(pred_empty, target, resolved, empty_idx, empty_idx, empty_mask)
+    assert loss_empty.shape == (2,) and loss_empty.dtype == torch.float32
+    assert torch.equal(loss_empty, torch.zeros(2))
+    loss_empty.sum().backward()
+    assert pred_empty.grad is not None and torch.isfinite(pred_empty.grad).all()
+    assert torch.equal(pred_empty.grad, torch.zeros_like(pred_empty))
+
+    # A == 0 also returns finite fp32 zero still connected to pred.
+    pred_zero_a = torch.zeros(2, 0, 3, dtype=torch.bfloat16, requires_grad=True)
+    target_zero_a = torch.zeros(2, 0, 3, dtype=torch.float32)
+    res_zero_a = torch.zeros(2, 0, dtype=torch.bool)
+    loss_zero_a = bond_loss(pred_zero_a, target_zero_a, res_zero_a, src, dst, bond_mask)
+    assert loss_zero_a.shape == (2,) and loss_zero_a.dtype == torch.float32
+    assert torch.equal(loss_zero_a, torch.zeros(2))
+    loss_zero_a.sum().backward()
+    assert pred_zero_a.grad is not None and pred_zero_a.grad.shape == (2, 0, 3)
