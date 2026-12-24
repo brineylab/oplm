@@ -127,14 +127,22 @@ oplm eval /path/to/run/checkpoint-7200 --config configs/evo/170m_b2_mlm_anchor.y
 python -m tools.evo_eval.cluster_eval plan \
   --checkpoint /path/to/run/checkpoint-7200/hf_ema \
   --out-dir /mnt/data/briney/oplm-eval/tier2/run-name
-# Optional coevolution/DCA and phylogenetic benchmark stages in the same plan
+# Optional coevolution/DCA, phylogenetic, manifold, oracle, and external VEP stages
 python -m tools.evo_eval.cluster_eval plan \
   --checkpoint /path/to/run/checkpoint-7200/hf_ema \
   --out-dir /mnt/data/briney/oplm-eval/tier2/run-name \
   --compute-coevolution \
   --structures-dir /path/to/structures \
   --phylogeny-branches-path /path/to/branch_transitions \
-  --phylogeny-trees-path /path/to/tree_recovery_families
+  --phylogeny-trees-path /path/to/tree_recovery_families \
+  --manifold-targets-json /path/to/manifold_targets.json \
+  --hmmer-db /path/to/Pfam-A.hmm \
+  --hmmer-image /path/or/tag/hmmer \
+  --clean-cmd-template "clean-infer --fasta-dir {fasta_dir} --out {out_csv}" \
+  --clean-image /path/or/tag/clean \
+  --vep-benchmark indelome=/path/to/indelome.csv \
+  --vep-benchmark domainome=/path/to/domainome.csv \
+  --vep-benchmark tsuboyama=/path/to/tsuboyama.csv
 python -m tools.evo_eval.cluster_eval aggregate \
   --out-dir /mnt/data/briney/oplm-eval/tier2/run-name
 
@@ -157,6 +165,27 @@ python -m tools.evo_eval.phylogeny trees \
   --methods ctmc_divergence,embedding_evo_cosine,embedding_mlm_cosine,hamming_jc \
   --t-probe 0.3 \
   --out-dir /path/to/phylogeny_out
+
+# Standalone identity-controlled manifold sweep (30%-95%) and oracle output parser
+# (FoldX stays parser-only via --fold-metrics; no default CLEAN image is hardcoded)
+python -m tools.evo_eval.manifold sweep \
+  --checkpoint /path/to/run/checkpoint-7200/hf_ema \
+  --targets-json /path/to/manifold_targets.json \
+  --out-dir /path/to/manifold_out
+python -m tools.evo_eval.manifold parse-oracles \
+  --manifest /path/to/manifold_out/manifold_manifest.json \
+  --hmmer-tblout /path/to/manifold_out/hmmer.tblout \
+  --clean-csv /path/to/manifold_out/clean_predictions.csv \
+  --fold-metrics /path/to/fold_metrics.json \
+  --out-json /path/to/manifold_out/oracle_metrics.json
+
+# Standalone external VEP, epistasis, and indel benchmarks (Indelome, Domainome, Tsuboyama)
+python -m tools.evo_eval.vep_benchmarks \
+  --checkpoint /path/to/run/checkpoint-7200/hf_ema \
+  --benchmark tsuboyama \
+  --data-path /path/to/tsuboyama.csv \
+  --scorers ctmc,ctmc_len_norm,wt_marginals \
+  --out-dir /path/to/vep_benchmarks/tsuboyama
 ```
 
 ### Continuous-time sampling and CTMC VEP
@@ -240,7 +269,24 @@ scores = score_variants_ctmc(
   (`patristic_spearman`, `patristic_pearson`, `normalized_rf`, and `split_recovery` across
   `ctmc_divergence`, `embedding_evo_cosine`, `embedding_mlm_cosine`, and `hamming_jc`;
   `cluster_eval aggregate` merges optional `phylogeny/{branches,trees}_summary.json` into
-  `tier2_summary.json` under `phylogeny`, or `null` when absent).
+  `tier2_summary.json` under `phylogeny`, or `null` when absent). For the identity-controlled
+  manifold sweep (`tools/evo_eval/manifold.py`), check per-`(mode, target_id_pct)`
+  `mean_achieved_identity`, `std_achieved_identity`, `identity_mae`, `mean_blosum62`,
+  `aa_composition_jsd`, `length_ratio_mean`, `length_ratio_std`, `intra_library_diversity`,
+  and `lock_violation_rate` (`0.0` for locked `mode1a_sub_only` and `mode1a_sub_and_indel`;
+  `null` for autonomous `mode1b_calibrated`). From `manifold parse-oracles`, check
+  `hmmer_hit_rate`, `hmmer_bitscore_ratio_{hits,all}`, `clean_ec4_top1_retention`,
+  `clean_ec3_top1_retention`, `clean_ec4_any_retention`, `mean_plddt`, `mean_tm_score`,
+  `mean_ddg`, and `foldability_rate` alongside `denominator_source` (`manifest` vs.
+  observed counts). For external VEP benchmarks (`tools/evo_eval/vep_benchmarks.py` on
+  `indelome`, `domainome`, `tsuboyama`), compare `ctmc`, `ctmc_len_norm`, `wt_marginals`,
+  and `masked_marginals` on macro `spearman`, `pearson`, `top_k_precision`, `auroc`,
+  `by_variant_type` (including `all_indels`), `by_category`, and double-mutant `epistasis`
+  (`n_epistasis_pairs`, `epistasis_spearman`, `epistasis_pearson`, `epistasis_sign_auroc`),
+  plus `n_unscorable_indels` and `n_skipped_too_long`. `cluster_eval aggregate` merges
+  optional `manifold/manifold_summary.json`, `manifold/oracle_metrics.json`, and
+  `vep_benchmarks/<name>/vep_summary.json` under `manifold`, `manifold_oracles`, and
+  `vep_benchmarks` (or `null` when absent).
 
 ## How to change it
 

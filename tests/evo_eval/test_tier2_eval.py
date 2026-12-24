@@ -772,3 +772,264 @@ def test_cluster_eval_pr1_opt_in_coevolution_and_phylogeny_stages(
     }
     persisted = json.loads((agg_full_dir / "tier2_summary.json").read_text(encoding="utf-8"))
     assert persisted["phylogeny"] == agg_full["phylogeny"]
+
+
+def test_cluster_eval_pr2_opt_in_manifold_oracles_and_vep_stages(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tools.evo_eval.vep_benchmarks import SUPPORTED_BENCHMARKS
+
+    ckpt = Path("/mnt/data/ckpt with spaces/model")
+    out_dir = Path("/mnt/data/eval out")
+    manifold_targets = Path("/mnt/data/manifold targets/targets.json")
+    indelome_path = Path("/mnt/data/vep data/indelome.csv")
+    tsuboyama_path = Path("/mnt/data/vep data/tsuboyama dir")
+    hmmer_db = Path("/mnt/data/pfam db/Pfam-A.hmm")
+    clean_tmpl = "clean-infer --fasta-dir {fasta_dir} --out {out_csv} --work {out_dir}"
+
+    # 1. Default invocation remains unchanged (6 original stages, no manifold/fastas).
+    default_cmds = build_tier2_eval_cmds(ckpt, out_dir)
+    assert set(default_cmds.keys()) == {
+        "simulate_trees",
+        "engineering_pareto",
+        "fold_esmfold",
+        "fold_boltz2",
+        "score_esmif",
+        "aggregate_summary",
+    }
+    assert "manifold/fastas" not in default_cmds["fold_esmfold"][-1]
+    assert "manifold/fastas" not in default_cmds["fold_boltz2"][-1]
+
+    # 2. Validation guards for invalid benchmark names and orphan oracle options.
+    with pytest.raises(ValueError, match="Unknown VEP benchmark"):
+        build_tier2_eval_cmds(ckpt, out_dir, vep_benchmarks={"unknown": indelome_path})
+    with pytest.raises(ValueError, match="manifold_targets_json"):
+        build_tier2_eval_cmds(ckpt, out_dir, hmmer_db=hmmer_db)
+    with pytest.raises(ValueError, match="manifold_targets_json"):
+        build_tier2_eval_cmds(ckpt, out_dir, clean_cmd_template=clean_tmpl)
+    with pytest.raises(ValueError, match="clean_cmd_template"):
+        build_tier2_eval_cmds(
+            ckpt, out_dir, manifold_targets_json=manifold_targets, clean_cmd_template="   "
+        )
+
+    # 3. Full PR 2 opt-in flags wire manifold, VEP, HMMER, CLEAN, and parse-oracles.
+    cmds = build_tier2_eval_cmds(
+        ckpt,
+        out_dir,
+        cluster="coreweave-barcelona",
+        train_image="oplm-train:2026.12",
+        manifold_targets_json=manifold_targets,
+        vep_benchmarks={"tsuboyama": tsuboyama_path, "indelome": indelome_path},
+        hmmer_db=hmmer_db,
+        hmmer_image="hmmer:3.4",
+        clean_cmd_template=clean_tmpl,
+        clean_image=None,
+    )
+    assert set(cmds.keys()) == {
+        "simulate_trees",
+        "engineering_pareto",
+        "manifold_sweep",
+        "vep_indelome",
+        "vep_tsuboyama",
+        "fold_esmfold",
+        "fold_boltz2",
+        "hmmer_search",
+        "clean_predict",
+        "score_esmif",
+        "manifold_parse_oracles",
+        "aggregate_summary",
+    }
+    repo_stages = {
+        "simulate_trees",
+        "engineering_pareto",
+        "manifold_sweep",
+        "vep_indelome",
+        "vep_tsuboyama",
+        "manifold_parse_oracles",
+        "aggregate_summary",
+    }
+    for key, argv in cmds.items():
+        assert argv[:5] == ["flyloft", "job", "submit", "--cluster", "coreweave-barcelona"], key
+        script = argv[-1]
+        assert "set -euo pipefail" in script, key
+        if key in repo_stages:
+            assert "tools/evo_eval" in script, key
+        else:
+            assert "tools/evo_eval" not in script, key
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+    # manifold_sweep + folding feed
+    sweep_argv = cmds["manifold_sweep"]
+    assert "--image" in sweep_argv and "oplm-train:2026.12" in sweep_argv
+    assert "python -m tools.evo_eval.manifold sweep" in sweep_argv[-1]
+    assert "--targets-json '/mnt/data/manifold targets/targets.json'" in sweep_argv[-1]
+    assert "--out-dir '/mnt/data/eval out/manifold'" in sweep_argv[-1]
+    assert "--fasta-dir '/mnt/data/eval out/manifold/fastas'" in cmds["fold_esmfold"][-1]
+    assert "--fasta-dir '/mnt/data/eval out/manifold/fastas'" in cmds["fold_boltz2"][-1]
+
+    # VEP benchmark stages
+    for bench_name, bench_path in (
+        ("indelome", indelome_path),
+        ("tsuboyama", tsuboyama_path),
+    ):
+        assert bench_name in SUPPORTED_BENCHMARKS
+        vep_argv = cmds[f"vep_{bench_name}"]
+        assert "--image" in vep_argv and "oplm-train:2026.12" in vep_argv
+        vep_script = vep_argv[-1]
+        assert "python -m tools.evo_eval.vep_benchmarks" in vep_script
+        assert f"--benchmark {bench_name}" in vep_script
+        assert f"--data-path '{bench_path}'" in vep_script
+        assert f"--out-dir '/mnt/data/eval out/vep_benchmarks/{bench_name}'" in vep_script
+
+    # HMMER & CLEAN stages (no hardcoded CLEAN container tag)
+    hmmer_argv = cmds["hmmer_search"]
+    assert "--image" in hmmer_argv and "hmmer:3.4" in hmmer_argv
+    hmmer_script = hmmer_argv[-1]
+    assert "shopt -s nullglob" in hmmer_script
+    assert "hmmsearch --tblout '/mnt/data/eval out/manifold/hmmer.tblout' --noali -E 1e-5" in (
+        hmmer_script
+    )
+    assert "'/mnt/data/pfam db/Pfam-A.hmm'" in hmmer_script
+    assert "'/mnt/data/eval out/manifold/all_sequences.fasta'" in hmmer_script
+
+    clean_argv = cmds["clean_predict"]
+    assert "--image" not in clean_argv
+    clean_script = clean_argv[-1]
+    assert "--fasta-dir '/mnt/data/eval out/manifold/fastas'" in clean_script
+    assert "--out '/mnt/data/eval out/manifold/clean_predictions.csv'" in clean_script
+    assert "--work '/mnt/data/eval out/manifold'" in clean_script
+
+    # manifold_parse_oracles consumes manifest, active fold metrics, hmmer tblout, and clean csv
+    parse_argv = cmds["manifold_parse_oracles"]
+    assert "--gpus" not in parse_argv
+    assert "--image" in parse_argv and "oplm-train:2026.12" in parse_argv
+    parse_script = parse_argv[-1]
+    assert "python -m tools.evo_eval.manifold parse-oracles" in parse_script
+    assert "--manifest '/mnt/data/eval out/manifold/manifold_manifest.json'" in parse_script
+    assert "--out-json '/mnt/data/eval out/manifold/oracle_metrics.json'" in parse_script
+    assert "--fold-metrics '/mnt/data/eval out/fold_esmfold/fold_metrics.json'" in parse_script
+    assert "--hmmer-tblout '/mnt/data/eval out/manifold/hmmer.tblout'" in parse_script
+    assert "--clean-csv '/mnt/data/eval out/manifold/clean_predictions.csv'" in parse_script
+
+    # Without hmmer/clean and with use_boltz2=True, parse-oracles omits optional flags
+    # and reads fold_boltz2/fold_metrics.json.
+    cmds_boltz = build_tier2_eval_cmds(
+        ckpt,
+        out_dir,
+        use_boltz2=True,
+        manifold_targets_json=manifold_targets,
+    )
+    assert "hmmer_search" not in cmds_boltz
+    assert "clean_predict" not in cmds_boltz
+    boltz_parse = cmds_boltz["manifold_parse_oracles"][-1]
+    assert "--fold-metrics '/mnt/data/eval out/fold_boltz2/fold_metrics.json'" in boltz_parse
+    assert "--hmmer-tblout" not in boltz_parse
+    assert "--clean-csv" not in boltz_parse
+
+    # 4. CLI `plan` places PR 2 stages in the exact 4-tier execution_order.
+    capsys.readouterr()
+    assert (
+        cluster_main(
+            [
+                "plan",
+                "--checkpoint",
+                str(ckpt),
+                "--out-dir",
+                str(out_dir),
+                "--manifold-targets-json",
+                str(manifold_targets),
+                "--vep-benchmark",
+                f"tsuboyama={tsuboyama_path}",
+                "--vep-benchmark",
+                f"indelome={indelome_path}",
+                "--hmmer-db",
+                str(hmmer_db),
+                "--hmmer-image",
+                "hmmer:3.4",
+                "--clean-cmd-template",
+                clean_tmpl,
+                "--clean-image",
+                "clean:custom",
+            ]
+        )
+        == 0
+    )
+    plan_payload = json.loads(capsys.readouterr().out)
+    assert plan_payload["execution_order"] == [
+        [
+            "simulate_trees",
+            "engineering_pareto",
+            "manifold_sweep",
+            "vep_indelome",
+            "vep_tsuboyama",
+        ],
+        ["fold_esmfold", "hmmer_search", "clean_predict"],
+        ["score_esmif", "manifold_parse_oracles"],
+        ["aggregate_summary"],
+    ]
+    assert "clean:custom" in plan_payload["commands"]["clean_predict"]
+
+    with pytest.raises(ValueError, match="NAME=PATH"):
+        cluster_main(
+            [
+                "plan",
+                "--checkpoint",
+                str(ckpt),
+                "--out-dir",
+                str(out_dir),
+                "--vep-benchmark",
+                "missing_equals",
+            ]
+        )
+    with pytest.raises(ValueError, match="Duplicate VEP benchmark"):
+        cluster_main(
+            [
+                "plan",
+                "--checkpoint",
+                str(ckpt),
+                "--out-dir",
+                str(out_dir),
+                "--vep-benchmark",
+                f"indelome={indelome_path}",
+                "--vep-benchmark",
+                f"indelome={tsuboyama_path}",
+            ]
+        )
+
+    # 5. aggregate_tier2_results sets PR 2 keys to None when absent and merges when present.
+    agg_absent = aggregate_tier2_results(tmp_path / "pr2_agg_absent")
+    assert agg_absent["manifold"] is None
+    assert agg_absent["manifold_oracles"] is None
+    assert agg_absent["vep_benchmarks"] is None
+
+    agg_full_dir = tmp_path / "pr2_agg_full"
+    (agg_full_dir / "manifold").mkdir(parents=True)
+    (agg_full_dir / "manifold" / "manifold_summary.json").write_text(
+        json.dumps({"n_targets": 2, "modes": {"mode1a_sub_only": {"identity_mae": 0.03}}}),
+        encoding="utf-8",
+    )
+    (agg_full_dir / "manifold" / "oracle_metrics.json").write_text(
+        json.dumps({"hmmer": {"overall": {"hmmer_hit_rate": 0.92}}}),
+        encoding="utf-8",
+    )
+    for bench_name, spearman in (("indelome", 0.61), ("tsuboyama", 0.74)):
+        bench_dir = agg_full_dir / "vep_benchmarks" / bench_name
+        bench_dir.mkdir(parents=True)
+        (bench_dir / "vep_summary.json").write_text(
+            json.dumps({"benchmark": bench_name, "scorers": {"ctmc": {"spearman": spearman}}}),
+            encoding="utf-8",
+        )
+    agg_full = aggregate_tier2_results(agg_full_dir)
+    assert agg_full["manifold"] == {
+        "n_targets": 2,
+        "modes": {"mode1a_sub_only": {"identity_mae": 0.03}},
+    }
+    assert agg_full["manifold_oracles"] == {"hmmer": {"overall": {"hmmer_hit_rate": 0.92}}}
+    assert agg_full["vep_benchmarks"] == {
+        "indelome": {"benchmark": "indelome", "scorers": {"ctmc": {"spearman": 0.61}}},
+        "tsuboyama": {"benchmark": "tsuboyama", "scorers": {"ctmc": {"spearman": 0.74}}},
+    }
+    persisted = json.loads((agg_full_dir / "tier2_summary.json").read_text(encoding="utf-8"))
+    assert persisted["manifold"] == agg_full["manifold"]
+    assert persisted["manifold_oracles"] == agg_full["manifold_oracles"]
+    assert persisted["vep_benchmarks"] == agg_full["vep_benchmarks"]
