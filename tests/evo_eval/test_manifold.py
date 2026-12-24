@@ -400,13 +400,14 @@ def test_parse_fold_stability_metrics_json_and_csv(tmp_path: Path) -> None:
     assert cell_j["mean_ddg"] == pytest.approx(0.5)
     assert cell_j["foldability_rate"] == pytest.approx(0.25)
 
-    # 2. Dict-keyed JSON format (no tm_score, with foldx_ddg):
+    # 2. Dict-keyed JSON format (no tm_score, with foldx_ddg and null ddg fallback):
     fold_dict_json = tmp_path / "fold_dict.json"
     fold_dict_json.write_text(
         json.dumps(
             {
                 "enz_1|mode=mode1a_sub_and_indel|target_id_pct=60|sample=0": {
                     "plddt": 90.0,
+                    "ddg": None,
                     "foldx_ddg": -2.0,
                 }
             }
@@ -419,6 +420,26 @@ def test_parse_fold_stability_metrics_json_and_csv(tmp_path: Path) -> None:
     assert cell_d["mean_tm_score"] is None
     assert cell_d["mean_ddg"] == pytest.approx(-2.0)
     assert cell_d["foldability_rate"] == pytest.approx(0.25)
+
+    # Per-sequence JSON list format with explicit `"ddg": null` also falls back to `foldx_ddg`.
+    fold_null_list_json = tmp_path / "fold_null_list.json"
+    fold_null_list_json.write_text(
+        json.dumps(
+            {
+                "sequences": [
+                    {
+                        "id": "enz_1|mode=mode1a_sub_and_indel|target_id_pct=60|sample=0",
+                        "plddt": 90.0,
+                        "ddg": None,
+                        "foldx_ddg": -1.5,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_null_list = parse_fold_stability_metrics(fold_null_list_json, expected_counts=expected)
+    assert res_null_list["by_mode"]["mode1a_sub_and_indel"]["60"]["mean_ddg"] == pytest.approx(-1.5)
 
     # 3. CSV format:
     fold_csv = tmp_path / "fold.csv"

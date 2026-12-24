@@ -233,6 +233,25 @@ def test_loaders_indelome_domainome_and_tsuboyama_quirks(tmp_path: Path) -> None
     assert by_id["delK2"].variant_type == "del"
 
 
+def test_indelome_generic_indel_label_decomposes_via_edits(tmp_path: Path) -> None:
+    wt = "MKTAYIAKQR"
+    indelome_csv = tmp_path / "indelome_generic.csv"
+    indelome_csv.write_text(
+        "\n".join(
+            [
+                "domain_id,wt_seq,mut_seq,fitness,indel_type",
+                f"domG,{wt},MKAYIAKQR,-1.1,indel",
+                f"domG,{wt},MKGTAYIAKQR,0.4,indel",
+                f"domG,{wt},MKGGAYIAKQR,-0.5,indel",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assays = load_indelome_assays(indelome_csv)
+    assert len(assays) == 1
+    assert [v.variant_type for v in assays[0].variants] == ["del", "ins", "delins"]
+
+
 def test_ctmc_len_norm_cancels_constant_rate_indel_cardinality_bias() -> None:
     model = _ConstantRateEvoModel(sub_rate=0.4, del_rate=0.05, ins_rate=0.05)
     tokenizer = get_tokenizer()

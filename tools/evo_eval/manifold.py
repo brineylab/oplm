@@ -1006,7 +1006,9 @@ def _load_fold_records(path: Path) -> list[tuple[str, dict[str, float | None]]]:
                 )
                 if not seq_id:
                     raise ValueError(f"Missing sequence id field in {path}: {entry!r}.")
-                raw_ddg = entry.get("ddg", entry.get("foldx_ddg"))
+                raw_ddg = entry.get("ddg")
+                if raw_ddg is None:
+                    raw_ddg = entry.get("foldx_ddg")
                 records.append(
                     (
                         seq_id,
@@ -1031,7 +1033,9 @@ def _load_fold_records(path: Path) -> list[tuple[str, dict[str, float | None]]]:
                     raise ValueError(
                         f"Expected dict value for key {seq_id!r} in fold metrics JSON {path}."
                     )
-                raw_ddg = entry.get("ddg", entry.get("foldx_ddg"))
+                raw_ddg = entry.get("ddg")
+                if raw_ddg is None:
+                    raw_ddg = entry.get("foldx_ddg")
                 records.append(
                     (
                         str(seq_id).strip(),

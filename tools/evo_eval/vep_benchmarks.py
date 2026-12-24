@@ -112,7 +112,6 @@ _VARIANT_TYPE_ALIASES: dict[str, str] = {
     "delins": "delins",
     "del_ins": "delins",
     "del+ins": "delins",
-    "indel": "delins",
     "sub_single": "sub_single",
     "sub_multi": "sub_multi",
     "multi": "sub_multi",
