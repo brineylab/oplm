@@ -399,3 +399,295 @@ def test_mixed_ligand_and_protein_chain_lm_rows() -> None:
     assert f.mol_type.tolist() == [
         [int(MolType.LIGAND), int(MolType.PROTEIN), int(MolType.PROTEIN)]
     ]
+
+
+def test_center_atom_idx_and_sym_groups_populated(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    ex = featurize_complex(parsed("1crn"))
+    assert ex.features.center_atom_idx.shape == (1, 46)
+    assert ex.features.center_atom_idx[0, 0].item() == 1  # THR CA
+    assert ex.targets.homomer_refs == [None]
+    assert ex.targets.sym_groups == [None]
+
+    c = _rna_ligand_complex()
+    ex_lig = featurize_complex(c)
+    assert ex_lig.features.center_atom_idx.tolist() == [[0, 3, 4]]
+
+    c_sym = dataclasses.replace(
+        c,
+        sym_atom_groups=np.asarray([3, 4, 4, 3], dtype=np.int32),
+        sym_group_offsets=np.asarray([0, 2, 2], dtype=np.int32),
+    )
+    ex_sym = featurize_complex(c_sym)
+    assert len(ex_sym.targets.sym_groups) == 1 and ex_sym.targets.sym_groups[0] is not None
+    sym_atoms, sym_offsets = ex_sym.targets.sym_groups[0]
+    assert sym_atoms.dtype == torch.int32 and sym_atoms.tolist() == [3, 4, 4, 3]
+    assert sym_offsets.dtype == torch.int32 and sym_offsets.tolist() == [0, 2, 2]
+
+
+def test_build_homomer_reference_maps_asymmetric_crops_across_uncropped_copies(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    from oplm.fold.data.collate import collate_examples
+
+    hhb = parsed("4hhb")
+    tok_a = hhb.chain_tokens(0)[:10]  # residues 0..9 of copy 0
+    tok_c = hhb.chain_tokens(2)[5:18]  # residues 5..17 of copy 1 (asymmetric)
+    cropped = hhb.select_tokens(np.concatenate([tok_a, tok_c]))
+    ex = featurize_complex(cropped, full_complex=hhb)
+    ref = ex.targets.homomer_refs[0]
+    assert ref is not None and len(ref.chains) == 2
+    c0, c1 = ref.chains
+    assert (c0.entity_id, c0.num_copies, c0.orig_copy) == (0, 2, 0)
+    assert (c1.entity_id, c1.num_copies, c1.orig_copy) == (0, 2, 1)
+    torch.testing.assert_close(c0.copy_coords[0], ex.targets.coords[0, c0.crop_atom_indices])
+    torch.testing.assert_close(c1.copy_coords[1], ex.targets.coords[0, c1.crop_atom_indices])
+    assert not torch.allclose(c0.copy_coords[0], c0.copy_coords[1])
+    assert c0.copy_coords.dtype == torch.float32
+    assert c0.copy_resolved.dtype == torch.bool
+    assert c0.copy_plddt.dtype == torch.float32
+    assert c0.crop_atom_indices.dtype == torch.long
+
+    batch = collate_examples([ex, featurize_complex(parsed("1crn"))], crop_size=64)
+    assert batch.targets.homomer_refs[0] is not None and batch.targets.homomer_refs[1] is None
+    assert batch.features.center_atom_idx.shape == (2, 64)
+    assert batch.features.center_atom_idx[0, 23:].eq(0).all()
+    moved = batch.to("cpu")
+    assert moved.targets.homomer_refs[0] is not None
+
+
+def test_build_homomer_reference_returns_none_when_no_repeated_crop_chains(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    from oplm.fold.permutation import build_homomer_reference
+
+    crn = parsed("1crn")
+    assert build_homomer_reference(crn, crn) is None
+
+    # Crop only an entity with a single copy in full_complex -> None.
+    hhb = parsed("4hhb")
+    ent0 = np.flatnonzero(hhb.token_entity_id == 0)
+    ent1 = np.flatnonzero(hhb.token_entity_id == 1)
+    single_copy = hhb.select_tokens(np.concatenate([ent0[:5], hhb.chain_tokens(1)[:5]]))
+    # Construct full_complex where entity 1 has only 1 chain and entity 0 has 2 chains.
+    hhb_mixed = hhb.select_tokens(np.concatenate([ent0, hhb.chain_tokens(1)]))
+    assert ent1.size > 0
+    only_unique_ent = hhb_mixed.select_tokens(hhb_mixed.chain_tokens(1)[:5])
+    assert build_homomer_reference(only_unique_ent, hhb_mixed) is None
+    assert featurize_complex(single_copy, full_complex=single_copy).targets.homomer_refs == [None]
+
+
+def test_build_homomer_reference_multitoken_ligand_and_missing_atoms() -> None:
+    from oplm.fold.data.vocab import encode_atom_name
+    from oplm.fold.permutation import build_homomer_reference
+
+    # Two copies of a 2-token ligand sharing residue_index=0 with zeroed atom names.
+    # Copy 0 has 2 tokens (atoms 0, 1); copy 1 has 2 tokens (atoms 2, 3) with distinct coords.
+    lig2 = MolecularComplex(
+        id="lig2",
+        is_distillation=False,
+        token_res_type=np.asarray([UNK_RES_TYPE] * 4, dtype=np.int8),
+        token_mol_type=np.asarray([MolType.LIGAND] * 4, dtype=np.int8),
+        token_asym_id=np.asarray([0, 0, 1, 1], dtype=np.int32),
+        token_entity_id=np.asarray([0, 0, 0, 0], dtype=np.int32),
+        token_sym_id=np.asarray([0, 0, 1, 1], dtype=np.int32),
+        token_residue_index=np.asarray([0, 0, 0, 0], dtype=np.int32),
+        token_center_atom=np.asarray([0, 1, 2, 3], dtype=np.int32),
+        token_rep_atom=np.asarray([0, 1, 2, 3], dtype=np.int32),
+        token_atom_start=np.asarray([0, 1, 2, 3], dtype=np.int32),
+        token_atom_count=np.asarray([1, 1, 1, 1], dtype=np.int32),
+        token_frame_atoms=np.zeros((4, 3), dtype=np.int32),
+        token_frame_valid=np.zeros(4, dtype=np.bool_),
+        token_lm_pos=np.full(4, -1, dtype=np.int32),
+        atom_coords=np.asarray(
+            [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+            dtype=np.float32,
+        ),
+        atom_resolved=np.ones(4, dtype=np.bool_),
+        atom_plddt=np.asarray([0.9, 0.8, 0.7, 0.6], dtype=np.float32),
+        atom_element=np.asarray([6, 8, 6, 8], dtype=np.uint8),
+        atom_charge=np.zeros(4, dtype=np.int8),
+        atom_name_chars=np.zeros((4, 4), dtype=np.uint8),
+        atom_ref_pos=np.zeros((4, 3), dtype=np.float32),
+        atom_ref_space_uid=np.asarray([0, 0, 1, 1], dtype=np.int32),
+        token_bonds_src=np.zeros(0, dtype=np.int32),
+        token_bonds_dst=np.zeros(0, dtype=np.int32),
+        atom_bonds_src=np.zeros(0, dtype=np.int32),
+        atom_bonds_dst=np.zeros(0, dtype=np.int32),
+        chains=[
+            ChainInfo("L1", int(MolType.LIGAND), ""),
+            ChainInfo("L2", int(MolType.LIGAND), ""),
+        ],
+    )
+    ref = build_homomer_reference(lig2, lig2)
+    assert ref is not None and len(ref.chains) == 2
+    torch.testing.assert_close(
+        ref.chains[0].copy_coords[0],
+        torch.tensor([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]),
+    )
+    torch.testing.assert_close(
+        ref.chains[0].copy_coords[1],
+        torch.tensor([[10.0, 0.0, 0.0], [20.0, 0.0, 0.0]]),
+    )
+    torch.testing.assert_close(ref.chains[0].copy_plddt[1], torch.tensor([0.7, 0.6]))
+
+    # Non-zero distinct names match even when copy 1 omits an atom and reorders the rest.
+    named = MolecularComplex(
+        id="named",
+        is_distillation=False,
+        token_res_type=np.asarray([2, 2], dtype=np.int8),
+        token_mol_type=np.asarray([MolType.PROTEIN, MolType.PROTEIN], dtype=np.int8),
+        token_asym_id=np.asarray([0, 1], dtype=np.int32),
+        token_entity_id=np.asarray([0, 0], dtype=np.int32),
+        token_sym_id=np.asarray([0, 1], dtype=np.int32),
+        token_residue_index=np.asarray([0, 0], dtype=np.int32),
+        token_center_atom=np.asarray([1, 3], dtype=np.int32),
+        token_rep_atom=np.asarray([1, 3], dtype=np.int32),
+        token_atom_start=np.asarray([0, 3], dtype=np.int32),
+        token_atom_count=np.asarray([3, 2], dtype=np.int32),
+        token_frame_atoms=np.zeros((2, 3), dtype=np.int32),
+        token_frame_valid=np.zeros(2, dtype=np.bool_),
+        token_lm_pos=np.asarray([1, 1], dtype=np.int32),
+        atom_coords=np.asarray(
+            [
+                [1.0, 0.0, 0.0],  # copy 0: N
+                [2.0, 0.0, 0.0],  # copy 0: CA
+                [3.0, 0.0, 0.0],  # copy 0: C
+                [30.0, 0.0, 0.0],  # copy 1: C (reordered, missing N)
+                [20.0, 0.0, 0.0],  # copy 1: CA
+            ],
+            dtype=np.float32,
+        ),
+        atom_resolved=np.ones(5, dtype=np.bool_),
+        atom_plddt=np.asarray([0.9, 0.8, 0.7, 0.5, 0.4], dtype=np.float32),
+        atom_element=np.asarray([7, 6, 6, 6, 6], dtype=np.uint8),
+        atom_charge=np.zeros(5, dtype=np.int8),
+        atom_name_chars=np.asarray(
+            [
+                encode_atom_name("N"),
+                encode_atom_name("CA"),
+                encode_atom_name("C"),
+                encode_atom_name("C"),
+                encode_atom_name("CA"),
+            ],
+            dtype=np.uint8,
+        ),
+        atom_ref_pos=np.zeros((5, 3), dtype=np.float32),
+        atom_ref_space_uid=np.asarray([0, 0, 0, 1, 1], dtype=np.int32),
+        token_bonds_src=np.zeros(0, dtype=np.int32),
+        token_bonds_dst=np.zeros(0, dtype=np.int32),
+        atom_bonds_src=np.zeros(0, dtype=np.int32),
+        atom_bonds_dst=np.zeros(0, dtype=np.int32),
+        chains=[
+            ChainInfo("A", int(MolType.PROTEIN), "A"),
+            ChainInfo("B", int(MolType.PROTEIN), "A"),
+        ],
+    )
+    ref_named = build_homomer_reference(named, named)
+    assert ref_named is not None
+    c0 = ref_named.chains[0]
+    assert c0.copy_resolved[1].tolist() == [False, True, True]
+    torch.testing.assert_close(
+        c0.copy_coords[1],
+        torch.tensor([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [30.0, 0.0, 0.0]]),
+    )
+    torch.testing.assert_close(c0.copy_plddt[1], torch.tensor([0.0, 0.4, 0.5]))
+
+    # Missing whole residue in copy 1 stays unresolved/zeroed.
+    cropped_copy0 = named.select_tokens(np.asarray([0], dtype=np.int64))
+    ref_partial = build_homomer_reference(cropped_copy0, named)
+    assert ref_partial is not None and len(ref_partial.chains) == 1
+    assert ref_partial.chains[0].orig_copy == 0
+    assert ref_partial.chains[0].num_copies == 2
+    assert ref_partial.chains[0].copy_resolved[1].tolist() == [False, True, True]
+
+    # Partial slice of an unnamed multi-token residue must raise ValueError instead of aliasing.
+    partial_unnamed = lig2.select_tokens(np.asarray([1], dtype=np.int64))
+    with pytest.raises(ValueError, match="partially sliced residue 0"):
+        build_homomer_reference(partial_unnamed, lig2)
+
+    # Partial slice of a named multi-token modified residue matches by atom name across copies.
+    named_multi = MolecularComplex(
+        id="named_multi",
+        is_distillation=False,
+        token_res_type=np.asarray([UNK_RES_TYPE] * 6, dtype=np.int8),
+        token_mol_type=np.asarray([MolType.PROTEIN] * 6, dtype=np.int8),
+        token_asym_id=np.asarray([0, 0, 0, 1, 1, 1], dtype=np.int32),
+        token_entity_id=np.asarray([0] * 6, dtype=np.int32),
+        token_sym_id=np.asarray([0, 0, 0, 1, 1, 1], dtype=np.int32),
+        token_residue_index=np.asarray([0] * 6, dtype=np.int32),
+        token_center_atom=np.arange(6, dtype=np.int32),
+        token_rep_atom=np.arange(6, dtype=np.int32),
+        token_atom_start=np.arange(6, dtype=np.int32),
+        token_atom_count=np.ones(6, dtype=np.int32),
+        token_frame_atoms=np.zeros((6, 3), dtype=np.int32),
+        token_frame_valid=np.zeros(6, dtype=np.bool_),
+        token_lm_pos=np.ones(6, dtype=np.int32),
+        atom_coords=np.asarray(
+            [
+                [1.0, 0.0, 0.0],  # copy 0: N
+                [2.0, 0.0, 0.0],  # copy 0: CA
+                [3.0, 0.0, 0.0],  # copy 0: C
+                [30.0, 0.0, 0.0],  # copy 1: C
+                [20.0, 0.0, 0.0],  # copy 1: CA
+                [10.0, 0.0, 0.0],  # copy 1: N
+            ],
+            dtype=np.float32,
+        ),
+        atom_resolved=np.ones(6, dtype=np.bool_),
+        atom_plddt=np.asarray([0.9, 0.8, 0.7, 0.6, 0.5, 0.4], dtype=np.float32),
+        atom_element=np.asarray([7, 6, 6, 6, 6, 7], dtype=np.uint8),
+        atom_charge=np.zeros(6, dtype=np.int8),
+        atom_name_chars=np.asarray(
+            [
+                encode_atom_name("N"),
+                encode_atom_name("CA"),
+                encode_atom_name("C"),
+                encode_atom_name("C"),
+                encode_atom_name("CA"),
+                encode_atom_name("N"),
+            ],
+            dtype=np.uint8,
+        ),
+        atom_ref_pos=np.zeros((6, 3), dtype=np.float32),
+        atom_ref_space_uid=np.asarray([0, 0, 0, 1, 1, 1], dtype=np.int32),
+        token_bonds_src=np.zeros(0, dtype=np.int32),
+        token_bonds_dst=np.zeros(0, dtype=np.int32),
+        atom_bonds_src=np.zeros(0, dtype=np.int32),
+        atom_bonds_dst=np.zeros(0, dtype=np.int32),
+        chains=[
+            ChainInfo("A", int(MolType.PROTEIN), "X"),
+            ChainInfo("B", int(MolType.PROTEIN), "X"),
+        ],
+    )
+    partial_named = named_multi.select_tokens(np.asarray([1], dtype=np.int64))
+    ref_pn = build_homomer_reference(partial_named, named_multi)
+    assert ref_pn is not None and len(ref_pn.chains) == 1
+    assert ref_pn.chains[0].copy_resolved.tolist() == [[True], [True]]
+    torch.testing.assert_close(
+        ref_pn.chains[0].copy_coords,
+        torch.tensor([[[2.0, 0.0, 0.0]], [[20.0, 0.0, 0.0]]]),
+    )
+
+    # Cross-mode guard: copy 1 lacks valid names while copy 0 is named -> leave copy 1 unresolved.
+    cross_mode = dataclasses.replace(
+        named,
+        atom_name_chars=np.asarray(
+            [
+                encode_atom_name("N"),
+                encode_atom_name("CA"),
+                encode_atom_name("C"),
+                (0, 0, 0, 0),
+                (0, 0, 0, 0),
+            ],
+            dtype=np.uint8,
+        ),
+    )
+    crop_named_only = cross_mode.select_tokens(np.asarray([0], dtype=np.int64))
+    ref_cm = build_homomer_reference(crop_named_only, cross_mode)
+    assert ref_cm is not None
+    assert ref_cm.chains[0].copy_resolved[0].tolist() == [True, True, True]
+    assert ref_cm.chains[0].copy_resolved[1].tolist() == [False, False, False]
+    assert torch.equal(ref_cm.chains[0].copy_coords[1], torch.zeros(3, 3))
+    assert torch.equal(ref_cm.chains[0].copy_plddt[1], torch.zeros(3))

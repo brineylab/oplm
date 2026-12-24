@@ -62,10 +62,13 @@ from oplm.fold.lm_shim import (
 )
 from oplm.fold.losses import (
     LossWeights,
+    bond_loss,
     diffusion_mse,
     distogram_loss,
     edm_weight,
+    interface_atom_mask,
     masked_mean,
+    modality_atom_weights,
     pae_loss,
     pde_loss,
     plddt_loss,
@@ -73,6 +76,7 @@ from oplm.fold.losses import (
     resolved_loss,
     smooth_lddt,
 )
+from oplm.fold.permutation import align_chain_permutations
 from oplm.fold.trunk import (
     PairStack,
     Recurrence,
@@ -656,9 +660,9 @@ class OplmForFolding(OplmFoldPreTrainedModel):
     ) -> FoldTrainOutput:
         """Spec §6.1 steps 3-6 on the shared prefix (see the module docstring for the design).
 
-        The pLDDT target scores each atom against the polymer tokens' centre atoms (CA; AF3 SI
-        4.3.1, Boltz-2 ``r_set_to_rep_atom``), taken from ``frame_atom_idx[..., 1]``; the PDE
-        and distogram targets use the representative atom (CB, CA for glycine).
+        The pLDDT target scores each atom against the token centre atoms (``f.center_atom_idx``;
+        CA for protein, C1' for nucleic acids, self for atom-tokens), while the PDE and distogram
+        targets use the representative atom (``f.distogram_atom_idx``).
         """
         cfg, w = self.config, s.weights
         device = z.device
@@ -679,6 +683,9 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             coord_mask = resolved & (
                 ~t.is_distillation[:, None] | (t.plddt >= s.min_distillation_plddt)
             )
+            atom_mol_type = f.mol_type.gather(1, f.atom_to_token)
+            has_homomers = any(r is not None for r in t.homomer_refs)
+            sym_groups = t.sym_groups if any(g is not None for g in t.sym_groups) else None
             supervise_resolved = ~t.is_distillation
             with torch.no_grad() if freeze else contextlib.nullcontext():
                 disto = distogram_loss(
@@ -707,6 +714,8 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             if freeze:
                 diffusion_term = z.new_zeros(())
                 lddt_term = z.new_zeros(())
+                bond_term = z.new_zeros(())
+                bond_val = 0.0
                 sigma_mean = 0.0
             else:
                 # Diffusion: S samples per example, rows b·S + j; one denoiser call per microbatch
@@ -714,9 +723,17 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 S = s.diffusion_samples
                 micro = S if s.diffusion_microbatch is None else min(s.diffusion_microbatch, S)
                 x_gt = t.coords.float().repeat_interleave(S, 0)
-                res_s = coord_mask.repeat_interleave(S, 0)
-                w_s = res_s.float()
-                x_aug = mask_unresolved_coords(center_random_augmentation(x_gt, w_s), res_s)
+                res_aug = coord_mask.repeat_interleave(S, 0)
+                w_aug = modality_atom_weights(
+                    f.mol_type,
+                    f.atom_to_token,
+                    coord_mask,
+                    protein_weight=w.protein_mse,
+                    dna_weight=w.dna_mse,
+                    rna_weight=w.rna_mse,
+                    ligand_weight=w.ligand_mse,
+                ).repeat_interleave(S, 0)
+                x_aug = mask_unresolved_coords(center_random_augmentation(x_gt, w_aug), res_aug)
                 sigma = cfg.sigma_data * torch.exp(
                     cfg.train_noise_log_mean
                     + cfg.train_noise_log_std * torch.randn(B * S, device=device)
@@ -763,17 +780,76 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                         else run(x_noisy[index], sigma[index])
                     )
                     x_den = x_den.index_put((index,), pred)
-                x_aug_sym = resolve_symmetric_atoms(
+                if has_homomers:
+                    t_perm_coords, t_perm_res, t_perm_plddt = align_chain_permutations(
+                        x_den,
+                        t.coords,
+                        resolved,
+                        t.plddt,
+                        t.homomer_refs,
+                        is_distillation=t.is_distillation,
+                        min_distillation_plddt=s.min_distillation_plddt,
+                    )
+                    res_s = (
+                        t_perm_res
+                        & f.atom_mask.repeat_interleave(S, 0)
+                        & (
+                            ~t.is_distillation.repeat_interleave(S, 0)[:, None]
+                            | (t_perm_plddt >= s.min_distillation_plddt)
+                        )
+                    )
+                    t_target = t_perm_coords
+                else:
+                    t_target = x_aug
+                    res_s = res_aug
+                w_s = modality_atom_weights(
+                    f.mol_type,
+                    f.atom_to_token,
+                    res_s,
+                    protein_weight=w.protein_mse,
+                    dna_weight=w.dna_mse,
+                    rna_weight=w.rna_mse,
+                    ligand_weight=w.ligand_mse,
+                )
+                sym_groups_s = (
+                    None if sym_groups is None else [g for g in sym_groups for _ in range(S)]
+                )
+                x_gt_sym = resolve_symmetric_atoms(
                     x_den,
-                    x_aug,
+                    t_target,
                     res_s,
                     f.res_type,
                     f.token_mask,
                     f.atom_to_token,
                     f.atom_mask,
+                    sym_groups=sym_groups_s,
                 )
-                mse = diffusion_mse(x_den, x_aug_sym, w_s)
-                lddt = smooth_lddt(x_den, x_aug_sym, res_s)
+                if_mask = (
+                    interface_atom_mask(x_gt_sym, f.asym_id, f.atom_to_token, res_s)
+                    if w.interface_mse > 0.0
+                    else None
+                )
+                mse = diffusion_mse(
+                    x_den,
+                    x_gt_sym,
+                    w_s,
+                    interface_mask=if_mask,
+                    interface_weight=w.interface_mse,
+                )
+                lddt = smooth_lddt(x_den, x_gt_sym, res_s, atom_mol_type=atom_mol_type)
+                if w.bond > 0.0:
+                    bond_term = bond_loss(
+                        x_den,
+                        x_gt_sym,
+                        res_s,
+                        t.atom_bonds_src,
+                        t.atom_bonds_dst,
+                        t.atom_bonds_mask,
+                    ).mean()
+                    bond_val = bond_term.item()
+                else:
+                    bond_term = z.new_zeros(())
+                    bond_val = 0.0
                 diffusion_term = (edm_weight(sigma, cfg.sigma_data) * mse).mean()
                 lddt_term = lddt.mean()
                 sigma_mean = sigma.mean().item()
@@ -796,30 +872,57 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     atom_mask=f.atom_mask,
                     asym_id=f.asym_id,
                 )
+                k_rollout = rollout.shape[0] // B
+                if has_homomers:
+                    t_r_coords, t_r_res, t_r_plddt = align_chain_permutations(
+                        rollout,
+                        t.coords,
+                        resolved,
+                        t.plddt,
+                        t.homomer_refs,
+                        is_distillation=t.is_distillation,
+                        min_distillation_plddt=s.min_distillation_plddt,
+                    )
+                    t_r_res_valid = t_r_res & f.atom_mask.repeat_interleave(k_rollout, 0)
+                    r_coord_mask = t_r_res_valid & (
+                        ~t.is_distillation.repeat_interleave(k_rollout, 0)[:, None]
+                        | (t_r_plddt >= s.min_distillation_plddt)
+                    )
+                else:
+                    t_r_coords = t.coords
+                    t_r_res_valid = resolved
+                    r_coord_mask = coord_mask
+                sym_groups_r = (
+                    None
+                    if sym_groups is None
+                    else [g for g in sym_groups for _ in range(k_rollout)]
+                )
                 t_rollout_sym = resolve_symmetric_atoms(
                     rollout,
-                    t.coords,
-                    coord_mask,
+                    t_r_coords,
+                    r_coord_mask,
                     f.res_type,
                     f.token_mask,
                     f.atom_to_token,
                     f.atom_mask,
+                    sym_groups=sym_groups_r,
                 )
                 plddt = plddt_loss(
                     conf.plddt_logits,
                     rollout,
                     t_rollout_sym,
-                    coord_mask,
+                    r_coord_mask,
                     f.atom_mask,
                     f.token_mask,
-                    t.frame_atom_idx[..., 1],
+                    f.center_atom_idx,
+                    atom_mol_type=atom_mol_type,
                 )
                 assert conf.pde_logits is not None and conf.pae_logits is not None
                 pde = pde_loss(
                     conf.pde_logits,
                     rollout,
-                    t.coords,
-                    coord_mask,
+                    t_rollout_sym,
+                    r_coord_mask,
                     f.token_mask,
                     f.distogram_atom_idx,
                     max_dist=cfg.pae_max_dist,
@@ -827,13 +930,15 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 pae = pae_loss(
                     conf.pae_logits,
                     rollout,
-                    t.coords,
-                    coord_mask,
+                    t_rollout_sym,
+                    r_coord_mask,
                     f.token_mask,
                     t.frame_atom_idx,
                     max_dist=cfg.pae_max_dist,
+                    frame_valid=t.frame_valid,
+                    center_atom_idx=f.center_atom_idx,
                 )
-                res = resolved_loss(conf.resolved_logits, resolved, f.atom_mask)
+                res = resolved_loss(conf.resolved_logits, t_r_res_valid, f.atom_mask)
                 res_term = masked_mean(
                     res, supervise_resolved.repeat_interleave(res.shape[0] // B, 0), (0,)
                 )
@@ -857,6 +962,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     w.diffusion_mse * diffusion_term
                     + w.smooth_lddt * lddt_term
                     + w.distogram * disto.mean()
+                    + w.bond * bond_term
                     + (w.confidence * confidence if run_conf else 0.0)
                 )
         metrics = {
@@ -868,10 +974,11 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             "pde": pde_val,
             "pae": pae_val,
             "resolved": res_val,
+            "bond": bond_val,
             "loops": float(loops),
             "sigma_mean": sigma_mean,
         }
-        # chains == B: milestone-2 examples are single-chain, so one example is one chain
+        # chains == B counts complexes/examples in StepResult.samples (existing field name).
         return FoldTrainOutput(loss=loss, metrics=metrics, tokens=int(f.token_mask.sum()), chains=B)
 
 

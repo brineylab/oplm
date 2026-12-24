@@ -19,6 +19,7 @@ import torch
 
 from oplm.fold.data.ccd import PROTEIN_1TO3, PROTEIN_RES_TYPES, ReferenceConformers
 from oplm.fold.data.vocab import MolType, encode_atom_name
+from oplm.fold.permutation import build_homomer_reference
 from oplm.model.tokenization_oplm import VOCAB
 
 if TYPE_CHECKING:
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from oplm.fold.data.complex import MolecularComplex
+    from oplm.fold.permutation import HomomerReference
 
 __all__ = [
     "ChainSpec",
@@ -80,6 +82,7 @@ class FoldFeatures:
     res_type: Tensor
     mol_type: Tensor  # (B, L) long (MolType values)
     token_mask: Tensor  # bool
+    center_atom_idx: Tensor  # (B, L) flat atom index of the token center atom
     distogram_atom_idx: Tensor  # (B, L) flat atom index of the representative atom
     ref_pos: Tensor  # (B, A, 3)
     ref_element: Tensor  # (B, A) atomic number, 0 = pad
@@ -131,14 +134,38 @@ class FoldTargets:
     atom_bonds_dst: Tensor  # (B, E_atom) long
     atom_bonds_mask: Tensor  # (B, E_atom) bool
     is_distillation: Tensor  # (B,) bool
+    sym_groups: list[tuple[Tensor, Tensor] | None] = field(default_factory=list)
+    homomer_refs: list[HomomerReference | None] = field(default_factory=list)
 
     def to(self, device: torch.device | str, *, non_blocking: bool = False) -> FoldTargets:
         """Return a copy with every tensor on ``device``."""
-        return FoldTargets(**_map_tensors(self, lambda t: t.to(device, non_blocking=non_blocking)))
+        mapped = _map_tensors(self, lambda t: t.to(device, non_blocking=non_blocking))
+        mapped["sym_groups"] = [
+            None
+            if entry is None
+            else (
+                entry[0].to(device, non_blocking=non_blocking),
+                entry[1].to(device, non_blocking=non_blocking),
+            )
+            for entry in self.sym_groups
+        ]
+        mapped["homomer_refs"] = [
+            None if ref is None else ref.to(device, non_blocking=non_blocking)
+            for ref in self.homomer_refs
+        ]
+        return FoldTargets(**mapped)
 
     def pin_memory(self) -> FoldTargets:
         """Return a copy in pinned host memory; ``DataLoader(pin_memory=True)`` calls this."""
-        return FoldTargets(**_map_tensors(self, lambda t: t.pin_memory()))
+        mapped = _map_tensors(self, lambda t: t.pin_memory())
+        mapped["sym_groups"] = [
+            None if entry is None else (entry[0].pin_memory(), entry[1].pin_memory())
+            for entry in self.sym_groups
+        ]
+        mapped["homomer_refs"] = [
+            None if ref is None else ref.pin_memory() for ref in self.homomer_refs
+        ]
+        return FoldTargets(**mapped)
 
 
 @dataclass
@@ -209,6 +236,7 @@ class _Lists:
     tok_entity: list[int] = field(default_factory=list)
     tok_sym: list[int] = field(default_factory=list)
     tok_res_type: list[int] = field(default_factory=list)
+    tok_center_atom: list[int] = field(default_factory=list)
     tok_rep_atom: list[int] = field(default_factory=list)
     tok_lm_row: list[int] = field(default_factory=list)
     tok_lm_pos: list[int] = field(default_factory=list)
@@ -261,6 +289,7 @@ def _assemble(lists: _Lists, *, pad_tokens_to: int | None, atom_pad_multiple: in
         res_type=tok(lists.tok_res_type),
         mol_type=torch.full((1, L), int(MolType.PROTEIN), dtype=torch.long),
         token_mask=token_mask,
+        center_atom_idx=tok(lists.tok_center_atom),
         distogram_atom_idx=tok(lists.tok_rep_atom),
         ref_pos=atoms(lists.atom_pos, torch.float32, (3,)),
         ref_element=atoms(lists.atom_elem, torch.long),
@@ -318,6 +347,7 @@ def featurize(
             lists.tok_entity.append(entity)
             lists.tok_sym.append(sym)
             lists.tok_res_type.append(PROTEIN_RES_TYPES[code])
+            lists.tok_center_atom.append(len(lists.atom_pos) + template.center_atom)
             lists.tok_rep_atom.append(len(lists.atom_pos) + template.representative_atom)
             lists.tok_lm_row.append(asym)
             lists.tok_lm_pos.append(res_i + 1)
@@ -385,6 +415,7 @@ def featurize_complex(
     atom_pad_multiple: int = 32,
     max_chain_length: int | None = None,
     generator: torch.Generator | None = None,
+    full_complex: MolecularComplex | None = None,
 ) -> FoldExample:
     """Build features and targets directly from a pre-tokenized ``MolecularComplex``.
 
@@ -467,6 +498,7 @@ def featurize_complex(
         res_type=tok(complex.token_res_type, np.int64),
         mol_type=tok(complex.token_mol_type, np.int64),
         token_mask=token_mask,
+        center_atom_idx=tok(complex.token_center_atom, np.int64),
         distogram_atom_idx=tok(complex.token_rep_atom, np.int64),
         ref_pos=ref_pos,
         ref_element=atom(complex.atom_element, np.int64),
@@ -488,6 +520,16 @@ def featurize_complex(
     frame_atom_idx = torch.zeros(1, L, 3, dtype=torch.long)
     if n_tokens:
         frame_atom_idx[0, :n_tokens] = _np_to_tensor(complex.token_frame_atoms, np.int64)
+    sym_groups_arr = complex.sym_atom_groups
+    sym_offsets_arr = complex.sym_group_offsets
+    sym_groups: list[tuple[Tensor, Tensor] | None] = (
+        [(_np_to_tensor(sym_groups_arr, np.int32), _np_to_tensor(sym_offsets_arr, np.int32))]
+        if sym_groups_arr is not None and sym_offsets_arr is not None and sym_offsets_arr.size > 0
+        else [None]
+    )
+    homomer_refs: list[HomomerReference | None] = [
+        build_homomer_reference(complex, complex if full_complex is None else full_complex)
+    ]
     targets = FoldTargets(
         coords=atom(complex.atom_coords, np.float32, (3,)),
         resolved=atom(complex.atom_resolved, np.bool_),
@@ -498,6 +540,8 @@ def featurize_complex(
         atom_bonds_dst=ab_dst,
         atom_bonds_mask=ab_mask,
         is_distillation=torch.tensor([complex.is_distillation], dtype=torch.bool),
+        sym_groups=sym_groups,
+        homomer_refs=homomer_refs,
     )
     example_id = "_".join([complex.id, *chain_ids])
     return FoldExample(id=example_id, features=features, targets=targets)

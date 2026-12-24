@@ -645,7 +645,9 @@ class FoldRunConfig:
     lm_max_chain_length: int = 1024
     model: Any = field(default_factory=dict)
     crop_size: int = 384
-    contiguous_prob: float = 0.5
+    contiguous_prob: float = 0.2
+    spatial_prob: float = 0.4
+    interface_prob: float = 0.4
     atoms_per_token_budget: int = 24
     atom_bucket_multiple: int | None = 512
     pad_tokens_to_multiple: int | None = None
@@ -657,6 +659,12 @@ class FoldRunConfig:
     loss_distogram: float = 0.03
     loss_confidence: float = 1e-4
     loss_pae: float = 1.0
+    loss_bond: float = 0.0
+    interface_mse_weight: float = 0.0
+    protein_mse_weight: float = 1.0
+    dna_mse_weight: float = 5.0
+    rna_mse_weight: float = 5.0
+    ligand_mse_weight: float = 10.0
     min_distillation_plddt: float = 0.7
     freeze_trunk: bool = False
 
@@ -672,8 +680,15 @@ class FoldRunConfig:
             )
         if self.crop_size < 1:
             raise ValueError(f"fold.crop_size must be >= 1, got {self.crop_size}")
-        if not 0.0 <= self.contiguous_prob <= 1.0:
-            raise ValueError(f"fold.contiguous_prob must be in [0, 1], got {self.contiguous_prob}")
+        for name in ("contiguous_prob", "spatial_prob", "interface_prob"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                raise ValueError(f"fold.{name} must be finite and in [0, 1], got {value!r}")
+        if self.contiguous_prob + self.spatial_prob + self.interface_prob <= 0.0:
+            raise ValueError(
+                "fold crop probabilities (contiguous_prob, spatial_prob, interface_prob) "
+                "must sum to > 0"
+            )
         if self.atoms_per_token_budget < 1:
             raise ValueError(
                 f"fold.atoms_per_token_budget must be >= 1, got {self.atoms_per_token_budget}"
@@ -700,10 +715,16 @@ class FoldRunConfig:
             "loss_distogram",
             "loss_confidence",
             "loss_pae",
+            "loss_bond",
+            "interface_mse_weight",
+            "protein_mse_weight",
+            "dna_mse_weight",
+            "rna_mse_weight",
+            "ligand_mse_weight",
         ):
             value = getattr(self, name)
-            if not math.isfinite(value) or value < 0:
-                raise ValueError(f"fold.{name} must be finite and >= 0, got {value}")
+            if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"fold.{name} must be finite and >= 0, got {value!r}")
         if (
             isinstance(self.min_distillation_plddt, bool)
             or not math.isfinite(self.min_distillation_plddt)

@@ -226,3 +226,80 @@ def test_fold_batch_to_and_pin_memory(parsed: Callable[[str], MolecularComplex])
     if torch.cuda.is_available():
         pinned = batch.pin_memory()
         assert pinned.features.ref_pos.is_pinned() and pinned.targets.coords.is_pinned()
+
+
+def test_collate_preserves_sym_groups_homomer_refs_and_center_atom_idx(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    import dataclasses
+
+    import numpy as np
+
+    from oplm.fold.data.featurize import FoldExample, FoldTargets
+
+    hhb = parsed("4hhb")
+    tok_a = hhb.chain_tokens(0)[:4]
+    tok_c = hhb.chain_tokens(2)[:4]
+    cropped = dataclasses.replace(
+        hhb.select_tokens(np.concatenate([tok_a, tok_c])),
+        sym_atom_groups=np.asarray([0, 1, 1, 0], dtype=np.int32),
+        sym_group_offsets=np.asarray([0, 2, 2], dtype=np.int32),
+    )
+    ex_sym = featurize_complex(cropped, full_complex=hhb)
+    ex_plain = featurize_complex(parsed("1l2y"))
+    # Simulate a legacy/direct FoldTargets constructor omitting sym_groups/homomer_refs.
+    legacy_targets = FoldTargets(
+        coords=ex_plain.targets.coords,
+        resolved=ex_plain.targets.resolved,
+        plddt=ex_plain.targets.plddt,
+        frame_atom_idx=ex_plain.targets.frame_atom_idx,
+        frame_valid=ex_plain.targets.frame_valid,
+        atom_bonds_src=ex_plain.targets.atom_bonds_src,
+        atom_bonds_dst=ex_plain.targets.atom_bonds_dst,
+        atom_bonds_mask=ex_plain.targets.atom_bonds_mask,
+        is_distillation=ex_plain.targets.is_distillation,
+    )
+    ex_legacy = FoldExample(id=ex_plain.id, features=ex_plain.features, targets=legacy_targets)
+
+    batch = collate_examples([ex_sym, ex_legacy], crop_size=32)
+    assert batch.features.center_atom_idx.shape == (2, 32)
+    assert batch.features.center_atom_idx[0, 8:].eq(0).all()
+    assert batch.features.center_atom_idx[1, 20:].eq(0).all()
+    assert batch.targets.sym_groups[0] is not None and batch.targets.sym_groups[1] is None
+    assert batch.targets.homomer_refs[0] is not None and batch.targets.homomer_refs[1] is None
+    assert len(batch.targets.sym_groups) == 2 and len(batch.targets.homomer_refs) == 2
+
+    moved = batch.to("cpu")
+    assert moved.targets.sym_groups[0] is not None and moved.targets.sym_groups[1] is None
+    assert moved.targets.homomer_refs[0] is not None and moved.targets.homomer_refs[1] is None
+    if torch.cuda.is_available():
+        pinned = batch.pin_memory()
+        sym0 = pinned.targets.sym_groups[0]
+        ref0 = pinned.targets.homomer_refs[0]
+        assert sym0 is not None and sym0[0].is_pinned() and sym0[1].is_pinned()
+        assert ref0 is not None and ref0.chains[0].copy_coords.is_pinned()
+
+
+def test_collate_rejects_mismatched_sym_groups_or_homomer_refs_length(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    import dataclasses
+
+    from oplm.fold.data.featurize import FoldExample
+
+    ex = featurize_complex(parsed("1l2y"))
+    bad_sym = FoldExample(
+        id=ex.id,
+        features=ex.features,
+        targets=dataclasses.replace(ex.targets, sym_groups=[None, None]),
+    )
+    with pytest.raises(ValueError, match="sym_groups"):
+        collate_examples([bad_sym], crop_size=32)
+
+    bad_ref = FoldExample(
+        id=ex.id,
+        features=ex.features,
+        targets=dataclasses.replace(ex.targets, homomer_refs=[None, None]),
+    )
+    with pytest.raises(ValueError, match="homomer_refs"):
+        collate_examples([bad_ref], crop_size=32)
