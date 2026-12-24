@@ -25,8 +25,8 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from oplm.fold.attention import sliding_window_attention
-from oplm.fold.pair import RelativePositionEncoding
-from oplm.fold.trunk import GatedMLP, map_rows
+from oplm.fold.ffn import make_fold_ffn, make_fold_norm, map_rows
+from oplm.fold.pair import RelativePositionEncoding, token_bond_rows
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -83,8 +83,15 @@ def build_3d_rope(
     uid_pairs: int,
     spatial_base: float,
     uid_base: float,
+    atom_attn_dtype: str = "bf16",
 ) -> tuple[Tensor, Tensor]:
-    """bf16 ``(cos, sin)``, ``(B, A, head_dim // 2)``: 3 axes x spatial pairs, then uid pairs."""
+    """bf16 or fp32 ``(cos, sin)``, ``(B, A, head_dim // 2)``: 3 axes x spatial pairs, then uid."""
+    if atom_attn_dtype == "bf16":
+        out_dtype = torch.bfloat16
+    elif atom_attn_dtype == "fp32":
+        out_dtype = torch.float32
+    else:
+        raise ValueError(f"atom_attn_dtype must be 'bf16' or 'fp32'; got {atom_attn_dtype!r}")
     device = ref_pos.device
     half = head_dim // 2
     sp_inv = 1.0 / (
@@ -102,7 +109,7 @@ def build_3d_rope(
     freqs = torch.cat([spatial, uid], dim=-1)
     if freqs.shape[-1] < half:
         freqs = F.pad(freqs, (0, half - freqs.shape[-1]))
-    return freqs.cos().to(torch.bfloat16), freqs.sin().to(torch.bfloat16)
+    return freqs.cos().to(out_dtype), freqs.sin().to(out_dtype)
 
 
 def apply_rotary_3d(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
@@ -149,18 +156,28 @@ def atom_ffn_hidden(width: int, expansion: int = 2) -> int:
 
 
 class AtomAttention(nn.Module):
-    """Sliding-window attention with qk-RMSNorm, 3D RoPE, bf16 Q/K/V and a sigmoid output gate."""
+    """Sliding-window attention with qk-RMSNorm, 3D RoPE, configurable Q/K/V dtype, and gate."""
 
     def __init__(
-        self, width: int, heads: int, half_window: int, *, backend: AttentionBackend = "auto"
+        self,
+        width: int,
+        heads: int,
+        half_window: int,
+        *,
+        backend: AttentionBackend = "auto",
+        atom_attn_dtype: str = "bf16",
     ) -> None:
         super().__init__()
+        if atom_attn_dtype not in ("bf16", "fp32"):
+            raise ValueError(f"atom_attn_dtype must be 'bf16' or 'fp32'; got {atom_attn_dtype!r}")
         self.heads, self.head_dim, self.half_window = heads, width // heads, half_window
         self.backend = backend
+        self.atom_attn_dtype = atom_attn_dtype
         self.q_proj = nn.Linear(width, width, bias=False)
         self.k_proj = nn.Linear(width, width, bias=False)
         self.v_proj = nn.Linear(width, width, bias=False)
         self.gate_proj = nn.Linear(width, width, bias=False)
+        self.gate_proj._is_sigmoid_gate = True  # ty: ignore[unresolved-attribute]  # read by optim
         self.o_proj = nn.Linear(width, width, bias=False)
 
     def forward(
@@ -175,21 +192,35 @@ class AtomAttention(nn.Module):
         q = self.q_proj(x).view(B, A, self.heads, self.head_dim)
         k = self.k_proj(x).view(B, A, self.heads, self.head_dim)
         v = self.v_proj(x).view(B, A, self.heads, self.head_dim)
+        in_dtype = q.dtype
+        if self.atom_attn_dtype == "fp32":
+            q, k, v = q.float(), k.float(), v.float()
         q = F.rms_norm(q, (self.head_dim,)).to(q.dtype)
         k = F.rms_norm(k, (self.head_dim,)).to(k.dtype)
         q, k = apply_rotary_3d(q, cos, sin), apply_rotary_3d(k, cos, sin)
-        in_dtype = q.dtype
-        if q.dtype not in (torch.float16, torch.bfloat16):
-            q, k, v = q.bfloat16(), k.bfloat16(), v.bfloat16()
-        out = sliding_window_attention(
-            q.transpose(1, 2),
-            k.transpose(1, 2),
-            v.transpose(1, 2),
-            valid,
-            self.half_window,
-            backend=self.backend,
-            block_mask=block_mask,
-        )
+        if self.atom_attn_dtype == "fp32":
+            with torch.autocast(device_type=q.device.type, enabled=False):
+                out = sliding_window_attention(
+                    q.transpose(1, 2),
+                    k.transpose(1, 2),
+                    v.transpose(1, 2),
+                    valid,
+                    self.half_window,
+                    backend=self.backend,
+                    block_mask=block_mask,
+                )
+        else:
+            if q.dtype not in (torch.float16, torch.bfloat16):
+                q, k, v = q.bfloat16(), k.bfloat16(), v.bfloat16()
+            out = sliding_window_attention(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                valid,
+                self.half_window,
+                backend=self.backend,
+                block_mask=block_mask,
+            )
         out = out.transpose(1, 2).reshape(B, A, -1).to(in_dtype)
         out = out * torch.sigmoid(self.gate_proj(x))
         return self.o_proj(out)
@@ -209,14 +240,21 @@ class AtomBlock(nn.Module):
         half_window: int,
         *,
         expansion: int = 2,
+        ffn_hidden: int | None = None,
+        ffn_type: str = "swiglu",
         backend: AttentionBackend = "auto",
+        atom_attn_dtype: str = "bf16",
     ) -> None:
         super().__init__()
         self.adaln_linear = nn.Linear(width, 6 * width, bias=False)
         self.adaln_linear._init_zero = True  # ty: ignore[unresolved-attribute]  # read by _init_weights
+        self.adaln_linear._is_adaln = True  # ty: ignore[unresolved-attribute]  # read by optim
         nn.init.zeros_(self.adaln_linear.weight)
-        self.self_attn = AtomAttention(width, heads, half_window, backend=backend)
-        self.mlp = GatedMLP(width, atom_ffn_hidden(width, expansion))
+        self.self_attn = AtomAttention(
+            width, heads, half_window, backend=backend, atom_attn_dtype=atom_attn_dtype
+        )
+        resolved_hidden = atom_ffn_hidden(width, expansion) if ffn_hidden is None else ffn_hidden
+        self.mlp = make_fold_ffn(width, resolved_hidden, ffn_type=ffn_type)
 
     def forward(
         self,
@@ -236,14 +274,29 @@ class AtomBlock(nn.Module):
         return x + gate_f * self.mlp(h)
 
 
-def _atom_blocks(config: FoldConfig, num_blocks: int, heads: int) -> nn.ModuleList:
+def _atom_blocks(
+    config: FoldConfig,
+    num_blocks: int,
+    heads: int,
+    *,
+    atom_width: int | None = None,
+    atom_attn_dtype: str | None = None,
+    ffn_hidden: int | None = None,
+    ffn_type: str = "swiglu",
+) -> nn.ModuleList:
+    width = config.atom_width if atom_width is None else atom_width
+    attn_dtype = config.atom_attn_dtype if atom_attn_dtype is None else atom_attn_dtype
+    resolved_ffn_hidden = config.atom_ffn_hidden_size if ffn_hidden is None else ffn_hidden
     return nn.ModuleList(
         [
             AtomBlock(
-                config.atom_width,
+                width,
                 heads,
                 config.atom_window // 2,
+                ffn_hidden=resolved_ffn_hidden,
+                ffn_type=ffn_type,
                 backend=config.attention_backend,
+                atom_attn_dtype=attn_dtype,
             )
             for _ in range(num_blocks)
         ]
@@ -253,12 +306,36 @@ def _atom_blocks(config: FoldConfig, num_blocks: int, heads: int) -> nn.ModuleLi
 class AtomEncoder(nn.Module):
     """Atom features -> per-atom conditioning ``c`` -> windowed blocks -> relu -> token mean."""
 
-    def __init__(self, config: FoldConfig, *, out_width: int, num_blocks: int, heads: int) -> None:
+    def __init__(
+        self,
+        config: FoldConfig,
+        *,
+        out_width: int,
+        num_blocks: int,
+        heads: int,
+        atom_width: int | None = None,
+        atom_attn_dtype: str | None = None,
+        ffn_hidden: int | None = None,
+        ffn_type: str = "swiglu",
+        norm_type: str | None = None,
+    ) -> None:
         super().__init__()
-        self.atom_linear = nn.Linear(config.atom_feature_dim, config.atom_width, bias=False)
-        self.atom_norm = nn.LayerNorm(config.atom_width, eps=config.layer_norm_eps)
-        self.layers = _atom_blocks(config, num_blocks, heads)
-        self.atom_to_token_linear = nn.Linear(config.atom_width, out_width, bias=False)
+        w = config.atom_width if atom_width is None else atom_width
+        nt = config.norm_type if norm_type is None else norm_type
+        self.atom_width = w
+        self.heads = heads
+        self.atom_linear = nn.Linear(config.atom_feature_dim, w, bias=False)
+        self.atom_norm = make_fold_norm(w, norm_type=nt, eps=config.layer_norm_eps)
+        self.layers = _atom_blocks(
+            config,
+            num_blocks,
+            heads,
+            atom_width=w,
+            atom_attn_dtype=atom_attn_dtype,
+            ffn_hidden=ffn_hidden,
+            ffn_type=ffn_type,
+        )
+        self.atom_to_token_linear = nn.Linear(w, out_width, bias=False)
         self.gradient_checkpointing = False
 
     def embed(self, features: Tensor) -> Tensor:
@@ -291,14 +368,38 @@ class AtomEncoder(nn.Module):
 
 
 class AtomDecoder(nn.Module):
-    """Token features broadcast to atoms, windowed blocks, LayerNorm, 3-D output projection."""
+    """Token features broadcast to atoms, windowed blocks, norm, 3-D output projection."""
 
-    def __init__(self, config: FoldConfig, *, num_blocks: int, heads: int) -> None:
+    def __init__(
+        self,
+        config: FoldConfig,
+        *,
+        num_blocks: int,
+        heads: int,
+        atom_width: int | None = None,
+        atom_attn_dtype: str | None = None,
+        ffn_hidden: int | None = None,
+        ffn_type: str = "swiglu",
+        norm_type: str | None = None,
+    ) -> None:
         super().__init__()
-        self.token_to_atom_linear = nn.Linear(config.token_width, config.atom_width, bias=False)
-        self.layers = _atom_blocks(config, num_blocks, heads)
-        self.norm = nn.LayerNorm(config.atom_width, eps=config.layer_norm_eps)
-        self.output_linear = nn.Linear(config.atom_width, 3, bias=False)
+        w = config.atom_width if atom_width is None else atom_width
+        nt = config.norm_type if norm_type is None else norm_type
+        self.atom_width = w
+        self.heads = heads
+        self.token_to_atom_linear = nn.Linear(config.token_width, w, bias=False)
+        self.layers = _atom_blocks(
+            config,
+            num_blocks,
+            heads,
+            atom_width=w,
+            atom_attn_dtype=atom_attn_dtype,
+            ffn_hidden=ffn_hidden,
+            ffn_type=ffn_type,
+        )
+        self.norm = make_fold_norm(w, norm_type=nt, eps=config.layer_norm_eps)
+        self.output_linear = nn.Linear(w, 3, bias=False)
+        self.output_linear._is_output_head = True  # ty: ignore[unresolved-attribute]  # read by optim
         self.gradient_checkpointing = False
 
     def forward(
@@ -331,7 +432,7 @@ class InputsEmbedding:
     z_init: Tensor | None  # (B, L, L, pair); cleared after parcae.run to free memory
     relpos_fn: Callable[[slice], Tensor]  # row-sliced rel_pos embedding (on-demand)
     atom_features: Tensor  # (B, A, 389) (reused by the diffusion atom encoder)
-    rope: tuple[Tensor, Tensor]  # bf16 cos/sin (reused by the diffusion atom encoder/decoder)
+    rope: tuple[Tensor, Tensor]  # bf16 or fp32 cos/sin (reused by diffusion when head_dim matches)
 
 
 class InputsEmbedder(nn.Module):
@@ -342,15 +443,20 @@ class InputsEmbedder(nn.Module):
         self.config = config
         self.atom_encoder = AtomEncoder(
             config,
-            out_width=config.inputs_token_width,
+            out_width=config.resolved_inputs_token_width,
             num_blocks=config.atom_encoder_blocks,
-            heads=config.atom_encoder_heads,
+            heads=config.resolved_input_atom_heads,
+            atom_width=config.resolved_input_atom_width,
+            atom_attn_dtype=config.atom_attn_dtype,
+            ffn_hidden=config.atom_ffn_hidden_size,
+            norm_type=config.norm_type,
         )
         self.pair_init_1 = nn.Linear(config.single_inputs_width, config.pair_width, bias=False)
         self.pair_init_2 = nn.Linear(config.single_inputs_width, config.pair_width, bias=False)
         self.rel_pos = RelativePositionEncoding(
             config.pair_width, r_max=config.relpos_r_max, s_max=config.relpos_s_max
         )
+        self.token_bonds_proj = nn.Linear(1, config.pair_width, bias=False)
         self.gradient_checkpointing = False
 
     def rope(self, features: FoldFeatures) -> tuple[Tensor, Tensor]:
@@ -358,11 +464,12 @@ class InputsEmbedder(nn.Module):
         return build_3d_rope(
             features.ref_pos,
             features.ref_space_uid,
-            head_dim=cfg.atom_width // cfg.atom_encoder_heads,
+            head_dim=cfg.resolved_input_atom_width // cfg.resolved_input_atom_heads,
             spatial_pairs_per_axis=cfg.spatial_rope_pairs_per_axis,
             uid_pairs=cfg.uid_rope_pairs,
             spatial_base=cfg.spatial_rope_base,
             uid_base=cfg.uid_rope_base,
+            atom_attn_dtype=cfg.atom_attn_dtype,
         )
 
     def relpos_rows(self, f: FoldFeatures) -> Callable[[slice], Tensor]:
@@ -400,12 +507,19 @@ class InputsEmbedder(nn.Module):
 
         def build_z_init(s_in: Tensor) -> Tensor:
             p2 = self.pair_init_2(s_in)[:, None, :, :]
+            n_tok = s_in.shape[1]
 
             def rows(sl: slice) -> Tensor:
                 out = self.pair_init_1(s_in[:, sl])[:, :, None, :] + p2
-                return out + relpos_fn(sl).to(out.dtype)
+                out = out + relpos_fn(sl).to(out.dtype)
+                bonds = token_bond_rows(
+                    f.token_bonds_src, f.token_bonds_dst, f.token_bonds_mask, n_tok, sl
+                )
+                return out + self.token_bonds_proj(bonds.to(self.token_bonds_proj.weight.dtype)).to(
+                    out.dtype
+                )
 
-            return map_rows(rows, s_in.shape[1], cfg.inference_chunk_size)
+            return map_rows(rows, n_tok, cfg.inference_chunk_size)
 
         if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
             z_init = checkpoint(build_z_init, s_inputs, use_reentrant=False)

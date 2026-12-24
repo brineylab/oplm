@@ -73,7 +73,13 @@ from oplm.fold.losses import (
     resolved_loss,
     smooth_lddt,
 )
-from oplm.fold.trunk import PairStack, Recurrence, fp32_autocast_off, pair_stack_kwargs
+from oplm.fold.trunk import (
+    PairStack,
+    Recurrence,
+    ResidualRecurrence,
+    fp32_autocast_off,
+    make_recurrence,
+)
 from oplm.model import OplmModel
 
 if TYPE_CHECKING:
@@ -104,7 +110,7 @@ class OplmFoldPreTrainedModel(PreTrainedModel):
     base_model_prefix = "oplm_fold"
     main_input_name = "lm_input_ids"
     supports_gradient_checkpointing = True
-    _no_split_modules = ["PairUpdateBlock", "DiffusionBlock", "AtomBlock"]
+    _no_split_modules = ["PairOnlyBlock", "PairformerBlock", "DiffusionBlock", "AtomBlock"]
 
     def _init_weights(self, module: nn.Module) -> None:
         """Generic init plus the port's tagged exceptions; never touches loaded tensors."""
@@ -121,10 +127,12 @@ class OplmFoldPreTrainedModel(PreTrainedModel):
                 nn.init.zeros_(module.bias)
         elif isinstance(module, nn.Embedding):
             nn.init.trunc_normal_(module.weight, std=0.02, a=-0.04, b=0.04)
-        elif isinstance(module, Recurrence):
+        elif isinstance(module, (Recurrence, ResidualRecurrence)):
             module.reset_parameters()
         elif isinstance(module, LanguageModelShim):
-            nn.init.zeros_(module.layer_weights)
+            layer_weights = getattr(module, "layer_weights", None)
+            if layer_weights is not None:
+                nn.init.zeros_(layer_weights)
         elif isinstance(module, ConfidenceHead):
             nn.init.zeros_(module.plddt_weight)
             nn.init.zeros_(module.resolved_weight)
@@ -138,7 +146,7 @@ class FoldOutput:
         Tensor | None
     )  # (B, L, L, bins) fp32, symmetric; None when return_pair_logits=False
     coords: Tensor  # (B·S, A, 3) Å, padded atoms meaningless
-    confidence: ConfidenceOutput
+    confidence: ConfidenceOutput | None  # None when config.confidence_enabled is False
     s_inputs: Tensor  # (B, L, single_inputs_width)
     pair: Tensor | None  # (B, L, L, pair) fp32 final pair; None when return_pair_logits=False
 
@@ -249,6 +257,7 @@ _FROZEN_TRUNK_SUBMODULES = (
     "lm_encoder",
     "folding_trunk",
     "parcae",
+    "s_init_proj",
     "distogram_head",
     "structure_head",
 )
@@ -257,17 +266,31 @@ _FROZEN_TRUNK_SUBMODULES = (
 class OplmForFolding(OplmFoldPreTrainedModel):
     """Frozen LM -> shim -> recurrent pair trunk -> distogram, diffusion and confidence heads."""
 
+    language_model: LanguageModelShim | None
+    lm_encoder: PairStack | None
+    s_init_proj: nn.Linear | None
+    confidence_head: ConfidenceHead | None
+
     def __init__(self, config: FoldConfig) -> None:
         super().__init__(config)
-        kw = pair_stack_kwargs(config)
         self.input_embedder = InputsEmbedder(config)
-        self.language_model = LanguageModelShim(config)
-        self.lm_encoder = PairStack(config.lm_encoder_blocks, config.pair_width, **kw)
-        self.folding_trunk = PairStack(config.trunk_blocks, config.pair_width, **kw)
-        self.parcae = Recurrence(config.pair_width, coda_blocks=config.coda_blocks, **kw)
+        self.language_model = LanguageModelShim(config) if config.use_lm else None
+        self.lm_encoder = (
+            PairStack.from_config(config.lm_encoder_blocks, config, force_pair_only=True)
+            if config.use_lm
+            else None
+        )
+        self.folding_trunk = PairStack.from_config(config.trunk_blocks, config)
+        self.parcae = make_recurrence(config)
+        self.s_init_proj = (
+            nn.Linear(config.single_inputs_width, config.single_width, bias=False)
+            if config.trunk_block_type == "pairformer"
+            else None
+        )
         self.distogram_head = nn.Linear(config.pair_width, config.distogram_bins, bias=True)
+        self.distogram_head._is_output_head = True  # ty: ignore[unresolved-attribute]  # read by optim
         self.structure_head = StructureHead(config)
-        self.confidence_head = ConfidenceHead(config)
+        self.confidence_head = ConfidenceHead(config) if config.confidence_enabled else None
         self._freeze_trunk = False
         object.__setattr__(self, "_lm", None)  # bypass nn.Module registration (spec §6.6)
         self.post_init()
@@ -289,9 +312,11 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         :meth:`from_pretrained` and ``oplm fold predict`` cast it to bf16 on CUDA.
 
         Raises:
-            ValueError: ``lm.config.hidden_size`` or its hidden-state count disagrees with
-                ``lm_hidden_size`` / ``lm_num_hidden_states``.
+            ValueError: ``config.use_lm`` is ``False``, or ``lm.config.hidden_size`` / its
+                hidden-state count disagrees with ``lm_hidden_size`` / ``lm_num_hidden_states``.
         """
+        if not self.config.use_lm:
+            raise ValueError("cannot attach a language model when config.use_lm is False")
         hidden = int(lm.config.hidden_size)  # ty: ignore[unresolved-attribute, invalid-argument-type]  # nn.Module attrs are Tensor | Module
         if hidden != self.config.lm_hidden_size:
             raise ValueError(
@@ -324,6 +349,8 @@ class OplmForFolding(OplmFoldPreTrainedModel):
 
     def set_freeze_trunk(self, enabled: bool = True) -> None:
         """Freeze every non-confidence submodule and keep it in eval mode across ``train()``."""
+        if enabled and self.confidence_head is None:
+            raise ValueError("freeze_trunk requires confidence_enabled=True")
         self._freeze_trunk = bool(enabled)
         for name, param in self.named_parameters():
             param.requires_grad_(not self._freeze_trunk or name.startswith("confidence_head."))
@@ -335,7 +362,9 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             self._lm.eval()
         if self._freeze_trunk:
             for attr in _FROZEN_TRUNK_SUBMODULES:
-                getattr(self, attr).eval()
+                mod = getattr(self, attr, None)
+                if mod is not None:
+                    mod.eval()
         return self
 
     def __deepcopy__(self, memo: dict[int, Any]) -> OplmForFolding:
@@ -358,13 +387,17 @@ class OplmForFolding(OplmFoldPreTrainedModel):
     ) -> Any:
         """Load the head, then attach ``lm`` or resolve the LM from the config (override wins).
 
-        No LM is attached when neither is given and ``config.lm_name_or_path`` is unset; call
-        :meth:`attach_lm` or pass ``lm_hidden_states`` to ``forward``. An auto-resolved LM goes
-        to the head's device, in bf16 when that is CUDA; an ``lm`` passed in keeps the caller's
-        device and dtype.
+        No LM is attached when ``config.use_lm`` is ``False``, or when neither is given and
+        ``config.lm_name_or_path`` is unset; call :meth:`attach_lm` or pass ``lm_hidden_states``
+        to ``forward``. An auto-resolved LM goes to the head's device, in bf16 when that is CUDA;
+        an ``lm`` passed in keeps the caller's device and dtype.
         """
         result = super().from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
         model = result[0] if isinstance(result, tuple) else result
+        if not model.config.use_lm:
+            if lm is not None or lm_name_or_path is not None:
+                raise ValueError("cannot attach a language model when config.use_lm is False")
+            return result
         source = lm_name_or_path or model.config.lm_name_or_path
         if lm is not None:
             model.attach_lm(lm)
@@ -390,6 +423,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         num_loops: int | None = None,
         num_samples: int | None = None,
         num_steps: int | None = None,
+        edr_passes: int | None = None,
         z0: Tensor | None = None,
         generator: torch.Generator | None = None,
         return_pair_logits: bool = True,
@@ -403,34 +437,45 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 otherwise) and is ignored without ``targets``.
             train: Sample count, microbatch, rollout steps and loss weights.
             lm_hidden_states: ``(B, L, K, D)`` precomputed LM states (skips the attached LM; in
-                train mode the LM-input masking still consumes the global RNG).
+                train mode the LM-input masking still consumes the global RNG). Ignored when
+                ``config.use_lm`` is ``False``.
             num_loops: Recurrence iterations; default ``config.inference_num_loops`` in eval mode
                 and a clamped Poisson draw in train mode.
             num_samples: Diffusion samples (inference); default ``config.inference_num_samples``.
             num_steps: Sampler steps before the sigma cap; default ``config.inference_num_steps``.
                 Ignored when ``targets`` is given (``train.confidence_rollout_steps`` applies).
+            edr_passes: Early Diffusion Recycling passes for high-noise draws when
+                ``config.edr_enabled`` is ``True`` (defaults to ``config.edr_eval_passes``).
             z0: Initial pair state; drawn from ``generator`` when ``None``.
             generator: RNG for the initial state and the samplers (deterministic when set);
                 must live on the model's device (a CPU generator fails with CUDA tensors).
 
         Raises:
-            RuntimeError: No LM is attached and ``lm_hidden_states`` is ``None``.
+            RuntimeError: ``config.use_lm`` is ``True`` but no LM is attached and
+                ``lm_hidden_states`` is ``None``.
         """
         cfg = self.config
+        if cfg.edr_enabled and edr_passes is not None and edr_passes < 1:
+            raise ValueError(f"edr_passes must be >= 1; got {edr_passes!r}")
         freeze = self._freeze_trunk or (train is not None and train.freeze_trunk)
         f = features.to(self.device)
-        if self.training and not freeze:
-            f = mask_lm_inputs(f, cfg.lm_input_mask_fraction, cfg.lm_mask_token_id)
-        if lm_hidden_states is None:
-            if self._lm is None:
-                raise RuntimeError(
-                    "no language model attached: call attach_lm(), load with lm_name_or_path, "
-                    "or pass lm_hidden_states"
+        if cfg.use_lm:
+            if self.training and not freeze:
+                f = mask_lm_inputs(f, cfg.lm_input_mask_fraction, cfg.lm_mask_token_id)
+            if lm_hidden_states is None:
+                if self._lm is None:
+                    raise RuntimeError(
+                        "no language model attached: call attach_lm(), load with lm_name_or_path, "
+                        "or pass lm_hidden_states"
+                    )
+                lm_device = next(self._lm.parameters()).device
+                lm_dtype = torch.bfloat16 if lm_device.type == "cuda" else None
+                lm_hidden_states = frozen_lm_hidden_states(
+                    self._lm, f.to(lm_device), dtype=lm_dtype
                 )
-            lm_device = next(self._lm.parameters()).device
-            lm_dtype = torch.bfloat16 if lm_device.type == "cuda" else None
-            lm_hidden_states = frozen_lm_hidden_states(self._lm, f.to(lm_device), dtype=lm_dtype)
-        lm_hidden_states = lm_hidden_states.to(self.device)
+            lm_hidden_states = lm_hidden_states.to(self.device)
+        else:
+            lm_hidden_states = None
         if num_loops is not None:
             loops = num_loops
         elif self.training:
@@ -452,16 +497,27 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         with trunk_grad:
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=on_cuda):
                 emb = self.input_embedder(f, block_mask=atom_block_mask)
-                lm_z = self.language_model(lm_hidden_states)
-                del lm_hidden_states
                 assert emb.z_init is not None
                 z_init = emb.z_init
                 z_dtype = z_init.dtype
                 emb.z_init = None
-                drop = cfg.pair_dropout if (self.training and not freeze) else 0.0
-                if drop == 0 and not torch.is_grad_enabled():
+                if cfg.use_lm:
+                    assert self.language_model is not None and self.lm_encoder is not None
+                    assert lm_hidden_states is not None
+                    lm_z: Tensor | None = self.language_model(lm_hidden_states)
+                    del lm_hidden_states
+                else:
+                    lm_z = None
+                drop = cfg.pair_dropout if (self.training and not freeze and cfg.use_lm) else 0.0
+                if lm_z is None:
+                    if z0 is None:
+                        z0 = self.parcae.init_state(z_init, generator=generator)
+                    inject = _constant(z_init)
+                    del z_init
+                elif drop == 0 and not torch.is_grad_enabled():
                     # Loop-invariant without dropout or gradients: encode once, free lm_z before
                     # allocating z0, and accumulate in-place into z_init.
+                    assert self.lm_encoder is not None
                     lm_enc = self.lm_encoder(lm_z.to(z_dtype), pair_mask)
                     del lm_z
                     inj_pair = z_init.add_(lm_enc)
@@ -471,22 +527,30 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     inject = _constant(inj_pair)
                     del inj_pair
                 else:
+                    assert self.lm_encoder is not None
                     if z0 is None:
                         z0 = self.parcae.init_state(z_init, generator=generator)
                     inject = _make_lm_inject(self.lm_encoder, z_init, lm_z, pair_mask, drop)
                     del z_init, lm_z
 
-                z = self.parcae.run(
+                s_init: Tensor | None = (
+                    self.s_init_proj(emb.s_inputs).to(z_dtype)
+                    if self.s_init_proj is not None
+                    else None
+                )
+                z, s_trunk = self.parcae.run(
                     self.folding_trunk,
                     inject,
                     z0=z0.to(z_dtype),
+                    s_init=s_init,
                     pair_mask=pair_mask,
+                    token_mask=f.token_mask,
                     num_loops=loops,
                     grad_loops=cfg.recurrence_grad_loops
                     if (self.training and not freeze)
                     else None,
                 )
-                del inject, z0  # the injection and the initial state are not read again
+                del inject, z0, s_init  # the injection and initial states are not read again
                 z = self.parcae.readout(z, pair_mask)
             if targets is not None or return_pair_logits:
                 z = z.float()
@@ -498,7 +562,16 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         if targets is not None:
             assert distogram_logits is not None
             return self._train_branch(
-                f, targets, train or TrainSettings(), emb, z, distogram_logits, loops, generator
+                f,
+                targets,
+                train or TrainSettings(),
+                emb,
+                z,
+                s_trunk,
+                distogram_logits,
+                loops,
+                generator,
+                edr_passes=edr_passes,
             )
         samples = cfg.inference_num_samples if num_samples is None else num_samples
         inp = self.structure_head.prepare(
@@ -511,10 +584,23 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             atom_to_token=f.atom_to_token,
             token_mask=f.token_mask,
             num_samples=samples,
+            s_trunk=s_trunk,
+            ref_pos=f.ref_pos,
+            ref_space_uid=f.ref_space_uid,
         )
-        coords = self.structure_head.sample(inp, num_steps=num_steps, generator=generator)
+        if edr_passes is None:
+            coords = self.structure_head.sample(inp, num_steps=num_steps, generator=generator)
+        else:
+            coords = self.structure_head.sample(
+                inp, num_steps=num_steps, edr_passes=edr_passes, generator=generator
+            )
         del inp  # the conditioning pair biases are not needed by the confidence head
-        if return_pair_logits:
+        if self.confidence_head is None:
+            confidence: ConfidenceOutput | None = None
+            pair_out: Tensor | None = z if return_pair_logits else None
+            if not return_pair_logits:
+                del z
+        elif return_pair_logits:
             confidence = self.confidence_head(
                 s_inputs=emb.s_inputs,
                 z=z,
@@ -527,7 +613,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 asym_id=f.asym_id,
                 return_pair_logits=True,
             )
-            pair_out: Tensor | None = z
+            pair_out = z
         else:
             # Transfer sole ownership of z into confidence_head via a 1-element list so
             # nn.Module.__call__ holds an empty list once confidence_head pops and frees z.
@@ -561,9 +647,12 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         s: TrainSettings,
         emb: InputsEmbedding,
         z: Tensor,
+        s_trunk: Tensor | None,
         distogram_logits: Tensor,
         loops: int,
         generator: torch.Generator | None,
+        *,
+        edr_passes: int | None = None,
     ) -> FoldTrainOutput:
         """Spec §6.1 steps 3-6 on the shared prefix (see the module docstring for the design).
 
@@ -575,13 +664,22 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         device = z.device
         B = z.shape[0]
         t = targets.to(device)
+        freeze = self._freeze_trunk or s.freeze_trunk
+        run_conf = (
+            cfg.confidence_enabled and w.confidence > 0.0 and self.confidence_head is not None
+        )
+        if freeze and not run_conf:
+            raise ValueError(
+                "freeze_trunk requires confidence training to be enabled "
+                "(confidence_enabled=True and weights.confidence > 0)"
+            )
+        resolved_edr_passes = cfg.edr_eval_passes if edr_passes is None else edr_passes
         with fp32_autocast_off(device):
             resolved = t.resolved & f.atom_mask
             coord_mask = resolved & (
                 ~t.is_distillation[:, None] | (t.plddt >= s.min_distillation_plddt)
             )
             supervise_resolved = ~t.is_distillation
-            freeze = self._freeze_trunk or s.freeze_trunk
             with torch.no_grad() if freeze else contextlib.nullcontext():
                 disto = distogram_loss(
                     distogram_logits,
@@ -602,6 +700,9 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     atom_to_token=f.atom_to_token,
                     token_mask=f.token_mask,
                     num_samples=1,
+                    s_trunk=s_trunk,
+                    ref_pos=f.ref_pos,
+                    ref_space_uid=f.ref_space_uid,
                 )
             if freeze:
                 diffusion_term = z.new_zeros(())
@@ -621,6 +722,12 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     + cfg.train_noise_log_std * torch.randn(B * S, device=device)
                 )
                 x_noisy = x_aug + sigma[:, None, None] * torch.randn_like(x_aug)
+                if cfg.edr_enabled:
+                    order = torch.argsort(sigma.view(B, S), dim=1)
+                    sorted_flat = (torch.arange(B, device=device)[:, None] * S + order).reshape(-1)
+                    sigma = sigma[sorted_flat]
+                    x_aug = x_aug[sorted_flat]
+                    x_noisy = x_noisy[sorted_flat]
                 x_den = torch.zeros_like(x_noisy)
                 use_ckpt = self.training and torch.is_grad_enabled() and micro < S
                 for start in range(0, S, micro):
@@ -630,9 +737,25 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                         torch.arange(B, device=device)[:, None] * S
                         + torch.arange(start, start + m, device=device)[None]
                     ).reshape(-1)
+                    if cfg.edr_enabled:
+                        sigma_chunk = sigma[index]
+                        chunk_passes = (
+                            1
+                            if bool((sigma_chunk < cfg.edr_sigma_threshold).all())
+                            else resolved_edr_passes
+                        )
 
-                    def run(x: Tensor, tt: Tensor, inp: DenoiserInputs = inp) -> Tensor:
-                        return self.structure_head.denoise(x, tt, inp)
+                        def run(
+                            x: Tensor,
+                            tt: Tensor,
+                            inp: DenoiserInputs = inp,
+                            passes: int = chunk_passes,
+                        ) -> Tensor:
+                            return self.structure_head.denoise(x, tt, inp, edr_passes=passes)
+                    else:
+
+                        def run(x: Tensor, tt: Tensor, inp: DenoiserInputs = inp) -> Tensor:
+                            return self.structure_head.denoise(x, tt, inp)
 
                     pred = (
                         checkpoint(run, x_noisy[index], sigma[index], use_reentrant=False)
@@ -654,64 +777,79 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 diffusion_term = (edm_weight(sigma, cfg.sigma_data) * mse).mean()
                 lddt_term = lddt.mean()
                 sigma_mean = sigma.mean().item()
-            # Confidence: a no-grad rollout, then the head on detached trunk outputs.
-            with torch.no_grad():
-                rollout = self.structure_head.sample(
-                    base, num_steps=s.confidence_rollout_steps, generator=generator
+            if run_conf:
+                assert self.confidence_head is not None
+                # Confidence: a no-grad rollout using eval EDR passes (not the training draw),
+                # then the head on detached trunk outputs.
+                with torch.no_grad():
+                    rollout = self.structure_head.sample(
+                        base, num_steps=s.confidence_rollout_steps, generator=generator
+                    )
+                conf = self.confidence_head(
+                    s_inputs=emb.s_inputs.detach(),
+                    z=z.detach(),
+                    relpos=lambda sl: emb.relpos_fn(sl).detach(),
+                    coords=rollout,
+                    distogram_atom_idx=f.distogram_atom_idx,
+                    token_mask=f.token_mask,
+                    atom_to_token=f.atom_to_token,
+                    atom_mask=f.atom_mask,
+                    asym_id=f.asym_id,
                 )
-            conf = self.confidence_head(
-                s_inputs=emb.s_inputs.detach(),
-                z=z.detach(),
-                relpos=lambda sl: emb.relpos_fn(sl).detach(),
-                coords=rollout,
-                distogram_atom_idx=f.distogram_atom_idx,
-                token_mask=f.token_mask,
-                atom_to_token=f.atom_to_token,
-                atom_mask=f.atom_mask,
-                asym_id=f.asym_id,
-            )
-            t_rollout_sym = resolve_symmetric_atoms(
-                rollout,
-                t.coords,
-                coord_mask,
-                f.res_type,
-                f.token_mask,
-                f.atom_to_token,
-                f.atom_mask,
-            )
-            plddt = plddt_loss(
-                conf.plddt_logits,
-                rollout,
-                t_rollout_sym,
-                coord_mask,
-                f.atom_mask,
-                f.token_mask,
-                t.frame_atom_idx[..., 1],
-            )
-            assert conf.pde_logits is not None and conf.pae_logits is not None
-            pde = pde_loss(
-                conf.pde_logits,
-                rollout,
-                t.coords,
-                coord_mask,
-                f.token_mask,
-                f.distogram_atom_idx,
-                max_dist=cfg.pae_max_dist,
-            )
-            pae = pae_loss(
-                conf.pae_logits,
-                rollout,
-                t.coords,
-                coord_mask,
-                f.token_mask,
-                t.frame_atom_idx,
-                max_dist=cfg.pae_max_dist,
-            )
-            res = resolved_loss(conf.resolved_logits, resolved, f.atom_mask)
-            res_term = masked_mean(
-                res, supervise_resolved.repeat_interleave(res.shape[0] // B, 0), (0,)
-            )
-            confidence = plddt.mean() + pde.mean() + res_term + w.pae * pae.mean()
+                t_rollout_sym = resolve_symmetric_atoms(
+                    rollout,
+                    t.coords,
+                    coord_mask,
+                    f.res_type,
+                    f.token_mask,
+                    f.atom_to_token,
+                    f.atom_mask,
+                )
+                plddt = plddt_loss(
+                    conf.plddt_logits,
+                    rollout,
+                    t_rollout_sym,
+                    coord_mask,
+                    f.atom_mask,
+                    f.token_mask,
+                    t.frame_atom_idx[..., 1],
+                )
+                assert conf.pde_logits is not None and conf.pae_logits is not None
+                pde = pde_loss(
+                    conf.pde_logits,
+                    rollout,
+                    t.coords,
+                    coord_mask,
+                    f.token_mask,
+                    f.distogram_atom_idx,
+                    max_dist=cfg.pae_max_dist,
+                )
+                pae = pae_loss(
+                    conf.pae_logits,
+                    rollout,
+                    t.coords,
+                    coord_mask,
+                    f.token_mask,
+                    t.frame_atom_idx,
+                    max_dist=cfg.pae_max_dist,
+                )
+                res = resolved_loss(conf.resolved_logits, resolved, f.atom_mask)
+                res_term = masked_mean(
+                    res, supervise_resolved.repeat_interleave(res.shape[0] // B, 0), (0,)
+                )
+                confidence = plddt.mean() + pde.mean() + res_term + w.pae * pae.mean()
+                conf_val = confidence.item()
+                plddt_val = plddt.mean().item()
+                pde_val = pde.mean().item()
+                pae_val = pae.mean().item()
+                res_val = res_term.item()
+            else:
+                confidence = z.new_zeros(())
+                conf_val = 0.0
+                plddt_val = 0.0
+                pde_val = 0.0
+                pae_val = 0.0
+                res_val = 0.0
             if freeze:
                 loss = w.confidence * confidence
             else:
@@ -719,17 +857,17 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     w.diffusion_mse * diffusion_term
                     + w.smooth_lddt * lddt_term
                     + w.distogram * disto.mean()
-                    + w.confidence * confidence
+                    + (w.confidence * confidence if run_conf else 0.0)
                 )
         metrics = {
             "diffusion_mse": diffusion_term.item(),
             "smooth_lddt": lddt_term.item(),
             "distogram": disto.mean().item(),
-            "confidence": confidence.item(),
-            "plddt": plddt.mean().item(),
-            "pde": pde.mean().item(),
-            "pae": pae.mean().item(),
-            "resolved": res_term.item(),
+            "confidence": conf_val,
+            "plddt": plddt_val,
+            "pde": pde_val,
+            "pae": pae_val,
+            "resolved": res_val,
             "loops": float(loops),
             "sigma_mean": sigma_mean,
         }

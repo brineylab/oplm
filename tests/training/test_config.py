@@ -809,7 +809,8 @@ def test_fold_block_defaults_to_none_and_parses_from_overrides(tmp_path: Path) -
 
     assert load_config([]).fold is None
     defaults = FoldRunConfig()
-    assert defaults.atoms_per_token_budget == 14 and defaults.diffusion_microbatch == 4
+    assert defaults.atoms_per_token_budget == 24 and defaults.diffusion_microbatch == 4
+    assert defaults.atom_bucket_multiple == 512 and defaults.pad_tokens_to_multiple is None
     cfg = load_config(
         ["fold.crop_size=256", "fold.model.pair_width=128", "fold.diffusion_microbatch=4"]
     )
@@ -824,15 +825,103 @@ def test_fold_block_defaults_to_none_and_parses_from_overrides(tmp_path: Path) -
     assert reloaded.fold == cfg.fold
 
 
+def test_fold_base_yaml_clears_mup_defaults_and_allows_muon(tmp_path: Path) -> None:
+    cfg = load_config(["fold.crop_size=200", "train.optimizer=muon", "fold.lm=null"])
+    assert cfg.fold is not None
+    assert cfg.fold.lm is None
+    assert cfg.fold.crop_size == 200
+    assert cfg.train.optimizer == "muon"
+    assert cfg.train.adamw_lr_mult == 1.0
+    assert cfg.train.weight_decay_to_init == 0.0
+    assert cfg.train.embedding_weight_decay == 0.0
+    assert cfg.train.muon_adjust_lr_fn == "match_rms_adamw"
+    assert cfg.train.adam_eps == 1e-8
+    assert cfg.train.adam_beta2 == 0.95
+    assert cfg.train.lr == 1e-3
+    assert cfg.train.warmup_steps == 1000
+    assert cfg.train.ema_decay == 0.999
+    assert cfg.train.mup_depth_lr_exponent == 0.0
+
+    # Serializing and reloading fold.lm=null preserves null LM.
+    path = tmp_path / "nolm.yaml"
+    path.write_text(serialize_config(cfg))
+    reloaded = load_config(["--config", str(path)])
+    assert reloaded.fold is not None and reloaded.fold.lm is None
+    assert reloaded.train.optimizer == "muon"
+
+    # Unknown fold.model key rejected early in load_config
+    with pytest.raises(ValueError, match="unknown FoldConfig"):
+        load_config(["fold.model.not_a_real_field=1"])
+
+
+def test_fold_base_yaml_applies_adamw_defaults_and_leaves_mlm_untouched(tmp_path: Path) -> None:
+    fold_cfg = load_config(["fold.crop_size=200", "fold.model.edr_enabled=true"])
+    assert fold_cfg.train.optimizer == "adamw"
+    assert fold_cfg.train.lr == 1e-3
+    assert fold_cfg.train.adam_eps == 1e-8
+    assert fold_cfg.train.adam_beta2 == 0.95
+    assert fold_cfg.train.adamw_lr_mult == 1.0
+    assert fold_cfg.train.weight_decay_to_init == 0.0
+    assert fold_cfg.train.embedding_weight_decay == 0.0
+    assert fold_cfg.train.muon_adjust_lr_fn == "match_rms_adamw"
+    assert fold_cfg.train.mup_depth_lr_exponent == 0.0
+    assert fold_cfg.train.warmup_steps == 1000
+    assert fold_cfg.train.ema_decay == 0.999
+
+    # Explicit user overrides win over fold/base.yaml.
+    override_cfg = load_config(["fold.crop_size=200", "train.lr=5e-4", "train.adamw_lr_mult=0.5"])
+    assert override_cfg.train.lr == 5e-4
+    assert override_cfg.train.adamw_lr_mult == 0.5
+
+    # Null fold override keeps MLM defaults completely untouched.
+    for argv in ([], ["fold=null"]):
+        mlm_cfg = load_config(argv)
+        assert mlm_cfg.fold is None
+        assert mlm_cfg.train.optimizer == "muon"
+        assert mlm_cfg.train.lr == pytest.approx(0.0063)
+        assert mlm_cfg.train.ema_decay is None
+        assert mlm_cfg.train.muon_adjust_lr_fn == "original"
+
+    # A CLI fold=null disabling a YAML fold block also keeps MLM defaults untouched.
+    yaml_path = _write_yaml(tmp_path, "fold:\n  crop_size: 256\n")
+    disabled_cfg = load_config(["--config", yaml_path, "fold=null"])
+    assert disabled_cfg.fold is None
+    assert disabled_cfg.train.optimizer == "muon"
+    assert disabled_cfg.train.lr == pytest.approx(0.0063)
+    assert disabled_cfg.train.ema_decay is None
+
+
+def test_fold_base_yaml_matches_train_dataclass_fields() -> None:
+    fold_train = _packaged_section("oplm.configs.fold", "base.yaml", "train")
+    defaults = asdict(TrainConfig())
+    assert fold_train
+    for key in fold_train:
+        assert key in defaults, f"{key!r} in fold/base.yaml is not a TrainConfig field"
+
+
 def test_fold_block_validates_its_fields() -> None:
     from oplm.config import FoldRunConfig
 
+    assert FoldRunConfig(crop_size=1).crop_size == 1
+    assert FoldRunConfig(crop_size=200).crop_size == 200
+    assert FoldRunConfig(lm=None).lm is None
+    assert FoldRunConfig(atom_bucket_multiple=None).atom_bucket_multiple is None
+    assert FoldRunConfig(pad_tokens_to_multiple=128).pad_tokens_to_multiple == 128
+
     with pytest.raises(ValueError, match="crop_size"):
-        FoldRunConfig(crop_size=100)
+        FoldRunConfig(crop_size=0)
     with pytest.raises(ValueError, match="contiguous_prob"):
         FoldRunConfig(contiguous_prob=1.5)
     with pytest.raises(ValueError, match="diffusion_microbatch"):
         FoldRunConfig(diffusion_microbatch=0)
+    with pytest.raises(ValueError, match="atom_bucket_multiple"):
+        FoldRunConfig(atom_bucket_multiple=0)
+    with pytest.raises(ValueError, match="atom_bucket_multiple"):
+        FoldRunConfig(atom_bucket_multiple=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="pad_tokens_to_multiple"):
+        FoldRunConfig(pad_tokens_to_multiple=0)
+    with pytest.raises(ValueError, match="pad_tokens_to_multiple"):
+        FoldRunConfig(pad_tokens_to_multiple=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="loss_"):
         FoldRunConfig(loss_distogram=-1.0)
     for bad in (float("nan"), float("inf")):
@@ -840,6 +929,8 @@ def test_fold_block_validates_its_fields() -> None:
             FoldRunConfig(loss_confidence=bad)
     with pytest.raises(ValueError, match="lm"):
         FoldRunConfig(lm="")
+    with pytest.raises(ValueError, match="lm"):
+        FoldRunConfig(lm="   ")
 
 
 # --- token mode (train.tokens_per_step / train.batch_tokens) ---------------------

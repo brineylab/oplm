@@ -984,3 +984,113 @@ def test_adamw_fused_enabled_only_when_all_params_on_cuda() -> None:
         assert _should_use_fused_adamw(cuda_groups.adamw_groups) is True
         (cuda_opt,) = build_optimizers(cuda_model, TrainConfig(optimizer="adamw"))
         assert cuda_opt.defaults["fused"] is True
+
+
+def test_fold_headwise_muon_partition_and_step() -> None:
+    """Fold head-wise Muon splits Q/K by module heads and keeps gates/AdaLN/heads on AdamW."""
+    import sys
+    from pathlib import Path
+
+    from oplm.fold.modeling_fold import OplmForFolding
+    from oplm.training import optim as optim_mod
+    from oplm.training.optim import Muon, build_optimizers
+    from tests.fold.helpers import tiny_fold_config
+
+    assert not any(
+        line.strip().startswith(("import oplm.fold", "from oplm.fold"))
+        for line in Path(optim_mod.__file__).read_text(encoding="utf-8").splitlines()
+    )
+    assert "oplm.fold" not in optim_mod.__dict__ and optim_mod.__name__ in sys.modules
+
+    cfg_m = tiny_fold_config(
+        trunk_block_type="pairformer",
+        edr_enabled=True,
+        lm_mix_type="input_gated",
+        diffusion_atom_width=64,
+        diffusion_atom_heads=4,
+        input_atom_width=32,
+        input_atom_heads=2,
+        tri_attn_heads=4,
+        single_width=64,
+        single_heads=8,
+    )
+    model = OplmForFolding(cfg_m)
+    id_to_name = {id(p): n for n, p in model.named_parameters()}
+    tcfg = TrainConfig(
+        optimizer="muon",
+        muon_per_head=True,
+        muon_adjust_lr_fn="match_rms_adamw",
+        lr=1e-3,
+        weight_decay=1e-8,
+    )
+    groups = partition_optimizer_params(model, tcfg)
+    muon_names = {id_to_name[id(p)]: g.num_heads for g in groups.muon_groups for p in g.params}
+    adam_names = {id_to_name[id(p)] for g in groups.adamw_groups for p in g.params}
+
+    # Per-head Q/K use enclosing module's head count; V stays whole (num_heads=1) on fold.
+    assert muon_names["structure_head.token_transformer.layers.0.self_attn.q_proj.weight"] == 4
+    assert muon_names["structure_head.token_transformer.layers.0.self_attn.k_proj.weight"] == 4
+    assert muon_names["structure_head.token_transformer.layers.0.self_attn.v_proj.weight"] == 1
+    assert muon_names["input_embedder.atom_encoder.layers.0.self_attn.q_proj.weight"] == 2
+    assert muon_names["structure_head.atom_encoder.layers.0.self_attn.q_proj.weight"] == 4
+    assert muon_names["structure_head.atom_decoder.layers.0.self_attn.q_proj.weight"] == 4
+    assert muon_names["folding_trunk.layers.0.tri_attn_start.q_proj.weight"] == 4
+    assert muon_names["folding_trunk.layers.0.single_attn.q_proj.weight"] == 8
+    assert muon_names["folding_trunk.layers.0.tri_mul_out.proj_in_signal.weight"] == 1
+    assert muon_names["folding_trunk.layers.0.tri_mul_out.proj_emit.weight"] == 1
+
+    # Sigmoid gates, AdaLN, recurrence identity, LM layer_gate router, and output heads stay AdamW.
+    for name in (
+        "folding_trunk.layers.0.tri_mul_out.proj_in_gate.weight",
+        "folding_trunk.layers.0.tri_mul_out.proj_gate.weight",
+        "folding_trunk.layers.0.tri_attn_start.gate_proj.weight",
+        "folding_trunk.layers.0.single_attn.gate_proj.weight",
+        "structure_head.token_transformer.layers.0.input_layernorm.gate_proj.weight",
+        "structure_head.token_transformer.layers.0.input_layernorm.shift_proj.weight",
+        "structure_head.token_transformer.layers.0.self_attn.gate_proj.weight",
+        "structure_head.token_transformer.layers.0.attn_gate.weight",
+        "structure_head.token_transformer.layers.0.mlp_gate.weight",
+        "input_embedder.atom_encoder.layers.0.adaln_linear.weight",
+        "input_embedder.atom_encoder.layers.0.self_attn.gate_proj.weight",
+        "parcae.input_matrix_continuous",
+        "parcae.out_proj.weight",
+        "distogram_head.weight",
+        "structure_head.atom_decoder.output_linear.weight",
+        "confidence_head.pae_head.weight",
+        "confidence_head.pde_head.weight",
+        "confidence_head.plddt_weight",
+        "confidence_head.resolved_weight",
+        "language_model.layer_gate.weight",
+    ):
+        assert name in adam_names and name not in muon_names, name
+
+    # Verify a real Muon + auxiliary AdamW step runs cleanly with finite updates.
+    muon_opt, adamw_opt = build_optimizers(model, tcfg)
+    assert type(muon_opt) is Muon
+    gen = torch.Generator().manual_seed(42)
+    for p in model.parameters():
+        if p.requires_grad:
+            p.grad = torch.randn(p.shape, generator=gen, dtype=p.dtype) * 0.01
+    muon_opt.step()
+    adamw_opt.step()
+    assert all(torch.isfinite(p).all() for p in model.parameters())
+
+
+def test_fold_headwise_muon_validates_head_divisibility() -> None:
+    """Fold per-head Muon raises ValueError if enclosing .heads does not divide Q rows."""
+    from types import SimpleNamespace
+
+    class _BadAttn(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.heads = 3
+            self.q_proj = torch.nn.Linear(8, 8, bias=False)
+
+    class _FakeFold(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(mup_enable=False)
+            self.attn = _BadAttn()
+
+    with pytest.raises(ValueError, match="heads=3"):
+        partition_optimizer_params(_FakeFold(), TrainConfig(optimizer="muon", muon_per_head=True))

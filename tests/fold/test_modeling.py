@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -72,7 +73,7 @@ def test_default_model_architecture_shapes_and_prefix() -> None:
         3072,
         768,
     )
-    assert sd["confidence_head.plddt_weight"].shape == (14, 384, 50)
+    assert sd["confidence_head.plddt_weight"].shape == (24, 384, 50)
     assert sd["language_model.layer_weights"].shape == (25,)
 
 
@@ -377,6 +378,10 @@ def test_train_branch_is_invariant_to_crystallographic_offset_with_unresolved_at
             resolved=resolved,
             plddt=resolved.float(),
             frame_atom_idx=frames,
+            frame_valid=f.token_mask.clone(),
+            atom_bonds_src=torch.zeros(1, 0, dtype=torch.long),
+            atom_bonds_dst=torch.zeros(1, 0, dtype=torch.long),
+            atom_bonds_mask=torch.zeros(1, 0, dtype=torch.bool),
             is_distillation=torch.zeros(1, dtype=torch.bool),
         )
         torch.manual_seed(42)
@@ -401,7 +406,7 @@ def test_distillation_coord_mask_and_resolved_loss_supervision(
 ) -> None:
     from oplm.config import FoldRunConfig
     from oplm.fold.data.collate import collate_examples
-    from oplm.fold.data.featurize import FoldTargets, featurize_complex
+    from oplm.fold.data.featurize import featurize_complex
     from oplm.fold.modeling_fold import TrainSettings
 
     assert FoldRunConfig().min_distillation_plddt == 0.7
@@ -421,13 +426,7 @@ def test_distillation_coord_mask_and_resolved_loss_supervision(
     )
 
     def forward_with(coords: torch.Tensor, plddt: torch.Tensor, is_distill: torch.Tensor) -> Any:
-        targets = FoldTargets(
-            coords=coords,
-            resolved=t.resolved,
-            plddt=plddt,
-            frame_atom_idx=t.frame_atom_idx,
-            is_distillation=is_distill,
-        )
+        targets = dataclasses.replace(t, coords=coords, plddt=plddt, is_distillation=is_distill)
         torch.manual_seed(17)
         return model(
             f,
@@ -496,3 +495,24 @@ def test_forward_return_pair_logits_false_drops_pair_outputs_and_matches_scores(
     torch.testing.assert_close(slim.confidence.pae, full.confidence.pae)
     torch.testing.assert_close(slim.confidence.ptm, full.confidence.ptm)
     torch.testing.assert_close(slim.confidence.iptm, full.confidence.iptm)
+
+
+def test_distogram_head_tagged_and_no_lm_omits_lm_modules() -> None:
+    model = OplmForFolding(_tiny_cfg(use_lm=False))
+    assert model.language_model is None and model.lm_encoder is None
+    assert getattr(model.distogram_head, "_is_output_head", False) is True
+    with pytest.raises(ValueError, match="use_lm"):
+        model.attach_lm(tiny_lm())
+
+
+def test_confidence_disabled_returns_none_confidence() -> None:
+    torch.manual_seed(0)
+    model = OplmForFolding(_tiny_cfg(confidence_enabled=False, use_lm=False)).eval()
+    assert model.confidence_head is None
+    with pytest.raises(ValueError, match="confidence"):
+        model.set_freeze_trunk(True)
+    f = _features()
+    with torch.no_grad():
+        out = model(f, num_samples=2, generator=torch.Generator().manual_seed(3))
+    assert out.confidence is None
+    assert out.coords.shape == (2, f.num_atoms, 3) and torch.isfinite(out.coords).all()

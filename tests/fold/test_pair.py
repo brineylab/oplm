@@ -11,6 +11,7 @@ from oplm.fold.pair import (
     outer_sum,
     pair_mask,
     relpos_features,
+    token_bond_rows,
 )
 
 
@@ -98,3 +99,32 @@ def test_relpos_row_slice_matches_full() -> None:
     )
     assert sl_z.shape == (1, 5, 12, 16)
     torch.testing.assert_close(sl_z, full_z[:, 2:7])
+
+
+def test_token_bond_rows_block_local_matches_full() -> None:
+    src = torch.tensor([[0, 2, 1, 0, 99], [1, 3, 3, 5, 0]])
+    dst = torch.tensor([[1, 4, 0, 0, -1], [4, 3, 4, 0, 0]])
+    mask = torch.tensor([[True, True, True, False, False], [True, True, False, False, False]])
+    full = token_bond_rows(src, dst, mask, n_tokens=6, row_slice=slice(None))
+    assert full.shape == (2, 6, 6, 1) and full.dtype == torch.float32
+    # Symmetrized and clamped to 1.0 even with duplicate edge (0, 1) / (1, 0).
+    assert full[0, 0, 1, 0] == 1.0 and full[0, 1, 0, 0] == 1.0
+    assert full[0, 2, 4, 0] == 1.0 and full[0, 4, 2, 0] == 1.0
+    assert full[0, 0, 0, 0] == 0.0  # masked out
+    assert full[1, 1, 4, 0] == 1.0 and full[1, 4, 1, 0] == 1.0
+    assert full[1, 3, 3, 0] == 1.0  # self-loop
+    assert full[1, 3, 4, 0] == 0.0 and full[1, 5, 0, 0] == 0.0
+
+    for sl in (slice(1, 4), slice(4, 6), slice(0, 0), slice(-2, None)):
+        chunk = token_bond_rows(src, dst, mask, n_tokens=6, row_slice=sl)
+        torch.testing.assert_close(chunk, full[:, sl])
+
+    # Empty edge dimension returns zeros cleanly.
+    empty = token_bond_rows(
+        torch.zeros((2, 0), dtype=torch.long),
+        torch.zeros((2, 0), dtype=torch.long),
+        torch.zeros((2, 0), dtype=torch.bool),
+        n_tokens=6,
+        row_slice=slice(1, 4),
+    )
+    assert empty.shape == (2, 3, 6, 1) and empty.dtype == torch.float32 and empty.sum() == 0

@@ -463,3 +463,198 @@ def test_project_pair_biases_row_chunking_and_reuse_in_denoise_and_sample() -> N
         for handle in handles:
             handle.remove()
     assert calls == 0
+
+
+def test_diffusion_muon_tags() -> None:
+    cfg = tiny_fold_config()
+    head = StructureHead(cfg)
+    block = head.token_transformer.layers[0]
+    assert isinstance(block, DiffusionBlock)
+    assert getattr(block.input_layernorm.gate_proj, "_is_adaln", False) is True
+    assert getattr(block.input_layernorm.shift_proj, "_is_adaln", False) is True
+    assert getattr(block.post_attention_layernorm.gate_proj, "_is_adaln", False) is True
+    assert getattr(block.post_attention_layernorm.shift_proj, "_is_adaln", False) is True
+    assert getattr(block.self_attn.gate_proj, "_is_sigmoid_gate", False) is True
+    assert block.self_attn.heads == cfg.diffusion_heads
+    assert getattr(block.attn_gate, "_is_sigmoid_gate", False) is True
+    assert getattr(block.mlp_gate, "_is_sigmoid_gate", False) is True
+    assert getattr(head.atom_decoder.output_linear, "_is_output_head", False) is True
+
+
+def test_edr_low_sigma_still_connects_params_and_matches_single_pass() -> None:
+    import pytest
+
+    cfg = tiny_fold_config(edr_enabled=True, edr_sigma_threshold=16.0, edr_eval_passes=3)
+    head, inp, f = _head_and_inputs(cfg, num_samples=2)
+    assert head.edr_norm is not None and head.edr_proj is not None
+    assert getattr(head.edr_norm, "bias", None) is None
+    assert getattr(head.edr_proj, "_init_zero", False) is True
+    assert head.edr_proj.weight.abs().sum() == 0
+
+    g = torch.Generator().manual_seed(11)
+    x = torch.randn(2, f.num_atoms, 3, generator=g)
+
+    # 1) At init (edr_proj == 0), edr_passes=3 matches edr_passes=1 bitwise on sigma=32.0.
+    with torch.no_grad():
+        high_t = torch.full((2,), 32.0)
+        one = head.denoise(x, high_t, inp, edr_passes=1)
+        three = head.denoise(x, high_t, inp, edr_passes=3)
+    assert torch.equal(one, three)
+
+    # 2) Perturb edr_proj and transformer weights so recycled passes are genuinely non-zero.
+    head.train()
+    with torch.no_grad():
+        head.edr_proj.weight.normal_(0.0, 0.2, generator=g)
+        for name, p in head.token_transformer.named_parameters():
+            if p.dim() > 1 and "gate" not in name:
+                p.normal_(0.0, 0.05, generator=g)
+        for blk in head.token_transformer.layers:
+            assert isinstance(blk, DiffusionBlock)
+            blk.attn_gate.weight.normal_(0.0, 0.05, generator=g)
+            blk.mlp_gate.weight.normal_(0.0, 0.05, generator=g)
+        head.atom_decoder.output_linear.weight.normal_(0.0, 0.05, generator=g)
+
+    low_t = torch.full((2,), 2.0)
+    one_low = head.denoise(x, low_t, inp, edr_passes=1)
+    three_low = head.denoise(x, low_t, inp, edr_passes=3)
+    assert torch.equal(one_low, three_low)
+    head.zero_grad(set_to_none=True)
+    three_low.square().mean().backward()
+    assert head.edr_proj.weight.grad is not None
+    assert torch.equal(head.edr_proj.weight.grad, torch.zeros_like(head.edr_proj.weight))
+    assert head.edr_norm.weight.grad is not None
+    assert torch.equal(head.edr_norm.weight.grad, torch.zeros_like(head.edr_norm.weight))
+
+    # 3) Mixed batch [low, high]: low row matches single pass, high row changes.
+    mixed_t = torch.tensor([2.0, 32.0])
+    with torch.no_grad():
+        one_mix = head.denoise(x, mixed_t, inp, edr_passes=1)
+        three_mix = head.denoise(x, mixed_t, inp, edr_passes=3)
+        sampled = head.sample(
+            inp, num_steps=2, edr_passes=3, generator=torch.Generator().manual_seed(0)
+        )
+    assert torch.equal(one_mix[0], three_mix[0])
+    assert not torch.allclose(one_mix[1], three_mix[1])
+    assert torch.isfinite(sampled).all()
+
+    with pytest.raises(ValueError, match="edr_passes"):
+        head.denoise(x, low_t, inp, edr_passes=0)
+
+
+def test_decoupled_diffusion_atom_width_and_rope() -> None:
+    import pytest
+
+    cfg = tiny_fold_config(
+        input_atom_width=32,
+        input_atom_heads=2,
+        diffusion_atom_width=64,
+        diffusion_atom_heads=2,
+    )
+    torch.manual_seed(0)
+    emb_mod = InputsEmbedder(cfg).eval()
+    head = StructureHead(cfg).eval()
+    f = featurize([ChainSpec("MKV", "A"), ChainSpec("GG", "B")], pad_tokens_to=8)
+    with torch.no_grad():
+        e = emb_mod(f)
+        z_trunk = torch.randn(1, 8, 8, cfg.pair_width)
+        assert head.coords_linear.weight.shape == (64, 3)
+        assert e.rope[0].shape[-1] == 8  # head_dim 16 // 2
+        with pytest.raises(ValueError, match="ref_pos"):
+            head.prepare(
+                s_inputs=e.s_inputs,
+                z_trunk=z_trunk,
+                relpos=e.relpos_fn,
+                atom_features=e.atom_features,
+                rope=e.rope,
+                atom_mask=f.atom_mask,
+                atom_to_token=f.atom_to_token,
+                token_mask=f.token_mask,
+                num_samples=2,
+            )
+        inp = head.prepare(
+            s_inputs=e.s_inputs,
+            z_trunk=z_trunk,
+            relpos=e.relpos_fn,
+            atom_features=e.atom_features,
+            rope=e.rope,
+            atom_mask=f.atom_mask,
+            atom_to_token=f.atom_to_token,
+            token_mask=f.token_mask,
+            num_samples=2,
+            ref_pos=f.ref_pos,
+            ref_space_uid=f.ref_space_uid,
+        )
+        assert inp.rope[0].shape[-1] == 16  # head_dim 32 // 2
+        out = head.denoise(torch.randn(2, f.num_atoms, 3), torch.full((2,), 10.0), inp)
+    assert out.shape == (2, f.num_atoms, 3) and torch.isfinite(out).all()
+
+
+def test_pairformer_diffusion_conditioning_uses_s_trunk() -> None:
+    import pytest
+
+    cfg = tiny_fold_config(trunk_block_type="pairformer", single_width=48)
+    torch.manual_seed(0)
+    cond = DiffusionConditioning(cfg)
+    assert cond.single_proj.weight.shape == (64, 48 + cfg.single_inputs_width)
+    s_inputs = torch.randn(2, 5, cfg.single_inputs_width)
+    t = torch.tensor([16.0, 4.0])
+    with pytest.raises(ValueError, match="s_trunk"):
+        cond.single(s_inputs, t)
+    s_a = torch.randn(2, 5, 48)
+    s_b = torch.randn(2, 5, 48)
+    assert not torch.allclose(
+        cond.single(s_inputs, t, s_trunk=s_a), cond.single(s_inputs, t, s_trunk=s_b)
+    )
+
+    emb = InputsEmbedder(cfg).eval()
+    head = StructureHead(cfg).eval()
+    f = featurize([ChainSpec("MKV", "A")], pad_tokens_to=4)
+    with torch.no_grad():
+        e = emb(f)
+        z_trunk = torch.randn(1, 4, 4, cfg.pair_width)
+        with pytest.raises(ValueError, match="s_trunk"):
+            head.prepare(
+                s_inputs=e.s_inputs,
+                z_trunk=z_trunk,
+                relpos=e.relpos_fn,
+                atom_features=e.atom_features,
+                rope=e.rope,
+                atom_mask=f.atom_mask,
+                atom_to_token=f.atom_to_token,
+                token_mask=f.token_mask,
+                num_samples=1,
+            )
+        inp = head.prepare(
+            s_inputs=e.s_inputs,
+            z_trunk=z_trunk,
+            relpos=e.relpos_fn,
+            atom_features=e.atom_features,
+            rope=e.rope,
+            atom_mask=f.atom_mask,
+            atom_to_token=f.atom_to_token,
+            token_mask=f.token_mask,
+            num_samples=2,
+            s_trunk=torch.randn(1, 4, 48),
+        )
+        assert inp.s_trunk is not None and inp.s_trunk.shape == (2, 4, 48)
+        out = head.denoise(torch.randn(2, f.num_atoms, 3), torch.full((2,), 8.0), inp)
+    assert torch.isfinite(out).all()
+
+
+def test_diffusion_modular_ffn_and_norm() -> None:
+    from oplm.fold.ffn import SquaredReLUMLP
+    from oplm.model.norm import OplmRMSNorm
+
+    cfg = tiny_fold_config(diffusion_ffn_type="relu2", norm_type="rmsnorm")
+    head, inp, f = _head_and_inputs(cfg, num_samples=1)
+    blk = head.token_transformer.layers[0]
+    assert isinstance(blk, DiffusionBlock)
+    assert isinstance(blk.mlp, SquaredReLUMLP)
+    assert isinstance(blk.pair_norm, OplmRMSNorm)
+    assert isinstance(blk.input_layernorm.cond_norm, OplmRMSNorm)
+    assert isinstance(head.conditioning.single_input_norm, OplmRMSNorm)
+    assert isinstance(head.single_step_norm, OplmRMSNorm)
+    assert isinstance(head.token_norm, OplmRMSNorm)
+    with torch.no_grad():
+        out = head.denoise(torch.randn(1, f.num_atoms, 3), torch.full((1,), 8.0), inp)
+    assert torch.isfinite(out).all()

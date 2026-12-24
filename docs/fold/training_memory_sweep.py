@@ -27,7 +27,7 @@ import torch
 from oplm.fold.configuration_fold import FoldConfig
 from oplm.fold.data.ccd import PROTEIN_1TO3, ReferenceConformers
 from oplm.fold.data.collate import FoldBatch, collate_examples
-from oplm.fold.data.complex import ChainInfo, from_chains_and_atoms
+from oplm.fold.data.complex import protein_complex_from_sequences
 from oplm.fold.data.featurize import featurize_complex
 from oplm.fold.modeling_fold import FoldTrainOutput, OplmForFolding, TrainSettings
 from oplm.fold.predict import prefer_expandable_segments
@@ -67,18 +67,20 @@ def synthetic_protein_batch(
             coords_list.append(tmpl.positions.numpy() + center[None, :])
         atom_coords = np.concatenate(coords_list, axis=0)
         atom_resolved = np.ones(atom_coords.shape[0], dtype=np.bool_)
-        complex_obj = from_chains_and_atoms(
+        complex_obj = protein_complex_from_sequences(
             id=f"synth_{crop_size}_{b}",
-            chains=[ChainInfo(chain_id="A", entity_id=0, sym_id=0, sequence=seq)],
+            chain_ids=["A"],
+            sequences=[seq],
             atom_coords=atom_coords,
             atom_resolved=atom_resolved,
             conformers=conformers,
         )
-        examples.append(featurize_complex(complex_obj, conformers=conformers))
+        examples.append(featurize_complex(complex_obj))
     return collate_examples(
         examples,
         crop_size=crop_size,
         atoms_per_token_budget=atoms_per_token_budget,
+        atom_bucket_multiple=None,
     )
 
 

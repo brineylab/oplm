@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -9,6 +10,7 @@ from torch.nn import functional as F
 from oplm.fold.configuration_fold import FoldConfig
 from oplm.fold.data.collate import collate_examples
 from oplm.fold.data.featurize import ChainSpec, FoldExample, featurize
+from oplm.fold.data.vocab import MolType
 from oplm.fold.lm_shim import (
     LanguageModelShim,
     SingleToPair,
@@ -16,8 +18,9 @@ from oplm.fold.lm_shim import (
     lm_state_count,
     mask_lm_inputs,
 )
+from oplm.fold.modeling_fold import OplmForFolding
 from oplm.model.tokenization_oplm import VOCAB
-from tests.fold.helpers import dummy_targets, tiny_lm
+from tests.fold.helpers import dummy_targets, tiny_fold_config, tiny_lm
 
 
 def test_single_to_pair_matches_upstream_transcription() -> None:
@@ -170,3 +173,122 @@ def test_shim_row_chunking_and_commuted_mix_match_whole() -> None:
         uncommuted = torch.einsum("k,blkc->blc", w, whole.pair_proj(whole.pair_input_norm(hs)))
         torch.testing.assert_close(mixed, uncommuted, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(chunked(hs), whole(hs), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("mix_type", ["static_softmax", "input_gated", "last_layer"])
+def test_lm_shim_handles_zero_protein_chains_and_masks_non_protein(mix_type: str) -> None:
+    from dataclasses import replace
+
+    lm = tiny_lm()
+    cfg = tiny_fold_config(
+        lm_hidden_size=32, lm_num_hidden_states=3, lm_mix_type=mix_type, pair_width=32
+    )
+    shim = LanguageModelShim(cfg)
+    if mix_type == "static_softmax":
+        assert "layer_weights" in shim.state_dict()
+        assert shim.layer_weights is not None
+        assert shim.layer_gate is None
+    elif mix_type == "input_gated":
+        assert "layer_weights" not in shim.state_dict()
+        assert "layer_weights" not in dict(shim.named_parameters())
+        assert shim.layer_weights is None
+        assert shim.layer_gate is not None
+    else:
+        assert "layer_weights" not in shim.state_dict()
+        assert "layer_weights" not in dict(shim.named_parameters())
+        assert shim.layer_weights is None
+        assert shim.layer_gate is None
+    # Full model init must succeed for every mix mode (not assume layer_weights exists).
+    _ = OplmForFolding(cfg)
+
+    # Mixed batch: in-window protein (0,1), out-of-window (2), RNA (3), ligand (4), pad (5).
+    base = featurize([ChainSpec("MKVLA", "A")], pad_tokens_to=6)
+    mol_type = torch.tensor(
+        [
+            [
+                int(MolType.PROTEIN),
+                int(MolType.PROTEIN),
+                int(MolType.PROTEIN),
+                int(MolType.RNA),
+                int(MolType.LIGAND),
+                int(MolType.PROTEIN),
+            ]
+        ],
+        dtype=torch.long,
+    )
+    lm_positions = torch.tensor([[1, 2, 0, 1, 2, 0]], dtype=torch.long)
+    mixed = replace(base, mol_type=mol_type, lm_positions=lm_positions)
+    hs = frozen_lm_hidden_states(lm, mixed, dtype=torch.float32)
+    assert hs.shape == (1, 6, 3, 32)
+    assert hs[0, :2].abs().sum() > 0  # in-window protein tokens populated
+    assert hs[0, 2:].abs().sum() == 0  # out-of-window protein, RNA, ligand, and pad strictly zero
+
+    # Verify exact mix math per mode (and that last_layer only norms (B, L, D)).
+    rand_hs = torch.randn(2, 5, 3, 32)
+    seen_norm_shapes: list[tuple[int, ...]] = []
+    norm_hook = shim.pair_input_norm.register_forward_pre_hook(
+        lambda _m, args: seen_norm_shapes.append(tuple(args[0].shape))
+    )
+    try:
+        with torch.no_grad():
+            actual_mix = shim.mix(rand_hs)
+    finally:
+        norm_hook.remove()
+    if mix_type == "last_layer":
+        assert seen_norm_shapes == [(2, 5, 32)]
+    else:
+        assert seen_norm_shapes == [(2, 5, 3, 32)]
+    with torch.no_grad():
+        normed = shim.pair_input_norm(rand_hs)
+        if mix_type == "static_softmax":
+            assert shim.layer_weights is not None
+            w = torch.softmax(shim.layer_weights.float(), dim=0).to(normed.dtype)
+            expected = shim.pair_proj(torch.einsum("k,blkd->bld", w, normed))
+        elif mix_type == "input_gated":
+            assert shim.layer_gate is not None
+            assert shim.layer_gate.weight.shape == (3, 32) and shim.layer_gate.bias is not None
+            w = torch.softmax(shim.layer_gate(normed[:, :, -1, :]).float(), dim=-1).to(normed.dtype)
+            # Different tokens should receive different layer weights.
+            assert not torch.allclose(w[0, 0], w[0, 1])
+            expected = shim.pair_proj(torch.einsum("blk,blkd->bld", w, normed))
+        else:
+            expected = shim.pair_proj(normed[:, :, -1, :])
+        torch.testing.assert_close(actual_mix, expected)
+
+    # Zero-protein batch: must return zeros without calling lm.forward.
+    zero_f = replace(
+        base,
+        mol_type=torch.full_like(base.mol_type, int(MolType.RNA)),
+        lm_input_ids=torch.zeros((0, 0), dtype=torch.long),
+        lm_attention_mask=torch.zeros((0, 0), dtype=torch.long),
+        lm_rows=torch.zeros_like(base.lm_rows),
+        lm_positions=torch.zeros_like(base.lm_positions),
+    )
+    called = False
+
+    def _fail_if_called(*_args: object, **_kwargs: object) -> None:
+        nonlocal called
+        called = True
+        raise AssertionError("LM must not be called for a zero-protein batch")
+
+    handle = lm.register_forward_hook(_fail_if_called)
+    try:
+        zero_hs = frozen_lm_hidden_states(lm, zero_f, dtype=torch.float32)
+    finally:
+        handle.remove()
+    assert not called
+    assert zero_hs.shape == (1, 6, 3, 32) and zero_hs.dtype == torch.float32
+    assert zero_hs.abs().sum() == 0
+    assert shim(zero_hs).shape == (1, 6, 6, 32)
+    assert mask_lm_inputs(zero_f, 0.5, VOCAB["<mask>"]).lm_input_ids.shape == (0, 0)
+
+
+def test_lm_shim_respects_rmsnorm_config() -> None:
+    from oplm.model.norm import OplmRMSNorm
+
+    cfg = FoldConfig(lm_hidden_size=16, lm_num_hidden_states=2, pair_width=32, norm_type="rmsnorm")
+    shim = LanguageModelShim(cfg)
+    assert isinstance(shim.pair_input_norm, OplmRMSNorm)
+    assert isinstance(shim.pair_output_norm, OplmRMSNorm)
+    out = shim(torch.randn(1, 4, 2, 16))
+    assert out.shape == (1, 4, 4, 32) and torch.isfinite(out).all()

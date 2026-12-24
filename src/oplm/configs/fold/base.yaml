@@ -1,0 +1,16 @@
+# Default training overrides layered automatically by oplm.config.load_config
+# whenever a config activates a non-null `fold:` section. Clears MLM μP/Muon
+# defaults while leaving user YAML and CLI overrides free to switch optimizer
+# (e.g. `train.optimizer=muon`) or tune any field.
+train:
+  optimizer: adamw
+  lr: 1.0e-3
+  adam_eps: 1.0e-8
+  adam_beta2: 0.95
+  adamw_lr_mult: 1.0
+  weight_decay_to_init: 0.0
+  embedding_weight_decay: 0.0
+  muon_adjust_lr_fn: match_rms_adamw
+  mup_depth_lr_exponent: 0.0
+  warmup_steps: 1000
+  ema_decay: 0.999

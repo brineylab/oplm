@@ -20,6 +20,8 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
+from oplm.fold.data.vocab import MolType
+from oplm.fold.ffn import make_fold_norm
 from oplm.fold.pair import outer_product_difference
 from oplm.fold.trunk import map_rows
 from oplm.model import OplmModel
@@ -56,21 +58,51 @@ class SingleToPair(nn.Module):
 class LanguageModelShim(nn.Module):
     """LM states ``(B, L, K, D)`` -> pair ``(B, I, J, pair)`` (checkpoint ``language_model``)."""
 
+    layer_weights: nn.Parameter | None
+    layer_gate: nn.Linear | None
+
     def __init__(self, config: FoldConfig) -> None:
         super().__init__()
-        self.layer_weights = nn.Parameter(torch.zeros(config.lm_num_hidden_states))
-        self.pair_input_norm = nn.LayerNorm(config.lm_hidden_size, eps=config.layer_norm_eps)
+        self.mix_type = config.lm_mix_type
+        self.layer_weights = None
+        self.layer_gate = None
+        if self.mix_type == "static_softmax":
+            self.layer_weights = nn.Parameter(torch.zeros(config.lm_num_hidden_states))
+        elif self.mix_type == "input_gated":
+            self.layer_gate = nn.Linear(
+                config.lm_hidden_size, config.lm_num_hidden_states, bias=True
+            )
+            self.layer_gate._is_output_head = True  # ty: ignore[unresolved-attribute]  # read by optim
+        elif self.mix_type != "last_layer":
+            raise ValueError(
+                f"Unknown lm_mix_type {self.mix_type!r}; "
+                "expected 'static_softmax', 'input_gated', or 'last_layer'."
+            )
+        self.pair_input_norm = make_fold_norm(
+            config.lm_hidden_size, norm_type=config.norm_type, eps=config.layer_norm_eps
+        )
         self.pair_proj = nn.Linear(config.lm_hidden_size, config.pair_width, bias=False)
         self.single_to_pair = SingleToPair(config.pair_width, config.pair_width, config.pair_width)
-        self.pair_output_norm = nn.LayerNorm(config.pair_width, eps=config.layer_norm_eps)
+        self.pair_output_norm = make_fold_norm(
+            config.pair_width, norm_type=config.norm_type, eps=config.layer_norm_eps
+        )
         self.row_chunk_size = config.inference_chunk_size
         self.gradient_checkpointing = False
 
     def mix(self, hidden_states: Tensor) -> Tensor:
-        """Per-state LayerNorm, softmax-weighted sum over states, then bias-free projection."""
+        """Per-state norm, configured layer mix, then bias-free projection."""
+        if self.mix_type == "last_layer":
+            return self.pair_proj(self.pair_input_norm(hidden_states[:, :, -1, :]))
         normed = self.pair_input_norm(hidden_states)
-        weights = torch.softmax(self.layer_weights.float(), dim=0).to(normed.dtype)
-        mixed = torch.einsum("k,blkd->bld", weights, normed)
+        if self.mix_type == "static_softmax":
+            assert self.layer_weights is not None
+            weights = torch.softmax(self.layer_weights.float(), dim=0).to(normed.dtype)
+            mixed = torch.einsum("k,blkd->bld", weights, normed)
+        else:
+            assert self.layer_gate is not None
+            logits = self.layer_gate(normed[:, :, -1, :]).float()
+            weights = torch.softmax(logits, dim=-1).to(normed.dtype)
+            mixed = torch.einsum("blk,blkd->bld", weights, normed)
         return self.pair_proj(mixed)
 
     def _forward_impl(self, hidden_states: Tensor) -> Tensor:
@@ -116,9 +148,30 @@ def frozen_lm_hidden_states(
     ``features.lm_rows`` names each token's row in the batch-wide LM stack (the collator offsets
     it per example) and ``lm_positions`` its position inside that row. ``out.hidden_states`` may
     be a sequence of ``(C, T, D)`` tensors (OPLM) or one ``(K, C, T, D)`` tensor (ESM-C). The LM
-    must already be in eval mode on the features' device. Padded tokens are zero. Runs under
-    ``torch.no_grad`` (not inference mode: the OPLM RoPE cache re-assigns buffers lazily).
+    must already be in eval mode on the features' device. When ``features.lm_input_ids`` has zero
+    rows (no protein chains in the batch), returns zeros without invoking ``lm``. Padded,
+    non-protein, and out-of-window protein tokens (``lm_positions == 0``) are strictly zero. Runs
+    under ``torch.no_grad`` (not inference mode: the OPLM RoPE cache re-assigns buffers lazily).
     """
+    if features.lm_input_ids.shape[0] == 0:
+        batch, n_tok = features.token_mask.shape
+        n_states = lm_state_count(lm)
+        lm_cfg = getattr(lm, "config", None)
+        hidden = getattr(lm_cfg, "hidden_size", None)
+        if hidden is None:
+            hidden = getattr(lm, "hidden_size", None)
+        if hidden is None:
+            raise ValueError("Cannot determine LM hidden size for zero-protein batch.")
+        if dtype is not None:
+            out_dtype = dtype
+        else:
+            first_param = next(lm.parameters(), None)
+            out_dtype = first_param.dtype if first_param is not None else torch.float32
+        return torch.zeros(
+            (batch, n_tok, n_states, int(hidden)),
+            device=features.token_mask.device,
+            dtype=out_dtype,
+        )
     if isinstance(lm, OplmModel):
         seq_len = int(features.lm_input_ids.shape[1])
         max_pos = int(lm.config.max_position_embeddings)
@@ -145,7 +198,12 @@ def frozen_lm_hidden_states(
         per_layer.append(s)
     del out
     gathered = torch.stack(per_layer, dim=2)  # (B, L, K, D)
-    return gathered * features.token_mask[..., None, None].to(gathered.dtype)
+    protein_mask = (
+        features.token_mask
+        & (features.mol_type == int(MolType.PROTEIN))
+        & (features.lm_positions > 0)
+    )
+    return gathered * protein_mask[..., None, None].to(gathered.dtype)
 
 
 def mask_lm_inputs(features: FoldFeatures, fraction: float, mask_id: int) -> FoldFeatures:
@@ -153,9 +211,9 @@ def mask_lm_inputs(features: FoldFeatures, fraction: float, mask_id: int) -> Fol
 
     BOS (position 0), EOS (the last attended position) and padding are never masked. Draws from
     the global torch RNG, which the Trainer seeds and ``FoldTask`` offsets per rank.
-    ``fraction <= 0`` returns ``features`` unchanged.
+    ``fraction <= 0`` or an empty LM row stack returns ``features`` unchanged.
     """
-    if fraction <= 0:
+    if fraction <= 0 or features.lm_input_ids.numel() == 0:
         return features
     ids, attended = features.lm_input_ids, features.lm_attention_mask.bool()
     inner = attended.clone()

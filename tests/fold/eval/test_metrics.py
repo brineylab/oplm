@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 def _chain(entry: Callable[[str], MolecularComplex], name: str):
     c = entry(name)
-    return c.select_tokens(c.chain_tokens(0)), c.chains[0].sequence
+    return c.select_tokens(c.chain_tokens(0)), c.chains[0].protein_sequence
 
 
 def _random_walk(n: int, seed: int) -> np.ndarray:
@@ -96,7 +96,12 @@ def test_lddt_matches_boltz2_lddt_dist(parsed) -> None:
         sub, _ = _chain(parsed, name)
         ref = torch.tensor(sub.atom_coords, dtype=torch.float32)
         keep = torch.tensor(sub.atom_resolved)
-        res = torch.tensor(sub.atom_to_token)
+        res = torch.tensor(
+            np.repeat(
+                np.arange(sub.num_tokens, dtype=np.int64),
+                sub.token_atom_count.astype(np.int64),
+            )
+        )
         noise = torch.randn(ref.shape, generator=torch.Generator().manual_seed(1))
         pred = ref + 0.7 * noise
         pair = keep[:, None] & keep[None, :] & (res[:, None] != res[None, :])

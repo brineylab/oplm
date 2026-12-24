@@ -24,12 +24,25 @@ def main(config_path: str, result_dir: str) -> None:
         ids: list[list[str]] = []
         # Per micro-step in-model draws; the callback's train_logs only fire on the main process.
         loops: list[float] = []
+        edr_passes: list[int | None] = []
         sigma_mean: list[float] = []
 
         def step(self, model, batch):
-            result = super().step(model, batch)
+            seen_edr: list[int | None] = []
+            orig_forward = model.forward
+
+            def _capture_forward(*args, **kwargs):
+                seen_edr.append(kwargs.get("edr_passes"))
+                return orig_forward(*args, **kwargs)
+
+            model.forward = _capture_forward
+            try:
+                result = super().step(model, batch)
+            finally:
+                model.forward = orig_forward
             self.ids.append(list(batch.ids))
             self.loops.append(result.metrics["loops"])
+            self.edr_passes.append(seen_edr[-1] if seen_edr else None)
             self.sigma_mean.append(result.metrics["sigma_mean"])
             return result
 
@@ -49,6 +62,7 @@ def main(config_path: str, result_dir: str) -> None:
         "all_losses_finite": all(math.isfinite(x) for x in losses),
         "initial_seed": seed,
         "loops": task.loops,
+        "edr_passes": task.edr_passes,
         "sigma_mean": task.sigma_mean,
         "ema_n_averaged": None if trainer._ema is None else int(trainer._ema.n_averaged),
         "is_ddp": type(trainer.model).__name__ == "DistributedDataParallel",

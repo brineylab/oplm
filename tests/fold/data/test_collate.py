@@ -8,13 +8,13 @@ import pytest
 import torch
 
 from oplm.fold.data.collate import FoldBatch, atom_budget, collate_examples, collate_rows
+from oplm.fold.data.complex import ChainInfo, MolecularComplex
 from oplm.fold.data.featurize import featurize_complex
+from oplm.fold.data.vocab import RNA_RES_TYPES, UNK_RES_TYPE, MolType
 from oplm.model.tokenization_oplm import VOCAB
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from oplm.fold.data.complex import MolecularComplex
 
 
 def test_atom_budget_rounds_up_to_the_block_multiple() -> None:
@@ -26,19 +26,44 @@ def test_atom_budget_rounds_up_to_the_block_multiple() -> None:
     )
 
 
+def test_collate_coarse_atom_bucketing_and_token_pad_multiple(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    ex = featurize_complex(parsed("1crn"))  # 46 tokens, 327 atoms
+    batch = collate_examples(
+        [ex],
+        crop_size=64,
+        atoms_per_token_budget=24,
+        atom_bucket_multiple=512,
+        pad_tokens_to_multiple=128,
+    )
+    assert batch.features.num_tokens == 128  # padded up from 64 to multiple of 128
+    assert batch.features.num_atoms == 512  # coarse bucket, not 24*128=3072
+    fixed = collate_examples(
+        [ex],
+        crop_size=64,
+        atoms_per_token_budget=24,
+        atom_bucket_multiple=None,
+        pad_tokens_to_multiple=1,
+    )
+    assert fixed.features.num_tokens == 64
+    assert fixed.features.num_atoms == 1536  # 24 * 64
+
+
 def test_collate_pads_tokens_atoms_and_lm_rows(parsed: Callable[[str], MolecularComplex]) -> None:
     a = featurize_complex(parsed("1crn"))  # 46 tokens, one chain (row length 48)
     b = featurize_complex(parsed("1l2y"))  # 20 tokens, one chain (row length 22)
     batch = collate_examples([a, b], crop_size=64)
     assert isinstance(batch, FoldBatch) and batch.ids == ["1crn_A", "1l2y_A"]
     f, t = batch.features, batch.targets
-    assert f.num_tokens == 64 and f.num_atoms == atom_budget(64, 14, 32) == 896
+    assert f.num_tokens == 64 and f.num_atoms == 512  # 327 atoms rounded up to bucket 512
     assert f.token_mask.sum(1).tolist() == [46, 20] and f.atom_mask.sum(1).tolist() == [
         int(a.features.atom_mask.sum()),
         int(b.features.atom_mask.sum()),
     ]
-    assert f.ref_pos.shape == (2, 896, 3)
-    assert f.ref_atom_name_chars.shape == (2, 896, 4)
+    assert f.ref_pos.shape == (2, 512, 3)
+    assert f.ref_atom_name_chars.shape == (2, 512, 4)
+    assert f.mol_type.shape == (2, 64)
     assert f.lm_input_ids.shape == (2, 48) and f.lm_attention_mask.shape == (2, 48)
     assert (
         f.lm_input_ids[1, 22:].eq(VOCAB["<pad>"]).all() and f.lm_attention_mask[1, 22:].eq(0).all()
@@ -50,10 +75,12 @@ def test_collate_pads_tokens_atoms_and_lm_rows(parsed: Callable[[str], Molecular
     assert (
         torch.equal(f.res_type[0, :46], a.features.res_type[0]) and f.res_type[0, 46:].eq(0).all()
     )
-    assert t.coords.shape == (2, 896, 3) and t.resolved.shape == (2, 896)
-    assert t.plddt.shape == (2, 896) and t.is_distillation.shape == (2,)
+    assert t.coords.shape == (2, 512, 3) and t.resolved.shape == (2, 512)
+    assert t.plddt.shape == (2, 512) and t.is_distillation.shape == (2,)
     assert t.is_distillation.dtype == torch.bool and not t.is_distillation.any()
     assert t.frame_atom_idx.shape == (2, 64, 3) and not t.frame_atom_idx[1, 20:].any()
+    assert t.frame_valid.shape == (2, 64)
+    assert t.frame_valid[1, :20].all() and not t.frame_valid[1, 20:].any()
     assert torch.equal(t.coords[1, : b.features.num_atoms], b.targets.coords[0])
 
 
@@ -61,11 +88,65 @@ def test_collate_of_one_matches_padding_the_example(
     parsed: Callable[[str], MolecularComplex],
 ) -> None:
     ex = featurize_complex(parsed("1l2y"))
-    batch = collate_examples([ex], crop_size=32)
+    batch = collate_examples([ex], crop_size=32, atom_bucket_multiple=None)
     padded = featurize_complex(parsed("1l2y"), pad_tokens_to=32)
     assert torch.equal(batch.features.residue_index, padded.features.residue_index)
     assert torch.equal(batch.features.ref_pos[:, : ex.features.num_atoms], ex.features.ref_pos)
-    assert batch.features.num_atoms == atom_budget(32, 14, 32)
+    assert batch.features.num_atoms == atom_budget(32, 24, 32)
+
+
+def test_collate_pads_bonds_and_zero_protein_examples(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    rna = MolecularComplex(
+        id="rna",
+        is_distillation=False,
+        token_res_type=torch.tensor([RNA_RES_TYPES["A"], UNK_RES_TYPE]).numpy().astype("int8"),
+        token_mol_type=torch.tensor([MolType.RNA, MolType.LIGAND]).numpy().astype("int8"),
+        token_asym_id=torch.tensor([0, 1]).numpy().astype("int32"),
+        token_entity_id=torch.tensor([0, 1]).numpy().astype("int32"),
+        token_sym_id=torch.tensor([0, 0]).numpy().astype("int32"),
+        token_residue_index=torch.tensor([0, 0]).numpy().astype("int32"),
+        token_center_atom=torch.tensor([0, 1]).numpy().astype("int32"),
+        token_rep_atom=torch.tensor([0, 1]).numpy().astype("int32"),
+        token_atom_start=torch.tensor([0, 1]).numpy().astype("int32"),
+        token_atom_count=torch.tensor([1, 1]).numpy().astype("int32"),
+        token_frame_atoms=torch.zeros((2, 3), dtype=torch.int32).numpy(),
+        token_frame_valid=torch.tensor([False, False]).numpy(),
+        token_lm_pos=torch.tensor([-1, -1]).numpy().astype("int32"),
+        atom_coords=torch.zeros((2, 3), dtype=torch.float32).numpy(),
+        atom_resolved=torch.tensor([True, True]).numpy(),
+        atom_plddt=torch.tensor([1.0, 1.0]).numpy().astype("float32"),
+        atom_element=torch.tensor([6, 8]).numpy().astype("uint8"),
+        atom_charge=torch.zeros(2, dtype=torch.int8).numpy(),
+        atom_name_chars=torch.zeros((2, 4), dtype=torch.uint8).numpy(),
+        atom_ref_pos=torch.zeros((2, 3), dtype=torch.float32).numpy(),
+        atom_ref_space_uid=torch.tensor([0, 1]).numpy().astype("int32"),
+        token_bonds_src=torch.tensor([0]).numpy().astype("int32"),
+        token_bonds_dst=torch.tensor([1]).numpy().astype("int32"),
+        atom_bonds_src=torch.tensor([0]).numpy().astype("int32"),
+        atom_bonds_dst=torch.tensor([1]).numpy().astype("int32"),
+        chains=[ChainInfo("A", int(MolType.RNA), ""), ChainInfo("B", int(MolType.LIGAND), "")],
+    )
+    ex_rna = featurize_complex(rna)
+    ex_prot = featurize_complex(parsed("1l2y"))
+    # All zero-protein batch keeps lm_input_ids at (0, 0).
+    only_rna = collate_examples([ex_rna, ex_rna], crop_size=16)
+    assert only_rna.features.lm_input_ids.shape == (0, 0)
+    assert only_rna.features.token_bonds_mask.tolist() == [[True], [True]]
+
+    # Mixed batch pads bond tensors and keeps zero-protein lm_rows at 0.
+    mixed = collate_examples([ex_prot, ex_rna], crop_size=32)
+    assert mixed.features.lm_input_ids.shape == (1, 22)
+    assert mixed.features.lm_rows[0, :20].eq(0).all()
+    assert mixed.features.lm_rows[1].eq(0).all()
+    assert mixed.features.lm_positions[1].eq(0).all()
+    assert mixed.features.token_bonds_src.tolist() == [[0], [0]]
+    assert mixed.features.token_bonds_dst.tolist() == [[0], [1]]
+    assert mixed.features.token_bonds_mask.tolist() == [[False], [True]]
+    assert mixed.targets.atom_bonds_src.tolist() == [[0], [0]]
+    assert mixed.targets.atom_bonds_dst.tolist() == [[0], [1]]
+    assert mixed.targets.atom_bonds_mask.tolist() == [[False], [True]]
 
 
 def test_multi_chain_example_rows_offset_by_chain_count(
@@ -86,6 +167,46 @@ def test_over_budget_and_over_crop_examples_are_rejected(
         collate_examples([ex], crop_size=64, atoms_per_token_budget=1)
     with pytest.raises(ValueError, match="crop_size"):
         collate_examples([ex], crop_size=32)
+    with pytest.raises(ValueError, match="atoms_per_token_budget"):
+        collate_examples([ex], crop_size=64, atoms_per_token_budget=0)
+    with pytest.raises(ValueError, match="atoms_per_token_budget"):
+        collate_examples([ex], crop_size=64, atoms_per_token_budget=-2)
+
+    wide_tok = featurize_complex(parsed("1l2y"), pad_tokens_to=80)
+    with pytest.raises(ValueError, match="cannot pad dim 1"):
+        collate_examples([wide_tok], crop_size=64)
+
+    wide_atom = featurize_complex(parsed("1l2y"), atom_pad_multiple=1024)
+    with pytest.raises(ValueError, match="cannot pad dim 1"):
+        collate_examples([wide_atom], crop_size=32, atoms_per_token_budget=24)
+
+
+def test_collate_zero_atoms_and_bucket_exceeding_budget(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    empty_complex = parsed("1l2y").select_tokens(torch.tensor([], dtype=torch.int64).numpy())
+    ex_empty = featurize_complex(empty_complex)
+    assert int(ex_empty.features.atom_mask.sum()) == 0
+    batch_empty = collate_examples(
+        [ex_empty],
+        crop_size=16,
+        atoms_per_token_budget=24,
+        atom_pad_multiple=32,
+        atom_bucket_multiple=512,
+    )
+    assert batch_empty.features.num_atoms == 384  # capped at budget 16*24=384 rounded to 32 -> 384
+    assert batch_empty.features.atom_mask.sum() == 0
+
+    ex_small = featurize_complex(parsed("1l2y"))
+    # budget = 32 * 8 = 256 < atom_bucket_multiple=512, real atoms (154) <= 256.
+    capped = collate_examples(
+        [ex_small],
+        crop_size=32,
+        atoms_per_token_budget=8,
+        atom_pad_multiple=32,
+        atom_bucket_multiple=512,
+    )
+    assert capped.features.num_atoms == 256
 
 
 def test_collate_rows_unwraps_dataset_rows(parsed: Callable[[str], MolecularComplex]) -> None:

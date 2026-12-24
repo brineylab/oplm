@@ -1,13 +1,17 @@
-"""Batch ``FoldExample``s to the crop and the atom budget (spec §4.7).
+"""Batch ``FoldExample``s with token padding multiples and coarse atom-length bucketing.
 
-Tokens pad to ``crop_size``; atoms pad to ``atoms_per_token_budget × crop_size`` rounded up to
-the attention block multiple. An example over either limit is rejected, never truncated. LM rows
-of all examples are stacked and ``lm_rows`` is offset so each token still names its own row.
+Tokens pad to ``ceil(crop_size / pad_tokens_to_multiple) * pad_tokens_to_multiple``. Atoms pad to
+the batch's max atom count rounded up to ``atom_bucket_multiple`` (capped at the atom budget and
+rounded to ``atom_pad_multiple``), or to the fixed ``atoms_per_token_budget * crop_size`` budget
+when ``atom_bucket_multiple is None``. An example exceeding ``crop_size`` or the atom budget is
+rejected, never truncated. Sparse token and atom bond tensors are padded to the batch max edge
+count; LM rows of all examples with protein chains are stacked and ``lm_rows`` is offset only on
+tokens referencing an LM row.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -32,6 +36,7 @@ _TOKEN_FIELDS = (
     "entity_id",
     "sym_id",
     "res_type",
+    "mol_type",
     "token_mask",
     "distogram_atom_idx",
     "lm_rows",
@@ -46,6 +51,8 @@ _ATOM_FIELDS = (
     "atom_mask",
     "atom_to_token",
 )
+_TOKEN_BOND_FIELDS = ("token_bonds_src", "token_bonds_dst", "token_bonds_mask")
+_ATOM_BOND_FIELDS = ("atom_bonds_src", "atom_bonds_dst", "atom_bonds_mask")
 
 
 @dataclass
@@ -79,6 +86,8 @@ def atom_budget(crop_size: int, atoms_per_token_budget: int, atom_pad_multiple: 
 
 
 def _pad(t: Tensor, dim: int, size: int, value: float = 0) -> Tensor:
+    if t.shape[dim] > size:
+        raise ValueError(f"cannot pad dim {dim} of length {t.shape[dim]} down to {size}")
     if t.shape[dim] == size:
         return t
     shape = list(t.shape)
@@ -90,67 +99,100 @@ def collate_examples(
     examples: Sequence[FoldExample],
     *,
     crop_size: int,
-    atoms_per_token_budget: int = 14,
+    atoms_per_token_budget: int = 24,
     atom_pad_multiple: int = 32,
+    atom_bucket_multiple: int | None = 512,
+    pad_tokens_to_multiple: int = 1,
 ) -> FoldBatch:
     """Stack examples into one :class:`FoldBatch`.
 
     Raises:
-        ValueError: ``examples`` is empty, an example has more tokens than ``crop_size``, or more
-            real atoms than the atom budget.
+        ValueError: ``examples`` is empty, padding/bucket arguments are non-positive, an example
+            has more tokens than ``crop_size``, or more real atoms than the atom budget.
     """
     if not examples:
         raise ValueError("collate_examples needs at least one example")
-    L = crop_size
-    A = atom_budget(crop_size, atoms_per_token_budget, atom_pad_multiple)
+    if crop_size < 1:
+        raise ValueError(f"crop_size must be >= 1, got {crop_size}")
+    if atoms_per_token_budget < 1:
+        raise ValueError(f"atoms_per_token_budget must be >= 1, got {atoms_per_token_budget}")
+    if atom_pad_multiple < 1:
+        raise ValueError(f"atom_pad_multiple must be >= 1, got {atom_pad_multiple}")
+    if pad_tokens_to_multiple < 1:
+        raise ValueError(f"pad_tokens_to_multiple must be >= 1, got {pad_tokens_to_multiple}")
+    if atom_bucket_multiple is not None and atom_bucket_multiple < 1:
+        raise ValueError(f"atom_bucket_multiple must be >= 1, got {atom_bucket_multiple}")
+
+    L = -(-crop_size // pad_tokens_to_multiple) * pad_tokens_to_multiple
+    budget = atom_budget(crop_size, atoms_per_token_budget, atom_pad_multiple)
+    max_atoms = 0
     for ex in examples:
         n_tokens = int(ex.features.token_mask.sum())
         n_atoms = int(ex.features.atom_mask.sum())
-        if n_tokens > L:
+        if n_tokens > crop_size:
             raise ValueError(f"{ex.id}: {n_tokens} tokens exceed crop_size={crop_size}")
-        if n_atoms > A:
+        if n_atoms > budget:
             raise ValueError(
-                f"{ex.id}: {n_atoms} atoms exceed the atom budget {A} "
+                f"{ex.id}: {n_atoms} atoms exceed the atom budget {budget} "
                 f"({atoms_per_token_budget} per token × {crop_size}); recrop instead of truncating"
             )
-    T = max(ex.features.lm_input_ids.shape[1] for ex in examples)
-    cols: dict[str, list[Tensor]] = {name: [] for name in (*_TOKEN_FIELDS, *_ATOM_FIELDS)}
-    lm_ids, lm_mask, chain_ids = [], [], []
+        if n_atoms > max_atoms:
+            max_atoms = n_atoms
+
+    if atom_bucket_multiple is None:
+        A = budget
+    else:
+        bucket = min(-(-max(max_atoms, 1) // atom_bucket_multiple) * atom_bucket_multiple, budget)
+        A = -(-bucket // atom_pad_multiple) * atom_pad_multiple
+
+    T = max(int(ex.features.lm_input_ids.shape[1]) for ex in examples)
+    E_tok = max(int(ex.features.token_bonds_src.shape[1]) for ex in examples)
+    E_atom = max(int(ex.targets.atom_bonds_src.shape[1]) for ex in examples)
+
+    cols: dict[str, list[Tensor]] = {
+        name: [] for name in (*_TOKEN_FIELDS, *_ATOM_FIELDS, *_TOKEN_BOND_FIELDS)
+    }
+    lm_ids: list[Tensor] = []
+    lm_mask: list[Tensor] = []
+    chain_ids: list[str] = []
     row_offset = 0
     for ex in examples:
         f = ex.features
         for name in _TOKEN_FIELDS:
             value = getattr(f, name)
             if name == "lm_rows":
-                value = value + row_offset * f.token_mask.long()
+                has_lm = f.token_mask & (f.lm_positions > 0)
+                value = value + row_offset * has_lm.long()
             cols[name].append(_pad(value, 1, L))
         for name in _ATOM_FIELDS:
             cols[name].append(_pad(getattr(f, name), 1, A))
+        for name in _TOKEN_BOND_FIELDS:
+            cols[name].append(_pad(getattr(f, name), 1, E_tok))
         lm_ids.append(_pad(f.lm_input_ids, 1, T, _PAD))
         lm_mask.append(_pad(f.lm_attention_mask, 1, T))
         chain_ids.extend(f.chain_ids)
         row_offset += f.num_chains
+
     features = FoldFeatures(
-        **{name: torch.cat(cols[name], dim=0) for name in (*_TOKEN_FIELDS, *_ATOM_FIELDS)},
+        **{
+            name: torch.cat(cols[name], dim=0)
+            for name in (*_TOKEN_FIELDS, *_ATOM_FIELDS, *_TOKEN_BOND_FIELDS)
+        },
         lm_input_ids=torch.cat(lm_ids, dim=0),
         lm_attention_mask=torch.cat(lm_mask, dim=0),
         chain_ids=chain_ids,
     )
     targets = FoldTargets(
+        coords=torch.cat([_pad(ex.targets.coords, 1, A) for ex in examples], dim=0),
+        resolved=torch.cat([_pad(ex.targets.resolved, 1, A) for ex in examples], dim=0),
+        plddt=torch.cat([_pad(ex.targets.plddt, 1, A) for ex in examples], dim=0),
+        frame_atom_idx=torch.cat([_pad(ex.targets.frame_atom_idx, 1, L) for ex in examples], dim=0),
+        frame_valid=torch.cat([_pad(ex.targets.frame_valid, 1, L) for ex in examples], dim=0),
         **{
-            fld.name: torch.cat(
-                [
-                    getattr(ex.targets, fld.name)
-                    if fld.name == "is_distillation"
-                    else _pad(
-                        getattr(ex.targets, fld.name), 1, L if fld.name == "frame_atom_idx" else A
-                    )
-                    for ex in examples
-                ],
-                dim=0,
-            )
-            for fld in fields(FoldTargets)
-        }
+            name: torch.cat([_pad(getattr(ex.targets, name), 1, E_atom) for ex in examples], dim=0)
+            for name in _ATOM_BOND_FIELDS
+        },
+        is_distillation=torch.cat([ex.targets.is_distillation for ex in examples], dim=0),
     )
     return FoldBatch(ids=[ex.id for ex in examples], features=features, targets=targets)
 
@@ -159,8 +201,10 @@ def collate_rows(
     rows: Sequence[Mapping[str, object]],
     *,
     crop_size: int,
-    atoms_per_token_budget: int = 14,
+    atoms_per_token_budget: int = 24,
     atom_pad_multiple: int = 32,
+    atom_bucket_multiple: int | None = 512,
+    pad_tokens_to_multiple: int = 1,
 ) -> FoldBatch:
     """``collate_examples`` over ``StructureDataset`` rows (``{"id", "example"}`` dicts)."""
     examples = [row["example"] for row in rows]
@@ -169,4 +213,6 @@ def collate_rows(
         crop_size=crop_size,
         atoms_per_token_budget=atoms_per_token_budget,
         atom_pad_multiple=atom_pad_multiple,
+        atom_bucket_multiple=atom_bucket_multiple,
+        pad_tokens_to_multiple=pad_tokens_to_multiple,
     )

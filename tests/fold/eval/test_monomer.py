@@ -69,12 +69,18 @@ def test_score_result_ignores_unresolved_reference_atoms(fixture_eval_valid: Pat
     assert scores["tm_score"] == pytest.approx(1.0) and scores["lddt"] == pytest.approx(1.0)
 
 
-def test_score_result_rejects_a_different_atom_layout(fixture_eval_cameo: Path) -> None:
+def test_score_result_rejects_mismatched_coords_shape(fixture_eval_cameo: Path) -> None:
+    (t,), _ = load_targets(fixture_eval_cameo)
+    with pytest.raises(ValueError, match="shape"):
+        score_result(t, _result(t.coords[:-1], t.atom_names[:-1], len(t.sequence)))
+
+
+def test_score_result_does_not_check_atom_name_strings(fixture_eval_cameo: Path) -> None:
     (t,), _ = load_targets(fixture_eval_cameo)
     names = list(t.atom_names)
     names[1] = "CB"
-    with pytest.raises(ValueError, match="atom layout"):
-        score_result(t, _result(t.coords, names, len(t.sequence)))
+    scores = score_result(t, _result(t.coords, names, len(t.sequence)))
+    assert scores["tm_score"] == pytest.approx(1.0)
 
 
 def test_score_result_resolves_c2_symmetric_side_chains(fixture_eval_cameo: Path) -> None:

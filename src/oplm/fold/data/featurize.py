@@ -1,18 +1,12 @@
-"""Sequences or complexes -> model inputs (protein-only data on the general representation).
+"""Sequences or pre-tokenized complexes -> model inputs and supervision tensors.
 
-Mirrors ESMFold2's builder path (esm/models/esmfold2/prepare_input.py, Apache-2.0; see
-THIRD_PARTY_NOTICES.md): one token per residue, flat ragged atoms padded to a multiple of 32,
-``ref_*`` atom features from the reference conformer table, AF3-style chain/entity/symmetry
-indices, representative (CB, else CA) atom per token, and the empty token-bond matrix (always
-present). Modifications: LM inputs are one row per chain with BOS/EOS (spec §4.5) instead of one
-packed row per complex; optional token padding to a crop multiple. Reproduced quirk: an unknown
-residue (res_type 22) gets peptide bonds to its chain neighbours in ``token_bonds``, as upstream's
-atom-tokenized-residue logic does (prepare_input.py:1075-1110).
-
-``featurize`` (sequences, prediction) and ``featurize_complex`` (a parsed, possibly cropped
-``MolecularComplex``, training) share ``_assemble``. Reference conformers are centered on load;
-the training path also returns ``FoldTargets`` and, given a generator, applies spec §4.3's fresh
-per-token rotation of the centered conformers (prediction keeps them unrotated).
+``featurize`` (protein sequences, prediction) and ``featurize_complex`` (a pre-tokenized
+``MolecularComplex``, training) produce ``FoldFeatures`` (and ``FoldTargets`` for training).
+``featurize_complex`` slices pre-tokenized NumPy arrays directly (no Python atom-by-atom loop,
+no ``encode_atom_name``, no ``ReferenceConformers``), rotates ``atom_ref_pos`` rigidly per unique
+``atom_ref_space_uid`` when ``generator`` is given, and builds LM rows only for chains with a
+non-empty ``protein_sequence`` (slicing a centered ``max_chain_length`` window when a protein chain
+exceeds ``max_chain_length``).
 """
 
 from __future__ import annotations
@@ -20,15 +14,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
-from oplm.fold.data.ccd import (
-    PROTEIN_1TO3,
-    PROTEIN_RES_TYPES,
-    RES_TYPE_TO_CODE,
-    ReferenceConformers,
-    encode_atom_name,
-)
+from oplm.fold.data.ccd import PROTEIN_1TO3, PROTEIN_RES_TYPES, ReferenceConformers
+from oplm.fold.data.vocab import MolType, encode_atom_name
 from oplm.model.tokenization_oplm import VOCAB
 
 if TYPE_CHECKING:
@@ -59,6 +49,11 @@ def _map_tensors(obj: Any, fn: Callable[[torch.Tensor], torch.Tensor]) -> dict[s
     return out
 
 
+def _np_to_tensor(arr: np.ndarray, np_dtype: type[Any]) -> Tensor:
+    """Copy a (possibly read-only Arrow-backed) NumPy array into a writable PyTorch tensor."""
+    return torch.from_numpy(np.array(arr, dtype=np_dtype, copy=True))
+
+
 @dataclass(frozen=True)
 class ChainSpec:
     """One protein chain and how many identical copies of it the complex contains."""
@@ -73,8 +68,8 @@ class FoldFeatures:
     """Batched model inputs: token tensors ``(B, L)``, atom tensors ``(B, A)``.
 
     ``featurize``/``featurize_complex`` produce ``B == 1``; ``collate_examples`` stacks examples.
-    LM rows are shared across the batch: ``lm_input_ids`` holds every chain of every example and
-    ``lm_rows`` indexes into that stack.
+    LM rows are shared across the batch: ``lm_input_ids`` holds every protein chain of every
+    example (shape ``(0, 0)`` when no protein chains exist) and ``lm_rows`` indexes into it.
     """
 
     token_index: Tensor
@@ -83,6 +78,7 @@ class FoldFeatures:
     entity_id: Tensor
     sym_id: Tensor
     res_type: Tensor
+    mol_type: Tensor  # (B, L) long (MolType values)
     token_mask: Tensor  # bool
     distogram_atom_idx: Tensor  # (B, L) flat atom index of the representative atom
     ref_pos: Tensor  # (B, A, 3)
@@ -92,10 +88,13 @@ class FoldFeatures:
     ref_space_uid: Tensor  # (B, A)
     atom_mask: Tensor  # (B, A) bool
     atom_to_token: Tensor  # (B, A) long, 0 on pads
-    lm_input_ids: Tensor  # (C, T) one row per chain, BOS ... EOS, right-padded
-    lm_attention_mask: Tensor  # (C, T)
-    lm_rows: Tensor  # (B, L) row of each token in ``lm_input_ids`` (0 on pads)
-    lm_positions: Tensor  # (B, L) position of each token inside its LM row (0 on pads)
+    lm_input_ids: Tensor  # (C_prot, T) one row per protein chain, BOS ... EOS, right-padded
+    lm_attention_mask: Tensor  # (C_prot, T)
+    lm_rows: Tensor  # (B, L) row of each token in ``lm_input_ids`` (0 on pads / non-protein)
+    lm_positions: Tensor  # (B, L) 1-based position inside LM row (0 on pads / non-protein)
+    token_bonds_src: Tensor  # (B, E_tok) long
+    token_bonds_dst: Tensor  # (B, E_tok) long
+    token_bonds_mask: Tensor  # (B, E_tok) bool
     chain_ids: list[str]
 
     @property
@@ -121,17 +120,16 @@ class FoldFeatures:
 
 @dataclass
 class FoldTargets:
-    """Supervision aligned with :class:`FoldFeatures`' atom and token axes.
-
-    ``coords`` is meaningful only where ``resolved``; ``frame_atom_idx`` holds the flat N, CA, C
-    atom indices of each token (0 on padded tokens), usable as a frame only where all three
-    atoms are resolved.
-    """
+    """Supervision aligned with :class:`FoldFeatures`' atom, token, and bond axes."""
 
     coords: Tensor  # (B, A, 3) fp32 Å
     resolved: Tensor  # (B, A) bool
     plddt: Tensor  # (B, A) fp32 confidence in [0, 1]
     frame_atom_idx: Tensor  # (B, L, 3) long
+    frame_valid: Tensor  # (B, L) bool
+    atom_bonds_src: Tensor  # (B, E_atom) long
+    atom_bonds_dst: Tensor  # (B, E_atom) long
+    atom_bonds_mask: Tensor  # (B, E_atom) bool
     is_distillation: Tensor  # (B,) bool
 
     def to(self, device: torch.device | str, *, non_blocking: bool = False) -> FoldTargets:
@@ -177,19 +175,34 @@ def _lm_row(sequence: str) -> list[int]:
     return [_BOS] + [VOCAB.get(c, _X) if c in PROTEIN_1TO3 else _X for c in sequence] + [_EOS]
 
 
-def _random_rotation(generator: torch.Generator) -> Tensor:
-    """A uniformly random proper rotation (QR of a Gaussian matrix with sign fix)."""
-    q, r = torch.linalg.qr(torch.randn(3, 3, generator=generator))
-    q = q * torch.sign(torch.diagonal(r))
-    if torch.det(q) < 0:
+def _random_rotations(n: int, generator: torch.Generator) -> Tensor:
+    """Draw ``n`` random proper SO(3) rotations (QR of Gaussian matrices with sign fix)."""
+    q, r = torch.linalg.qr(torch.randn(n, 3, 3, generator=generator))
+    diag = torch.diagonal(r, dim1=-2, dim2=-1)
+    q = q * torch.where(diag >= 0, 1.0, -1.0).unsqueeze(-2)
+    flip = torch.det(q) < 0
+    if flip.any():
         q = q.clone()
-        q[:, 0] = -q[:, 0]
+        q[flip, :, 0] = -q[flip, :, 0]
     return q
+
+
+def _pad_lm_rows(lm_rows: list[list[int]]) -> tuple[Tensor, Tensor]:
+    """Stack variable-length LM rows into ``(C_prot, T)`` id/mask tensors, or ``(0, 0)``."""
+    if not lm_rows:
+        return torch.zeros((0, 0), dtype=torch.long), torch.zeros((0, 0), dtype=torch.long)
+    width = max(len(r) for r in lm_rows)
+    lm_ids = torch.full((len(lm_rows), width), _PAD, dtype=torch.long)
+    lm_mask = torch.zeros((len(lm_rows), width), dtype=torch.long)
+    for idx, row in enumerate(lm_rows):
+        lm_ids[idx, : len(row)] = torch.tensor(row, dtype=torch.long)
+        lm_mask[idx, : len(row)] = 1
+    return lm_ids, lm_mask
 
 
 @dataclass
 class _Lists:
-    """Per-token and per-atom Python lists accumulated before tensor assembly."""
+    """Per-token and per-atom Python lists accumulated by ``featurize`` before assembly."""
 
     tok_residue: list[int] = field(default_factory=list)
     tok_asym: list[int] = field(default_factory=list)
@@ -210,7 +223,7 @@ class _Lists:
 
 
 def _assemble(lists: _Lists, *, pad_tokens_to: int | None, atom_pad_multiple: int) -> FoldFeatures:
-    """Pad and tensorize the accumulated lists (batch size 1)."""
+    """Pad and tensorize the accumulated lists from ``featurize`` (batch size 1, protein-only)."""
     n_tokens = len(lists.tok_residue)
     L = n_tokens if pad_tokens_to is None else pad_tokens_to
     if n_tokens > L:
@@ -223,14 +236,7 @@ def _assemble(lists: _Lists, *, pad_tokens_to: int | None, atom_pad_multiple: in
         t[0, :n_tokens] = torch.tensor(values, dtype=dtype)
         return t
 
-    T = max(len(r) for r in lists.lm_rows)
-    lm_ids = torch.full((len(lists.lm_rows), T), _PAD, dtype=torch.long)
-    lm_mask = torch.zeros(len(lists.lm_rows), T, dtype=torch.long)
-    for r, row in enumerate(lists.lm_rows):
-        lm_ids[r, : len(row)] = torch.tensor(row)
-        lm_mask[r, : len(row)] = 1
-
-    def atoms(values: list, dtype: torch.dtype, trailing: tuple[int, ...] = ()) -> Tensor:
+    def atoms(values: list[Any], dtype: torch.dtype, trailing: tuple[int, ...] = ()) -> Tensor:
         t = torch.zeros(1, A, *trailing, dtype=dtype)
         if n_atoms:
             if isinstance(values[0], torch.Tensor):
@@ -239,10 +245,13 @@ def _assemble(lists: _Lists, *, pad_tokens_to: int | None, atom_pad_multiple: in
                 t[0, :n_atoms] = torch.tensor(values, dtype=dtype)
         return t
 
+    lm_ids, lm_mask = _pad_lm_rows(lists.lm_rows)
     token_mask = torch.zeros(1, L, dtype=torch.bool)
     token_mask[0, :n_tokens] = True
     atom_mask = torch.zeros(1, A, dtype=torch.bool)
     atom_mask[0, :n_atoms] = True
+    empty_bond_idx = torch.zeros((1, 0), dtype=torch.long)
+    empty_bond_mask = torch.zeros((1, 0), dtype=torch.bool)
     return FoldFeatures(
         token_index=tok(list(range(n_tokens))),
         residue_index=tok(lists.tok_residue),
@@ -250,6 +259,7 @@ def _assemble(lists: _Lists, *, pad_tokens_to: int | None, atom_pad_multiple: in
         entity_id=tok(lists.tok_entity),
         sym_id=tok(lists.tok_sym),
         res_type=tok(lists.tok_res_type),
+        mol_type=torch.full((1, L), int(MolType.PROTEIN), dtype=torch.long),
         token_mask=token_mask,
         distogram_atom_idx=tok(lists.tok_rep_atom),
         ref_pos=atoms(lists.atom_pos, torch.float32, (3,)),
@@ -263,6 +273,9 @@ def _assemble(lists: _Lists, *, pad_tokens_to: int | None, atom_pad_multiple: in
         lm_attention_mask=lm_mask,
         lm_rows=tok(lists.tok_lm_row),
         lm_positions=tok(lists.tok_lm_pos),
+        token_bonds_src=empty_bond_idx,
+        token_bonds_dst=empty_bond_idx.clone(),
+        token_bonds_mask=empty_bond_mask,
         chain_ids=lists.chain_ids,
     )
 
@@ -280,12 +293,14 @@ def featurize(
         chains: Chains in order; ``copies`` expands homo-oligomers with increasing ``sym_id``.
         conformers: Reference geometry table; the packaged one when ``None``.
         pad_tokens_to: Pad the token axis to this length (crop/bucket size); ``None`` = no padding.
-        atom_pad_multiple: Atom axis padding multiple (upstream: 32).
+        atom_pad_multiple: Atom axis padding multiple (default: 32).
 
     Raises:
         ValueError: ``pad_tokens_to`` is smaller than the token count, a chain is empty, or
             two chains (after ``copies`` expansion to ``ID``, ``ID_2``, ...) share an id.
     """
+    if atom_pad_multiple < 1:
+        raise ValueError(f"atom_pad_multiple must be >= 1, got {atom_pad_multiple}")
     table = conformers or ReferenceConformers.load()
     expanded = _expand_chains(chains)
     if any(not seq for _, seq, _, _ in expanded):
@@ -319,75 +334,170 @@ def featurize(
     return _assemble(lists, pad_tokens_to=pad_tokens_to, atom_pad_multiple=atom_pad_multiple)
 
 
+def _build_lm_features(
+    complex: MolecularComplex,
+    L: int,
+    max_chain_length: int | None,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Build compact LM rows for protein chains and remap 1-based ``token_lm_pos``."""
+    lm_rows_list: list[list[int]] = []
+    lm_rows_out = torch.zeros((1, L), dtype=torch.long)
+    lm_positions_out = torch.zeros((1, L), dtype=torch.long)
+    asym = complex.token_asym_id
+    raw_lm_pos = complex.token_lm_pos
+
+    for chain_idx, chain in enumerate(complex.chains):
+        seq = chain.protein_sequence
+        if not seq:
+            continue
+        row_idx = len(lm_rows_list)
+        tok_indices = np.flatnonzero((asym == chain_idx) & (raw_lm_pos >= 1))
+        if max_chain_length is not None and len(seq) > max_chain_length:
+            if tok_indices.size > 0:
+                pos0 = raw_lm_pos[tok_indices] - 1
+                span_lo, span_hi = int(pos0.min()), int(pos0.max())
+                start = (span_lo + span_hi + 1 - max_chain_length) // 2
+                start = max(0, min(start, len(seq) - max_chain_length))
+            else:
+                start = 0
+            window = seq[start : start + max_chain_length]
+        else:
+            start = 0
+            window = seq
+        lm_rows_list.append(_lm_row(window))
+        if tok_indices.size > 0:
+            shifted = raw_lm_pos[tok_indices].astype(np.int64) - start
+            in_window = (shifted >= 1) & (shifted <= len(window))
+            kept_toks = tok_indices[in_window]
+            if kept_toks.size > 0:
+                idx_t = torch.from_numpy(kept_toks.copy())
+                lm_rows_out[0, idx_t] = row_idx
+                lm_positions_out[0, idx_t] = torch.from_numpy(shifted[in_window].copy())
+
+    lm_ids, lm_mask = _pad_lm_rows(lm_rows_list)
+    return lm_ids, lm_mask, lm_rows_out, lm_positions_out
+
+
 def featurize_complex(
     complex: MolecularComplex,
     *,
-    conformers: ReferenceConformers | None = None,
     pad_tokens_to: int | None = None,
     atom_pad_multiple: int = 32,
+    max_chain_length: int | None = None,
     generator: torch.Generator | None = None,
 ) -> FoldExample:
-    """Build features and targets for a parsed (and usually cropped) complex.
+    """Build features and targets directly from a pre-tokenized ``MolecularComplex``.
 
-    Every chain in ``complex.chains`` gets one LM row holding its *full* sequence (spec §4.5), and
-    each token's ``lm_positions`` is its residue index plus one, so a crop still reads the whole
-    chain through the LM. Reference conformers are centered on load; with ``generator`` every
-    token's centered conformer is rotated by a fresh random rotation (spec §4.3), and without it
-    the unrotated centered conformer is used.
+    Slices flat NumPy buffers without Python atom loops or ``ReferenceConformers``. When
+    ``generator`` is provided, draws one random proper SO(3) rotation per unique
+    ``atom_ref_space_uid`` so multi-token ligands, glycans, and modified residues rotate rigidly.
+    Builds LM rows only for chains with non-empty ``protein_sequence`` (producing shape ``(0, 0)``
+    when none exist); chains longer than ``max_chain_length`` are sliced to a centered window of
+    length ``max_chain_length`` with ``lm_positions`` remapped (non-protein ``-1`` and any
+    out-of-window positions stay ``0``).
 
     Raises:
-        ValueError: An atom name disagrees with the token's template (the parser guarantees the
-            template order; anything else means the row is not from this pipeline), or
-            ``pad_tokens_to`` is smaller than the token count.
+        ValueError: ``pad_tokens_to`` is smaller than the token count or ``max_chain_length < 1``.
     """
-    table = conformers or ReferenceConformers.load()
-    lists = _Lists()
-    lists.chain_ids = [ch.chain_id for ch in complex.chains]
-    lists.lm_rows = [_lm_row(ch.sequence) for ch in complex.chains]
-    starts = complex.token_atom_start
-    frame_rows: list[list[int]] = []
-    for token in range(complex.num_tokens):
-        code = RES_TYPE_TO_CODE[int(complex.token_res_type[token])]
-        template = table[code]
-        start = int(starts[token])
-        lists.tok_residue.append(int(complex.token_residue_index[token]))
-        lists.tok_asym.append(int(complex.token_asym_id[token]))
-        lists.tok_entity.append(int(complex.token_entity_id[token]))
-        lists.tok_sym.append(int(complex.token_sym_id[token]))
-        lists.tok_res_type.append(int(complex.token_res_type[token]))
-        lists.tok_rep_atom.append(start + template.representative_atom)
-        lists.tok_lm_row.append(int(complex.token_asym_id[token]))
-        lists.tok_lm_pos.append(int(complex.token_residue_index[token]) + 1)
-        positions = template.positions
-        if generator is not None:
-            positions = positions @ _random_rotation(generator).T
-        for name, element, charge, pos in zip(
-            template.atoms, template.elements, template.charges, positions, strict=True
-        ):
-            lists.atom_pos.append(pos)
-            lists.atom_elem.append(element)
-            lists.atom_charge.append(float(charge))
-            lists.atom_chars.append(encode_atom_name(name))
-            lists.atom_uid.append(token)
-            lists.atom_tok.append(token)
-        frame_rows.append([start + template.atoms.index(n) for n in ("N", "CA", "C")])
-    features = _assemble(lists, pad_tokens_to=pad_tokens_to, atom_pad_multiple=atom_pad_multiple)
-    L, A, n_atoms = features.num_tokens, features.num_atoms, complex.num_atoms
-    coords = torch.zeros(1, A, 3)
-    resolved = torch.zeros(1, A, dtype=torch.bool)
-    plddt = torch.zeros(1, A)
-    coords[0, :n_atoms] = torch.from_numpy(complex.atom_coords)
-    resolved[0, :n_atoms] = torch.from_numpy(complex.atom_resolved)
-    plddt[0, :n_atoms] = torch.from_numpy(complex.atom_plddt)
-    frames = torch.zeros(1, L, 3, dtype=torch.long)
-    if frame_rows:
-        frames[0, : len(frame_rows)] = torch.tensor(frame_rows, dtype=torch.long)
+    n_tokens = complex.num_tokens
+    L = n_tokens if pad_tokens_to is None else pad_tokens_to
+    if n_tokens > L:
+        raise ValueError(f"pad_tokens_to={pad_tokens_to} < token count {n_tokens}")
+    if atom_pad_multiple < 1:
+        raise ValueError(f"atom_pad_multiple must be >= 1, got {atom_pad_multiple}")
+    if max_chain_length is not None and max_chain_length < 1:
+        raise ValueError(f"max_chain_length must be >= 1, got {max_chain_length}")
+    n_atoms = complex.num_atoms
+    A = -(-max(n_atoms, 1) // atom_pad_multiple) * atom_pad_multiple
+
+    def tok(arr: np.ndarray, np_dtype: type[Any]) -> Tensor:
+        t = torch.zeros(1, L, dtype=torch.from_numpy(np.empty(0, dtype=np_dtype)).dtype)
+        if n_tokens:
+            t[0, :n_tokens] = _np_to_tensor(arr, np_dtype)
+        return t
+
+    def atom(arr: np.ndarray, np_dtype: type[Any], trailing: tuple[int, ...] = ()) -> Tensor:
+        t = torch.zeros(1, A, *trailing, dtype=torch.from_numpy(np.empty(0, dtype=np_dtype)).dtype)
+        if n_atoms:
+            t[0, :n_atoms] = _np_to_tensor(arr, np_dtype)
+        return t
+
+    token_index = torch.zeros(1, L, dtype=torch.long)
+    if n_tokens:
+        token_index[0, :n_tokens] = torch.arange(n_tokens, dtype=torch.long)
+    token_mask = torch.zeros(1, L, dtype=torch.bool)
+    token_mask[0, :n_tokens] = True
+    atom_mask = torch.zeros(1, A, dtype=torch.bool)
+    atom_mask[0, :n_atoms] = True
+
+    ref_pos = atom(complex.atom_ref_pos, np.float32, (3,))
+    ref_space_uid = atom(complex.atom_ref_space_uid, np.int64)
+    if n_atoms and generator is not None:
+        unique_uids, inverse = torch.unique(
+            ref_space_uid[0, :n_atoms], sorted=True, return_inverse=True
+        )
+        rotations = _random_rotations(int(unique_uids.shape[0]), generator)
+        pos = ref_pos[0, :n_atoms]
+        ref_pos[0, :n_atoms] = torch.bmm(rotations[inverse], pos.unsqueeze(-1)).squeeze(-1)
+
+    atom_to_token = torch.zeros(1, A, dtype=torch.long)
+    if n_atoms:
+        mapped = np.repeat(
+            np.arange(n_tokens, dtype=np.int64),
+            complex.token_atom_count.astype(np.int64),
+        )
+        atom_to_token[0, :n_atoms] = torch.from_numpy(mapped)
+
+    lm_ids, lm_mask, lm_rows, lm_positions = _build_lm_features(complex, L, max_chain_length)
+
+    tb_src = _np_to_tensor(complex.token_bonds_src, np.int64).unsqueeze(0)
+    tb_dst = _np_to_tensor(complex.token_bonds_dst, np.int64).unsqueeze(0)
+    tb_mask = torch.ones((1, int(tb_src.shape[1])), dtype=torch.bool)
+    ab_src = _np_to_tensor(complex.atom_bonds_src, np.int64).unsqueeze(0)
+    ab_dst = _np_to_tensor(complex.atom_bonds_dst, np.int64).unsqueeze(0)
+    ab_mask = torch.ones((1, int(ab_src.shape[1])), dtype=torch.bool)
+
+    chain_ids = [ch.chain_id for ch in complex.chains]
+    features = FoldFeatures(
+        token_index=token_index,
+        residue_index=tok(complex.token_residue_index, np.int64),
+        asym_id=tok(complex.token_asym_id, np.int64),
+        entity_id=tok(complex.token_entity_id, np.int64),
+        sym_id=tok(complex.token_sym_id, np.int64),
+        res_type=tok(complex.token_res_type, np.int64),
+        mol_type=tok(complex.token_mol_type, np.int64),
+        token_mask=token_mask,
+        distogram_atom_idx=tok(complex.token_rep_atom, np.int64),
+        ref_pos=ref_pos,
+        ref_element=atom(complex.atom_element, np.int64),
+        ref_charge=atom(complex.atom_charge, np.float32),
+        ref_atom_name_chars=atom(complex.atom_name_chars, np.int64, (4,)),
+        ref_space_uid=ref_space_uid,
+        atom_mask=atom_mask,
+        atom_to_token=atom_to_token,
+        lm_input_ids=lm_ids,
+        lm_attention_mask=lm_mask,
+        lm_rows=lm_rows,
+        lm_positions=lm_positions,
+        token_bonds_src=tb_src,
+        token_bonds_dst=tb_dst,
+        token_bonds_mask=tb_mask,
+        chain_ids=chain_ids,
+    )
+
+    frame_atom_idx = torch.zeros(1, L, 3, dtype=torch.long)
+    if n_tokens:
+        frame_atom_idx[0, :n_tokens] = _np_to_tensor(complex.token_frame_atoms, np.int64)
     targets = FoldTargets(
-        coords=coords,
-        resolved=resolved,
-        plddt=plddt,
-        frame_atom_idx=frames,
+        coords=atom(complex.atom_coords, np.float32, (3,)),
+        resolved=atom(complex.atom_resolved, np.bool_),
+        plddt=atom(complex.atom_plddt, np.float32),
+        frame_atom_idx=frame_atom_idx,
+        frame_valid=tok(complex.token_frame_valid, np.bool_),
+        atom_bonds_src=ab_src,
+        atom_bonds_dst=ab_dst,
+        atom_bonds_mask=ab_mask,
         is_distillation=torch.tensor([complex.is_distillation], dtype=torch.bool),
     )
-    example_id = "_".join([complex.id, *lists.chain_ids])
+    example_id = "_".join([complex.id, *chain_ids])
     return FoldExample(id=example_id, features=features, targets=targets)

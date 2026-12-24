@@ -87,6 +87,10 @@ def dummy_targets(features: FoldFeatures) -> FoldTargets:
         resolved=torch.zeros(1, A, dtype=torch.bool),
         plddt=torch.zeros(1, A),
         frame_atom_idx=torch.zeros(1, L, 3, dtype=torch.long),
+        frame_valid=torch.zeros(1, L, dtype=torch.bool),
+        atom_bonds_src=torch.zeros(1, 0, dtype=torch.long),
+        atom_bonds_dst=torch.zeros(1, 0, dtype=torch.long),
+        atom_bonds_mask=torch.zeros(1, 0, dtype=torch.bool),
         is_distillation=torch.zeros(1, dtype=torch.bool),
     )
 

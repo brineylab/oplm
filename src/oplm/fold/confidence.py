@@ -22,13 +22,13 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from oplm.fold.atoms import intra_token_index, scatter_atom_to_token_mean
+from oplm.fold.ffn import make_fold_norm
 from oplm.fold.pair import distance_bins
 from oplm.fold.trunk import (
     PairStack,
     cuda_bf16_autocast,
     fp32_autocast_off,
     map_rows,
-    pair_stack_kwargs,
 )
 
 if TYPE_CHECKING:
@@ -109,8 +109,8 @@ class ConfidenceInputEmbedder(nn.Module):
     def __init__(self, config: FoldConfig) -> None:
         super().__init__()
         s_in, p, eps = config.single_inputs_width, config.pair_width, config.layer_norm_eps
-        self.single_inputs_norm = nn.LayerNorm(s_in, eps=eps)
-        self.pair_norm = nn.LayerNorm(p, eps=eps)
+        self.single_inputs_norm = make_fold_norm(s_in, norm_type=config.norm_type, eps=eps)
+        self.pair_norm = make_fold_norm(p, norm_type=config.norm_type, eps=eps)
         self.single_to_pair = nn.Linear(s_in, p, bias=False)
         self.single_to_pair_transpose = nn.Linear(s_in, p, bias=False)
         self.single_to_pair_prod_in1 = nn.Linear(s_in, p, bias=False)
@@ -193,10 +193,16 @@ class ConfidenceOutput:
 class ConfidenceHead(nn.Module):
     """Checkpoint ``confidence_head``."""
 
+    s_init_proj: nn.Linear | None
+    row_attention_pooling: RowAttentionPooling | None
+
     def __init__(self, config: FoldConfig) -> None:
         super().__init__()
         self.config = config
-        p, single, eps = config.pair_width, config.inputs_token_width, config.layer_norm_eps
+        self.is_pairformer = config.confidence_block_type == "pairformer"
+        self.single_residual = config.confidence_single_residual
+        p, eps = config.pair_width, config.layer_norm_eps
+        single = config.single_width if self.is_pairformer else config.inputs_token_width
         self.register_buffer(
             "boundaries",
             torch.linspace(
@@ -207,17 +213,28 @@ class ConfidenceHead(nn.Module):
         )
         self.dist_bin_pairwise_embed = nn.Embedding(config.confidence_dist_bins, p)
         self.input_embedder = ConfidenceInputEmbedder(config)
-        self.folding_trunk = PairStack(config.confidence_blocks, p, **pair_stack_kwargs(config))
-        self.row_attention_pooling = RowAttentionPooling(p, single)
-        self.plddt_layernorm = nn.LayerNorm(single, eps=eps)
+        self.folding_trunk = PairStack.from_config(
+            config.confidence_blocks, config, block_type=config.confidence_block_type
+        )
+        if self.is_pairformer:
+            self.s_init_proj = nn.Linear(
+                config.single_inputs_width, config.single_width, bias=False
+            )
+            self.row_attention_pooling = None
+        else:
+            self.s_init_proj = None
+            self.row_attention_pooling = RowAttentionPooling(p, config.inputs_token_width)
+        self.plddt_layernorm = make_fold_norm(single, norm_type=config.norm_type, eps=eps)
         self.plddt_weight = nn.Parameter(
             torch.zeros(config.max_atoms_per_token, single, config.plddt_bins)
         )
-        self.pae_layernorm = nn.LayerNorm(p, eps=eps)
+        self.pae_layernorm = make_fold_norm(p, norm_type=config.norm_type, eps=eps)
         self.pae_head = nn.Linear(p, config.pae_bins, bias=False)
-        self.pde_layernorm = nn.LayerNorm(p, eps=eps)
+        self.pae_head._is_output_head = True  # ty: ignore[unresolved-attribute]  # read by optim
+        self.pde_layernorm = make_fold_norm(p, norm_type=config.norm_type, eps=eps)
         self.pde_head = nn.Linear(p, config.pde_bins, bias=False)
-        self.resolved_layernorm = nn.LayerNorm(single, eps=eps)
+        self.pde_head._is_output_head = True  # ty: ignore[unresolved-attribute]  # read by optim
+        self.resolved_layernorm = make_fold_norm(single, norm_type=config.norm_type, eps=eps)
         self.resolved_weight = nn.Parameter(torch.zeros(config.max_atoms_per_token, single, 2))
 
     def forward(
@@ -268,6 +285,7 @@ class ConfidenceHead(nn.Module):
                     atom_to_token,
                     atom_mask,
                     asym_id,
+                    s_inputs=s_inputs,
                     return_pair_logits=return_pair_logits,
                 )
                 for j in range(num_samples)
@@ -305,15 +323,19 @@ class ConfidenceHead(nn.Module):
         atom_mask: Tensor,
         asym_id: Tensor,
         *,
+        s_inputs: Tensor | None = None,
         return_pair_logits: bool = True,
     ) -> ConfidenceOutput:
         """One sample per example: ``base`` and ``coords`` share the batch dimension."""
+        if self.is_pairformer and s_inputs is None:
+            raise ValueError("Pairformer ConfidenceHead requires s_inputs.")
         rep_coords = torch.gather(
             coords.float(), 1, distogram_atom_idx[..., None].expand(-1, -1, 3)
         )
         pair_mask = token_mask[:, :, None].float() * token_mask[:, None, :].float()
         chunk = self.input_embedder.row_chunk_size
         n_tok = base.shape[1]
+        s_conf: Tensor | None = None
         if not torch.is_grad_enabled():
             trunk_dtype = torch.bfloat16 if base.is_cuda else base.dtype
             boundaries = self.boundaries
@@ -330,11 +352,22 @@ class ConfidenceHead(nn.Module):
 
             trunk_in = map_rows(add_dist_rows, n_tok, chunk)
             with cuda_bf16_autocast(base.is_cuda):
-                delta = self.folding_trunk(trunk_in, pair_mask)
-            # In-place residual on freshly allocated trunk_in (upstream quirk: delta already
-            # includes the residual); stays bf16 on CUDA to avoid a 2-unit fp32 pair copy.
-            scored = trunk_in.add_(delta.to(trunk_in.dtype))
-            del trunk_in, delta
+                if self.is_pairformer:
+                    assert self.s_init_proj is not None and s_inputs is not None
+                    s_init = self.s_init_proj(s_inputs.float()).to(trunk_in.dtype)
+                    delta, s_conf = self.folding_trunk(
+                        trunk_in, pair_mask, s=s_init, token_mask=token_mask
+                    )
+                else:
+                    delta = self.folding_trunk(trunk_in, pair_mask)
+            if self.single_residual:
+                scored = delta
+                del trunk_in, delta
+            else:
+                # In-place residual on freshly allocated trunk_in (ESMFold2 double-residual parity);
+                # stays bf16 on CUDA to avoid a 2-unit fp32 pair copy.
+                scored = trunk_in.add_(delta.to(trunk_in.dtype))
+                del trunk_in, delta
         else:
             bins = distance_bins(
                 rep_coords,
@@ -346,11 +379,29 @@ class ConfidenceHead(nn.Module):
                 # trimul in fp32 at twice the memory (docs/FOLD.md, *Inference memory and maximum
                 # length*). Training and inference both come through here.
                 trunk_in = pair.to(torch.bfloat16) if pair.is_cuda else pair
-                delta = self.folding_trunk(trunk_in, pair_mask)
-            scored = pair + delta.float()  # upstream quirk: ``delta`` already includes the residual
-            del pair, trunk_in, delta
+                if self.single_residual:
+                    del pair
+                if self.is_pairformer:
+                    assert self.s_init_proj is not None and s_inputs is not None
+                    s_init = self.s_init_proj(s_inputs.float()).to(trunk_in.dtype)
+                    delta, s_conf = self.folding_trunk(
+                        trunk_in, pair_mask, s=s_init, token_mask=token_mask
+                    )
+                else:
+                    delta = self.folding_trunk(trunk_in, pair_mask)
+            if self.single_residual:
+                scored = delta.float()
+                del trunk_in, delta
+            else:
+                scored = pair + delta.float()
+                del pair, trunk_in, delta
 
-        single = self.row_attention_pooling(scored, token_mask, row_chunk_size=chunk)
+        if self.is_pairformer:
+            assert s_conf is not None
+            single = s_conf.float()
+        else:
+            assert self.row_attention_pooling is not None
+            single = self.row_attention_pooling(scored, token_mask, row_chunk_size=chunk)
         pae_logits_t = _project_pair_rows(self.pae_layernorm, self.pae_head, scored, chunk)
         pae = categorical_mean(pae_logits_t, 0.0, self.config.pae_max_dist)
         ptm, iptm, pair_chains_iptm = tm_scores(

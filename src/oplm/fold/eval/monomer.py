@@ -79,11 +79,14 @@ def score_result(target: EvalTarget, result: FoldResult) -> dict[str, float]:
     """TM-score and CA lDDT over resolved CAs, all-atom lDDT, mean pLDDT (0-1) and pTM.
 
     Raises:
-        ValueError: The prediction's atoms are not the reference's atoms in the same order.
+        ValueError: Predicted coordinates shape differs from the reference coordinates shape.
     """
-    if list(result.atom_names) != target.atom_names:
-        raise ValueError(f"{target.key}: the predicted atom layout differs from the reference")
     pred_t = result.coords.detach().cpu().float()
+    if pred_t.shape != target.coords.shape:
+        raise ValueError(
+            f"{target.key}: predicted coords shape {tuple(pred_t.shape)} "
+            f"differs from reference shape {target.coords.shape}"
+        )
     pred = pred_t.double().numpy()
     res_type = torch.tensor(
         [

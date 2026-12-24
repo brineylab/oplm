@@ -26,18 +26,18 @@ _EINSUM = {"outgoing": "bikd,bjkd->bijd", "incoming": "bkid,bkjd->bijd"}
 def _upstream_forward(
     z: torch.Tensor, mask: torch.Tensor | None, m: TriangleMultiplication
 ) -> torch.Tensor:
-    """ESMFold2 ``TriangleMultiplicativeBlock.forward``, unchunked, transcribed verbatim."""
+    """Reference triangle multiplicative update, unchunked, transcribed verbatim."""
     if mask is None:
         mask = z.new_ones(z.shape[:-1])
     zn = F.layer_norm(z, (m.width,), m.norm_start.weight, m.norm_start.bias, 1e-5)
-    bundled = F.linear(zn, m.proj_bundle.weight)
-    signal, gate_logits = bundled.split(2 * m.width, dim=-1)
+    signal = F.linear(zn, m.proj_in_signal.weight)
+    gate_logits = F.linear(zn, m.proj_in_gate.weight)
     routed = signal * torch.sigmoid(gate_logits)
     routed = routed * mask.unsqueeze(-1)
     left, right = routed.float().chunk(2, dim=-1)
     contracted = torch.einsum(_EINSUM[m.direction], left, right)
     mixed = F.linear(
-        F.layer_norm(contracted, (m.width,), m.norm_mix.weight, m.norm_mix.bias, 1e-5),
+        F.layer_norm(contracted, (m.hidden_width,), m.norm_mix.weight, m.norm_mix.bias, 1e-5),
         m.proj_emit.weight,
     )
     return mixed * torch.sigmoid(F.linear(zn, m.proj_gate.weight))
@@ -138,7 +138,7 @@ def test_incoming_and_outgoing_differ() -> None:
     assert not torch.allclose(out, inc)
 
 
-def test_state_dict_matches_upstream_names_and_shapes() -> None:
+def test_state_dict_names_and_shapes() -> None:
     m = TriangleMultiplication(64, "outgoing")
     shapes = {k: tuple(v.shape) for k, v in m.state_dict().items()}
     assert shapes == {
@@ -146,10 +146,73 @@ def test_state_dict_matches_upstream_names_and_shapes() -> None:
         "norm_start.bias": (64,),
         "norm_mix.weight": (64,),
         "norm_mix.bias": (64,),
-        "proj_bundle.weight": (256, 64),
+        "proj_in_signal.weight": (128, 64),
+        "proj_in_gate.weight": (128, 64),
         "proj_emit.weight": (64, 64),
         "proj_gate.weight": (64, 64),
     }
+
+
+@pytest.mark.parametrize("direction", DIRECTIONS)
+def test_asymmetric_trimul_reference_shapes_and_grads(direction: str) -> None:
+    z = torch.randn(1, 8, 8, 64, requires_grad=True)
+    mask = (torch.rand(1, 8, 8) > 0.2).float()
+    m = TriangleMultiplication(64, direction, hidden_width=32, backend="reference")
+    assert m.proj_in_signal.weight.shape == (64, 64)
+    assert m.proj_in_gate.weight.shape == (64, 64)
+    assert m.norm_mix.weight.shape == (32,)
+    assert m.proj_emit.weight.shape == (64, 32)
+    assert m.proj_gate.weight.shape == (64, 64)
+    assert getattr(m.proj_in_gate, "_is_sigmoid_gate", False) is True
+    assert getattr(m.proj_gate, "_is_sigmoid_gate", False) is True
+    out = m(z, mask)
+    assert out.shape == z.shape
+    torch.testing.assert_close(out, _upstream_forward(z, mask, m), rtol=1e-5, atol=1e-5)
+    out.sum().backward()
+    assert z.grad is not None and torch.isfinite(z.grad).all()
+    for name, p in m.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), name
+
+
+def test_trimul_rmsnorm_and_invalid_hidden_width() -> None:
+    m = TriangleMultiplication(
+        32, "outgoing", hidden_width=16, norm_type="rmsnorm", backend="reference"
+    )
+    assert not hasattr(m.norm_start, "bias") or m.norm_start.bias is None
+    assert not hasattr(m.norm_mix, "bias") or m.norm_mix.bias is None
+    z = torch.randn(1, 6, 6, 32, requires_grad=True)
+    out = m(z)
+    assert out.shape == z.shape
+    out.sum().backward()
+    assert z.grad is not None and torch.isfinite(z.grad).all()
+    with pytest.raises(ValueError, match="hidden_width"):
+        TriangleMultiplication(32, "outgoing", hidden_width=0)
+
+
+def test_resolve_path_checks_hidden_width_and_norm_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import oplm.fold.trimul as trimul_mod
+
+    class _FakeCudaTensor:
+        is_cuda = True
+        dtype = torch.bfloat16
+        shape = (1, 8, 8, 64)
+
+    monkeypatch.setattr(trimul_mod, "cueq_available", lambda: True)
+    z = _FakeCudaTensor()
+    assert (
+        resolve_trimul_path(z, backend="auto", hidden_width=32, norm_type="layernorm")  # type: ignore[arg-type]
+        == "fused_autograd"
+    )
+    assert (
+        resolve_trimul_path(z, backend="auto", hidden_width=48, norm_type="layernorm")  # type: ignore[arg-type]
+        == "reference"
+    )
+    assert (
+        resolve_trimul_path(z, backend="auto", hidden_width=32, norm_type="rmsnorm")  # type: ignore[arg-type]
+        == "reference"
+    )
 
 
 def test_rejects_unknown_direction() -> None:

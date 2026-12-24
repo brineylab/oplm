@@ -1,8 +1,8 @@
 # Fold data fixtures
 
 `structures.parquet` holds six real wwPDB protein structures (wwPDB data is CC0 1.0) stored in the
-canonical 9-column `STRUCTURE_SCHEMA` (`oplm.fold.data.complex`), written in three 2-row Parquet
-row groups:
+canonical 32-column pre-tokenized all-atom `STRUCTURE_SCHEMA` v2 (`oplm.fold.data.complex`),
+written in three 2-row Parquet row groups:
 
 | Entry ID | Why it is here |
 | --- | --- |
