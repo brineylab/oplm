@@ -9,12 +9,24 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from oplm.fold.trunk import fp32_autocast_off
+
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from torch import Tensor
 
     from oplm.fold.data.complex import MolecularComplex
 
-__all__ = ["HomomerChainRef", "HomomerReference", "build_homomer_reference"]
+__all__ = [
+    "HomomerChainRef",
+    "HomomerReference",
+    "align_chain_permutations",
+    "build_homomer_reference",
+    "linear_sum_assignment",
+]
+
+_UNRESOLVED_COST = 1e9
 
 
 @dataclass
@@ -254,3 +266,327 @@ def build_homomer_reference(
     if not ref_chains:
         return None
     return HomomerReference(chains=ref_chains)
+
+
+def linear_sum_assignment(cost: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Solve the rectangular linear sum assignment problem without ``scipy``.
+
+    Uses the potential-based ``O(m^2 K)`` Kuhn-Munkres (Hungarian) algorithm for an ``m x K``
+    cost matrix with ``m <= K``. Rejects ``NaN`` and ``-inf`` entries; ``+inf`` entries are
+    replaced with a finite ceiling guaranteed to prefer any finite assignment when one exists.
+
+    Returns:
+        ``(row_ind, col_ind)`` of dtype ``int64`` where ``row_ind = [0, ..., m - 1]`` and
+        ``col_ind`` contains ``m`` distinct column indices minimizing
+        ``cost[row_ind, col_ind].sum()``.
+    """
+    arr = np.asarray(cost, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"cost matrix must be 2D; got shape {arr.shape}")
+    m, k = arr.shape
+    if m == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    if m > k:
+        raise ValueError(f"cost matrix must satisfy rows <= cols; got shape {arr.shape}")
+    if np.isnan(arr).any():
+        raise ValueError("cost matrix must not contain NaN")
+    if np.isneginf(arr).any():
+        raise ValueError("cost matrix must not contain -inf")
+    if np.isposinf(arr).any():
+        finite = arr[np.isfinite(arr)]
+        if finite.size == 0:
+            arr = np.zeros_like(arr)
+        else:
+            f_min = float(finite.min())
+            f_max = float(finite.max())
+            span = max(f_max - f_min, 1.0)
+            ceiling = f_max + span * (m + 1) + 1.0
+            arr = np.where(np.isposinf(arr), ceiling, arr)
+
+    u = np.zeros(m + 1, dtype=np.float64)
+    v = np.zeros(k + 1, dtype=np.float64)
+    p = np.zeros(k + 1, dtype=np.int64)
+    way = np.zeros(k + 1, dtype=np.int64)
+
+    for i in range(1, m + 1):
+        p[0] = i
+        j0 = 0
+        minv = np.full(k + 1, np.inf, dtype=np.float64)
+        used = np.zeros(k + 1, dtype=np.bool_)
+        while True:
+            used[j0] = True
+            i0 = int(p[j0])
+            unused = ~used[1:]
+            cur = arr[i0 - 1] - u[i0] - v[1:]
+            better = unused & (cur < minv[1:])
+            minv[1:] = np.where(better, cur, minv[1:])
+            way[1:] = np.where(better, j0, way[1:])
+            masked_minv = np.where(unused, minv[1:], np.inf)
+            j1 = int(np.argmin(masked_minv)) + 1
+            delta = float(masked_minv[j1 - 1])
+            u[p[used]] += delta
+            v[used] -= delta
+            minv[~used] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = int(way[j0])
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+
+    col_ind = np.empty(m, dtype=np.int64)
+    for j in range(1, k + 1):
+        row = int(p[j])
+        if row != 0:
+            col_ind[row - 1] = j - 1
+    return np.arange(m, dtype=np.int64), col_ind
+
+
+def _broadcast_tensor(n: int, tensor: Tensor) -> Tensor:
+    rows = tensor.shape[0]
+    if rows == n:
+        return tensor
+    if rows > 0 and n % rows == 0:
+        return tensor.repeat_interleave(n // rows, dim=0)
+    raise ValueError(f"cannot broadcast leading dim {rows} to {n}")
+
+
+def _rigid_transform(src: Tensor, dst: Tensor, weights: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """Weighted Kabsch transform in fp32 matching ``weighted_rigid_align`` conventions.
+
+    Returns ``(R, src_mean, dst_mean)`` such that ``(src - src_mean) @ R.T + dst_mean`` aligns
+    ``src`` onto ``dst`` with proper SO(3) rotation ``R``. Falls back to identity rotation when
+    total weight is ``< 1e-8`` (returning zero centroids) or fewer than 3 points have positive
+    weight (returning weighted centroids only).
+    """
+    with fp32_autocast_off(src.device):
+        src_f = src.float()
+        dst_f = dst.float()
+        w = weights.float()
+        w_sum = w.sum()
+        if float(w_sum.item()) < 1e-8:
+            zeros = torch.zeros(3, device=src.device, dtype=torch.float32)
+            return torch.eye(3, device=src.device, dtype=torch.float32), zeros, zeros
+        w_col = w[:, None]
+        src_mean = (src_f * w_col).sum(dim=0) / w_sum
+        dst_mean = (dst_f * w_col).sum(dim=0) / w_sum
+        if int((w > 0).sum().item()) < 3:
+            return torch.eye(3, device=src.device, dtype=torch.float32), src_mean, dst_mean
+        src_c = src_f - src_mean
+        dst_c = dst_f - dst_mean
+        h = (w_col * dst_c).T @ src_c
+        u, _, vh = torch.linalg.svd(h, driver="gesvd" if h.is_cuda else None)
+        det = torch.linalg.det(u @ vh)
+        d = torch.ones(3, device=h.device, dtype=h.dtype)
+        d[2] = torch.where(det < 0, -1.0, 1.0)
+        rot = u @ torch.diag(d) @ vh
+        return rot, src_mean, dst_mean
+
+
+def align_chain_permutations(
+    pred: Tensor,
+    target_coords: Tensor,
+    target_resolved: Tensor,
+    target_plddt: Tensor,
+    homomer_refs: Sequence[HomomerReference | None] | None,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Select minimum-MSE physical copy assignments for repeated homomer/ligand entities.
+
+    Runs in fp32 under ``torch.no_grad()`` and broadcasts ``(B, ...)`` targets and
+    ``homomer_refs`` to ``N = pred.shape[0]`` rows (so sample ``n`` uses base example
+    ``b = n // (N // B)``). Short-circuits in O(1) when no entry carries a non-empty
+    :class:`HomomerReference`.
+
+    When a sample has at least 3 resolved unique (non-repeated) atoms, those atoms anchor a
+    single rigid alignment before solving optimal copy assignment per repeated entity. Otherwise
+    (all-repeated complexes), the chain with the fewest physical copies (breaking ties by
+    largest resolved atom count, preferring ``>= 3`` resolved atoms) is anchored against every
+    physical copy that has at least one resolved atom, and the candidate minimizing total MSE
+    over all resolved atoms wins.
+    """
+    with fp32_autocast_off(pred.device), torch.no_grad():
+        n_rows = pred.shape[0]
+        t_coords = _broadcast_tensor(n_rows, target_coords).float()
+        t_res = _broadcast_tensor(n_rows, target_resolved)
+        t_plddt = _broadcast_tensor(n_rows, target_plddt).float()
+
+        if homomer_refs is None or len(homomer_refs) == 0:
+            return t_coords.detach(), t_res.detach(), t_plddt.detach()
+
+        b_refs = len(homomer_refs)
+        if b_refs != target_coords.shape[0] and (n_rows == 0 or n_rows % b_refs != 0):
+            raise ValueError(
+                f"homomer_refs length ({b_refs}) must match target batch size "
+                f"({target_coords.shape[0]}) or divide pred batch size ({n_rows})"
+            )
+        if all(r is None or len(r.chains) == 0 for r in homomer_refs):
+            return t_coords.detach(), t_res.detach(), t_plddt.detach()
+
+        device = pred.device
+        out_coords: Tensor | None = None
+        out_res: Tensor | None = None
+        out_plddt: Tensor | None = None
+        samples_per_ref = n_rows // b_refs if n_rows > 0 else 1
+
+        for n in range(n_rows):
+            ref = homomer_refs[n // samples_per_ref]
+            if ref is None or len(ref.chains) == 0:
+                continue
+
+            entity_groups: dict[int, list[int]] = defaultdict(list)
+            for ref_idx, ch in enumerate(ref.chains):
+                entity_groups[ch.entity_id].append(ref_idx)
+            for ent, ref_indices in entity_groups.items():
+                num_copies = ref.chains[ref_indices[0]].num_copies
+                if any(ref.chains[r].num_copies != num_copies for r in ref_indices):
+                    raise ValueError(
+                        f"inconsistent num_copies across cropped chains of entity {ent}"
+                    )
+                if len(ref_indices) > num_copies:
+                    raise ValueError(
+                        f"entity {ent} has {len(ref_indices)} cropped chains but only "
+                        f"{num_copies} physical copies"
+                    )
+
+            pred_n = pred[n].float()
+            ref_atom_indices = [
+                ch.crop_atom_indices.to(device=device, dtype=torch.long) for ch in ref.chains
+            ]
+            ref_coords = [
+                ch.copy_coords.to(device=device, dtype=torch.float32) for ch in ref.chains
+            ]
+            ref_resolved = [
+                ch.copy_resolved.to(device=device, dtype=torch.bool) for ch in ref.chains
+            ]
+            ref_plddt = [ch.copy_plddt.to(device=device, dtype=torch.float32) for ch in ref.chains]
+
+            unique_mask = t_res[n].bool().clone()
+            for idx in ref_atom_indices:
+                unique_mask[idx] = False
+            unique_count = int(unique_mask.sum().item())
+
+            candidates: list[tuple[Tensor, Tensor, Tensor, tuple[int, int] | None]] = []
+            if unique_count >= 3:
+                u_w = torch.ones(unique_count, device=device, dtype=torch.float32)
+                rot, src_mean, dst_mean = _rigid_transform(
+                    pred_n[unique_mask], t_coords[n, unique_mask], u_w
+                )
+                candidates.append((rot, src_mean, dst_mean, None))
+            else:
+                anchor_idx = 0
+                best_key: tuple[int, int, int] | None = None
+                for ref_idx, ch in enumerate(ref.chains):
+                    cr = ref_resolved[ref_idx]
+                    max_res = int(cr.sum(dim=1).max().item()) if cr.shape[0] > 0 else 0
+                    key = (ch.num_copies, -(1 if max_res >= 3 else 0), -max_res)
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        anchor_idx = ref_idx
+                a_src = pred_n[ref_atom_indices[anchor_idx]]
+                a_coords = ref_coords[anchor_idx]
+                a_res = ref_resolved[anchor_idx]
+                for k_anchor in range(ref.chains[anchor_idx].num_copies):
+                    w_k = a_res[k_anchor].float()
+                    if float(w_k.sum().item()) == 0.0:
+                        continue
+                    rot, src_mean, dst_mean = _rigid_transform(a_src, a_coords[k_anchor], w_k)
+                    candidates.append((rot, src_mean, dst_mean, (anchor_idx, k_anchor)))
+
+            if not candidates:
+                continue
+
+            best_mse = float("inf")
+            best_assignment: dict[int, int] | None = None
+
+            for rot, src_mean, dst_mean, fixed in candidates:
+                pred_aligned = (pred_n - src_mean) @ rot.T + dst_mean
+                assignment: dict[int, int] = {}
+                total_sq_err = 0.0
+                total_res_atoms = 0
+
+                if unique_count > 0:
+                    u_diff = pred_aligned[unique_mask] - t_coords[n, unique_mask]
+                    total_sq_err += float((u_diff * u_diff).sum().item())
+                    total_res_atoms += unique_count
+
+                for ref_indices in entity_groups.values():
+                    num_copies = ref.chains[ref_indices[0]].num_copies
+                    rem_rows = list(ref_indices)
+                    rem_cols = list(range(num_copies))
+
+                    if fixed is not None and fixed[0] in rem_rows:
+                        r_fix, k_fix = fixed
+                        assignment[r_fix] = k_fix
+                        rem_rows.remove(r_fix)
+                        rem_cols.remove(k_fix)
+                        fix_res = ref_resolved[r_fix][k_fix]
+                        fix_count = int(fix_res.sum().item())
+                        if fix_count > 0:
+                            f_diff = (
+                                pred_aligned[ref_atom_indices[r_fix]][fix_res]
+                                - ref_coords[r_fix][k_fix][fix_res]
+                            )
+                            total_sq_err += float((f_diff * f_diff).sum().item())
+                            total_res_atoms += fix_count
+
+                    if not rem_rows:
+                        continue
+
+                    rem_cols_t = torch.tensor(rem_cols, device=device, dtype=torch.long)
+                    cost_np = np.empty((len(rem_rows), len(rem_cols)), dtype=np.float64)
+                    sq_sums_np = np.empty((len(rem_rows), len(rem_cols)), dtype=np.float64)
+                    counts_np = np.empty((len(rem_rows), len(rem_cols)), dtype=np.int64)
+
+                    for ri, ref_idx in enumerate(rem_rows):
+                        p_r = pred_aligned[ref_atom_indices[ref_idx]]
+                        c_coords = ref_coords[ref_idx][rem_cols_t]
+                        c_res = ref_resolved[ref_idx][rem_cols_t]
+                        sq = ((p_r[None] - c_coords) ** 2).sum(dim=-1)
+                        masked_sq_sum = (sq * c_res.float()).sum(dim=-1)
+                        counts = c_res.sum(dim=-1)
+                        row_costs = torch.where(
+                            counts > 0,
+                            masked_sq_sum / counts.clamp(min=1).float(),
+                            torch.full_like(masked_sq_sum, _UNRESOLVED_COST),
+                        )
+                        cost_np[ri] = row_costs.cpu().numpy()
+                        sq_sums_np[ri] = masked_sq_sum.cpu().numpy()
+                        counts_np[ri] = counts.cpu().numpy()
+
+                    row_ind, col_ind = linear_sum_assignment(cost_np)
+                    for ri_np, ci_np in zip(row_ind, col_ind, strict=True):
+                        ri_i = int(ri_np)
+                        ci_i = int(ci_np)
+                        assignment[rem_rows[ri_i]] = rem_cols[ci_i]
+                        c_count = int(counts_np[ri_i, ci_i])
+                        if c_count > 0:
+                            total_sq_err += float(sq_sums_np[ri_i, ci_i])
+                            total_res_atoms += c_count
+
+                if total_res_atoms == 0:
+                    continue
+                mse = total_sq_err / total_res_atoms
+                if mse < best_mse:
+                    best_mse = mse
+                    best_assignment = assignment
+
+            if best_assignment is None:
+                continue
+
+            if out_coords is None or out_res is None or out_plddt is None:
+                out_coords = t_coords.clone()
+                out_res = t_res.clone()
+                out_plddt = t_plddt.clone()
+
+            for ref_idx, best_k in best_assignment.items():
+                idx = ref_atom_indices[ref_idx]
+                out_coords[n, idx] = ref_coords[ref_idx][best_k]
+                out_res[n, idx] = ref_resolved[ref_idx][best_k]
+                out_plddt[n, idx] = ref_plddt[ref_idx][best_k]
+
+        if out_coords is None or out_res is None or out_plddt is None:
+            return t_coords.detach(), t_res.detach(), t_plddt.detach()
+        return out_coords.detach(), out_res.detach(), out_plddt.detach()
