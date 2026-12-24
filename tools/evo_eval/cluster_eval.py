@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
 __all__ = [
     "aggregate_tier2_results",
@@ -20,6 +20,8 @@ _ESMFOLD_IMAGE = "esmfold2-fast@1.0.0"
 _BOLTZ2_IMAGE = "boltz-2@1.0.2"
 _ESMIF_IMAGE = "esm-if1@1.0.0"
 _DATASCIENCE_IMAGE = "datascience@1.2.0"
+
+_VALID_VEP_BENCHMARKS: tuple[str, ...] = ("indelome", "domainome", "tsuboyama")
 
 _DEFAULT_ZENODO_DIR = Path("/mnt/data/briney/oplm-data/zenodo-23315010")
 _DEFAULT_TARGETS_JSON = Path("/mnt/data/briney/oplm-data/evo-eval/engineering_targets.json")
@@ -57,6 +59,26 @@ def _wrap_script(*lines: str, require_repo: bool = True) -> str:
     return "\n".join((prefix, *lines)) + "\n"
 
 
+def _parse_vep_benchmarks(raw_items: Sequence[str]) -> dict[str, Path] | None:
+    if not raw_items:
+        return None
+    parsed: dict[str, Path] = {}
+    for raw in raw_items:
+        name, sep, path_str = raw.partition("=")
+        bench_name = name.strip()
+        bench_path = path_str.strip()
+        if not sep or not bench_name or not bench_path:
+            raise ValueError(f"Expected --vep-benchmark NAME=PATH; got {raw!r}.")
+        if bench_name not in _VALID_VEP_BENCHMARKS:
+            raise ValueError(
+                f"Unknown VEP benchmark {bench_name!r}; expected one of {_VALID_VEP_BENCHMARKS}."
+            )
+        if bench_name in parsed:
+            raise ValueError(f"Duplicate VEP benchmark {bench_name!r} in --vep-benchmark.")
+        parsed[bench_name] = Path(bench_path)
+    return parsed
+
+
 def build_tier2_eval_cmds(
     checkpoint_path: Path,
     out_dir: Path,
@@ -70,6 +92,12 @@ def build_tier2_eval_cmds(
     structures_dir: Path | None = None,
     phylogeny_branches_path: Path | None = None,
     phylogeny_trees_path: Path | None = None,
+    manifold_targets_json: Path | None = None,
+    vep_benchmarks: Mapping[str, Path] | None = None,
+    hmmer_db: Path | None = None,
+    hmmer_image: str | None = None,
+    clean_cmd_template: str | None = None,
+    clean_image: str | None = None,
 ) -> dict[str, list[str]]:
     """Build dry-run ``flyloft job submit`` commands for Tier-2 offline evaluation.
 
@@ -81,11 +109,13 @@ def build_tier2_eval_cmds(
             (``sim`` trees/roots, ``aux/annotations/pfam_domains_seq1.json``,
             and ``figure_data`` baselines).
         targets_json: Path to JSON defining engineering Pareto targets and locks.
-        use_boltz2: If ``True``, configure downstream ``score_esmif`` and
-            ``aggregate_summary`` steps to consume ``fold_boltz2`` outputs
-            instead of ``fold_esmfold``.
-        train_image: Optional container image forwarded to ``simulate_trees``,
-            ``engineering_pareto``, and optional ``phylogeny_*`` stages.
+        use_boltz2: If ``True``, configure downstream ``score_esmif``,
+            ``manifold_parse_oracles``, and ``aggregate_summary`` steps to consume
+            ``fold_boltz2`` outputs instead of ``fold_esmfold``.
+        train_image: Optional container image forwarded to repo-backed stages
+            (``simulate_trees``, ``engineering_pareto``, and optional
+            ``phylogeny_*``, ``manifold_sweep``, ``vep_*``, and
+            ``manifold_parse_oracles`` stages).
         compute_coevolution: If ``True``, pass ``--compute-coevolution`` to
             ``simulate_trees`` so MI+APC and mfDCA+APC metrics are recorded.
         structures_dir: Optional directory of contact-truth structures forwarded
@@ -94,14 +124,42 @@ def build_tier2_eval_cmds(
             enabling the ``phylogeny_branches`` stage.
         phylogeny_trees_path: Optional path to tree-recovery families enabling
             the ``phylogeny_trees`` stage.
+        manifold_targets_json: Optional path to manifold sweep target JSON
+            enabling ``manifold_sweep``, forwarding ``manifold/fastas`` to
+            folding stages, and enabling ``manifold_parse_oracles``.
+        vep_benchmarks: Optional mapping of benchmark name (``"indelome"``,
+            ``"domainome"``, ``"tsuboyama"``) to local dataset path, enabling
+            ``vep_<name>`` stages.
+        hmmer_db: Optional HMMER profile database path (requires
+            ``manifold_targets_json``), enabling ``hmmer_search``.
+        hmmer_image: Optional container image for ``hmmer_search``.
+        clean_cmd_template: Optional shell command template formatted with
+            ``{fasta_dir}``, ``{out_csv}``, and ``{out_dir}`` (requires
+            ``manifold_targets_json``), enabling ``clean_predict``.
+        clean_image: Optional container image for ``clean_predict`` (no default
+            tag is hardcoded).
 
     Returns:
         Mapping of stage name (default: ``simulate_trees``,
         ``engineering_pareto``, ``fold_esmfold``, ``fold_boltz2``,
-        ``score_esmif``, ``aggregate_summary``; plus optional
-        ``phylogeny_branches`` and ``phylogeny_trees``) to
-        ``flyloft job submit`` argument lists.
+        ``score_esmif``, ``aggregate_summary``; plus optional PR 1/PR 2 stages)
+        to ``flyloft job submit`` argument lists.
     """
+    if vep_benchmarks is not None:
+        for bench_name in vep_benchmarks:
+            if bench_name not in _VALID_VEP_BENCHMARKS:
+                raise ValueError(
+                    f"Unknown VEP benchmark {bench_name!r}; "
+                    f"expected one of {_VALID_VEP_BENCHMARKS}."
+                )
+    if hmmer_db is not None and manifold_targets_json is None:
+        raise ValueError("hmmer_db requires manifold_targets_json to be set.")
+    if clean_cmd_template is not None:
+        if manifold_targets_json is None:
+            raise ValueError("clean_cmd_template requires manifold_targets_json to be set.")
+        if not clean_cmd_template.strip():
+            raise ValueError("clean_cmd_template must be non-empty when provided.")
+
     resolved_zenodo = zenodo_dir if zenodo_dir is not None else _DEFAULT_ZENODO_DIR
     resolved_targets = targets_json if targets_json is not None else _DEFAULT_TARGETS_JSON
 
@@ -117,8 +175,17 @@ def build_tier2_eval_cmds(
 
     trees_fastas = out_dir / "trees" / "fastas"
     eng_fastas = out_dir / "engineering" / "fastas"
+    manifold_out = out_dir / "manifold"
+    manifold_fastas = manifold_out / "fastas"
     q_trees_fastas = shlex.quote(str(trees_fastas))
     q_eng_fastas = shlex.quote(str(eng_fastas))
+    q_manifold_out = shlex.quote(str(manifold_out))
+    q_manifold_fastas = shlex.quote(str(manifold_fastas))
+    q_manifold_manifest = shlex.quote(str(manifold_out / "manifold_manifest.json"))
+    q_hmmer_combined_fasta = shlex.quote(str(manifold_out / "all_sequences.fasta"))
+    q_hmmer_tblout = shlex.quote(str(manifold_out / "hmmer.tblout"))
+    q_clean_csv = shlex.quote(str(manifold_out / "clean_predictions.csv"))
+    q_oracle_metrics_json = shlex.quote(str(manifold_out / "oracle_metrics.json"))
 
     esmfold_dir = out_dir / "fold_esmfold"
     boltz2_dir = out_dir / "fold_boltz2"
@@ -128,6 +195,7 @@ def build_tier2_eval_cmds(
     fold_backend = "boltz2" if use_boltz2 else "esmfold"
     active_fold_dir = boltz2_dir if use_boltz2 else esmfold_dir
     q_active_fold_dir = shlex.quote(str(active_fold_dir))
+    q_active_fold_metrics = shlex.quote(str(active_fold_dir / "fold_metrics.json"))
     q_fold_backend = shlex.quote(fold_backend)
     q_esmif_out = shlex.quote(str(out_dir / "esmif_metrics.json"))
 
@@ -159,18 +227,20 @@ def build_tier2_eval_cmds(
 
     q_esmfold_metrics = shlex.quote(str(esmfold_dir / "fold_metrics.json"))
     q_boltz2_metrics = shlex.quote(str(boltz2_dir / "fold_metrics.json"))
+    fold_fasta_args = f"--fasta-dir {q_trees_fastas} --fasta-dir {q_eng_fastas}"
+    if manifold_targets_json is not None:
+        fold_fasta_args += f" --fasta-dir {q_manifold_fastas}"
 
     fold_esmfold_script = _wrap_script(
         f"mkdir -p {q_esmfold_dir}",
-        f"esmfold2-fast --fasta-dir {q_trees_fastas} --fasta-dir {q_eng_fastas} "
+        f"esmfold2-fast {fold_fasta_args} "
         f"--out-dir {q_esmfold_dir} --metrics-json {q_esmfold_metrics}",
         require_repo=False,
     )
 
     fold_boltz2_script = _wrap_script(
         f"mkdir -p {q_boltz2_dir}",
-        f"boltz-2 --fasta-dir {q_trees_fastas} --fasta-dir {q_eng_fastas} "
-        f"--out-dir {q_boltz2_dir} --metrics-json {q_boltz2_metrics}",
+        f"boltz-2 {fold_fasta_args} --out-dir {q_boltz2_dir} --metrics-json {q_boltz2_metrics}",
         require_repo=False,
     )
 
@@ -240,37 +310,137 @@ def build_tier2_eval_cmds(
             gpus=1,
         )
 
-    cmds.update(
-        {
-            "fold_esmfold": _flyloft_submit_cmd(
+    if manifold_targets_json is not None:
+        q_manifold_targets = shlex.quote(str(manifold_targets_json))
+        manifold_sweep_script = _wrap_script(
+            f"mkdir -p {q_manifold_out}",
+            'PYTHONPATH="src:.:${PYTHONPATH:-}" python -m tools.evo_eval.manifold sweep '
+            f"--checkpoint {q_ckpt} "
+            f"--targets-json {q_manifold_targets} "
+            f"--out-dir {q_manifold_out}",
+        )
+        cmds["manifold_sweep"] = _flyloft_submit_cmd(
+            cluster=cluster,
+            job_name="oplm-evo-manifold-sweep",
+            script=manifold_sweep_script,
+            image=train_image,
+            gpus=1,
+        )
+
+    if vep_benchmarks:
+        for bench_name in sorted(vep_benchmarks):
+            q_bench_path = shlex.quote(str(vep_benchmarks[bench_name]))
+            q_vep_out = shlex.quote(str(out_dir / "vep_benchmarks" / bench_name))
+            vep_script = _wrap_script(
+                f"mkdir -p {q_vep_out}",
+                'PYTHONPATH="src:.:${PYTHONPATH:-}" python -m tools.evo_eval.vep_benchmarks '
+                f"--checkpoint {q_ckpt} "
+                f"--benchmark {shlex.quote(bench_name)} "
+                f"--data-path {q_bench_path} "
+                f"--out-dir {q_vep_out}",
+            )
+            cmds[f"vep_{bench_name}"] = _flyloft_submit_cmd(
                 cluster=cluster,
-                job_name="oplm-evo-fold-esmfold",
-                script=fold_esmfold_script,
-                image=_ESMFOLD_IMAGE,
+                job_name=f"oplm-evo-vep-{bench_name}",
+                script=vep_script,
+                image=train_image,
                 gpus=1,
-            ),
-            "fold_boltz2": _flyloft_submit_cmd(
-                cluster=cluster,
-                job_name="oplm-evo-fold-boltz2",
-                script=fold_boltz2_script,
-                image=_BOLTZ2_IMAGE,
-                gpus=1,
-            ),
-            "score_esmif": _flyloft_submit_cmd(
-                cluster=cluster,
-                job_name="oplm-evo-score-esmif",
-                script=score_esmif_script,
-                image=_ESMIF_IMAGE,
-                gpus=1,
-            ),
-            "aggregate_summary": _flyloft_submit_cmd(
-                cluster=cluster,
-                job_name="oplm-evo-aggregate-summary",
-                script=aggregate_summary_script,
-                image=_DATASCIENCE_IMAGE,
-                gpus=0,
-            ),
-        }
+            )
+
+    cmds["fold_esmfold"] = _flyloft_submit_cmd(
+        cluster=cluster,
+        job_name="oplm-evo-fold-esmfold",
+        script=fold_esmfold_script,
+        image=_ESMFOLD_IMAGE,
+        gpus=1,
+    )
+    cmds["fold_boltz2"] = _flyloft_submit_cmd(
+        cluster=cluster,
+        job_name="oplm-evo-fold-boltz2",
+        script=fold_boltz2_script,
+        image=_BOLTZ2_IMAGE,
+        gpus=1,
+    )
+
+    if hmmer_db is not None:
+        q_hmmer_db = shlex.quote(str(hmmer_db))
+        hmmer_script = _wrap_script(
+            f"mkdir -p {q_manifold_out}",
+            "shopt -s nullglob",
+            f"fasta_files=({q_manifold_fastas}/*.fasta)",
+            "if [ ${#fasta_files[@]} -eq 0 ]; then",
+            f'  printf "ERROR: no FASTA files found in %s\\n" {q_manifold_fastas} >&2',
+            "  exit 1",
+            "fi",
+            f'cat "${{fasta_files[@]}}" > {q_hmmer_combined_fasta}',
+            f"hmmsearch --tblout {q_hmmer_tblout} --noali -E 1e-5 "
+            f"{q_hmmer_db} {q_hmmer_combined_fasta}",
+            require_repo=False,
+        )
+        cmds["hmmer_search"] = _flyloft_submit_cmd(
+            cluster=cluster,
+            job_name="oplm-evo-hmmer-search",
+            script=hmmer_script,
+            image=hmmer_image,
+            gpus=0,
+        )
+
+    if clean_cmd_template is not None:
+        rendered_clean_cmd = clean_cmd_template.format(
+            fasta_dir=q_manifold_fastas,
+            out_csv=q_clean_csv,
+            out_dir=q_manifold_out,
+        )
+        clean_script = _wrap_script(
+            f"mkdir -p {q_manifold_out}",
+            rendered_clean_cmd,
+            require_repo=False,
+        )
+        cmds["clean_predict"] = _flyloft_submit_cmd(
+            cluster=cluster,
+            job_name="oplm-evo-clean-predict",
+            script=clean_script,
+            image=clean_image,
+            gpus=1,
+        )
+
+    cmds["score_esmif"] = _flyloft_submit_cmd(
+        cluster=cluster,
+        job_name="oplm-evo-score-esmif",
+        script=score_esmif_script,
+        image=_ESMIF_IMAGE,
+        gpus=1,
+    )
+
+    if manifold_targets_json is not None:
+        parse_oracles_cmd = (
+            'PYTHONPATH="src:.:${PYTHONPATH:-}" python -m tools.evo_eval.manifold parse-oracles '
+            f"--manifest {q_manifold_manifest} "
+            f"--out-json {q_oracle_metrics_json} "
+            f"--fold-metrics {q_active_fold_metrics}"
+        )
+        if hmmer_db is not None:
+            parse_oracles_cmd += f" --hmmer-tblout {q_hmmer_tblout}"
+        if clean_cmd_template is not None:
+            parse_oracles_cmd += f" --clean-csv {q_clean_csv}"
+        parse_oracles_script = _wrap_script(
+            f"mkdir -p {q_manifold_out}",
+            parse_oracles_cmd,
+        )
+        cmds["manifold_parse_oracles"] = _flyloft_submit_cmd(
+            cluster=cluster,
+            job_name="oplm-evo-manifold-parse-oracles",
+            script=parse_oracles_script,
+            image=train_image,
+            gpus=0,
+        )
+
+    cmds["aggregate_summary"] = _flyloft_submit_cmd(
+        cluster=cluster,
+        job_name="oplm-evo-aggregate-summary",
+        script=aggregate_summary_script,
+        image=_DATASCIENCE_IMAGE,
+        gpus=0,
     )
     return cmds
 
@@ -313,9 +483,9 @@ def aggregate_tier2_results(
 
     Returns:
         Aggregated Tier-2 summary dictionary, also written to
-        ``out_dir / "tier2_summary.json"``. Optional ``phylogeny`` outputs from
-        ``phylogeny/branches_summary.json`` and ``phylogeny/trees_summary.json``
-        are merged under ``summary["phylogeny"]`` (or ``None`` when absent).
+        ``out_dir / "tier2_summary.json"``. Optional ``phylogeny``,
+        ``manifold``, ``manifold_oracles``, and ``vep_benchmarks`` artifacts
+        are merged under their respective keys (or ``None`` when absent).
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     fold_subdir = "fold_boltz2" if fold_backend == "boltz2" else "fold_esmfold"
@@ -337,6 +507,18 @@ def aggregate_tier2_results(
         if (phylogeny_branches is not None or phylogeny_trees is not None)
         else None
     )
+    manifold_summary = _read_optional_json((out_dir / "manifold" / "manifold_summary.json",))
+    manifold_oracles = _read_optional_json((out_dir / "manifold" / "oracle_metrics.json",))
+    vep_root = out_dir / "vep_benchmarks"
+    vep_results: dict[str, Any] = {}
+    if vep_root.is_dir():
+        for subdir in sorted(vep_root.iterdir()):
+            if not subdir.is_dir():
+                continue
+            payload = _read_optional_json((subdir / "vep_summary.json",))
+            if payload is not None:
+                vep_results[subdir.name] = payload
+    vep_benchmarks_summary: dict[str, Any] | None = vep_results or None
     baselines = _load_zenodo_baselines(zenodo_dir)
 
     summary: dict[str, Any] = {
@@ -346,6 +528,9 @@ def aggregate_tier2_results(
         "foldability": fold_metrics,
         "esmif": esmif_metrics,
         "phylogeny": phylogeny_summary,
+        "manifold": manifold_summary,
+        "manifold_oracles": manifold_oracles,
+        "vep_benchmarks": vep_benchmarks_summary,
         "baselines": baselines,
     }
     summary_path = out_dir / "tier2_summary.json"
@@ -374,9 +559,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--train-image",
         type=str,
         default=None,
-        help=(
-            "Optional container image for simulate_trees, engineering_pareto, and phylogeny stages."
-        ),
+        help="Optional container image for repo-backed Tier-2 evaluation stages.",
     )
     plan_parser.add_argument(
         "--compute-coevolution",
@@ -400,6 +583,48 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional tree-recovery families path enabling the phylogeny_trees stage.",
+    )
+    plan_parser.add_argument(
+        "--manifold-targets-json",
+        type=Path,
+        default=None,
+        help="Optional manifold sweep targets JSON enabling manifold_sweep and parse-oracles.",
+    )
+    plan_parser.add_argument(
+        "--vep-benchmark",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help=(
+            "Repeatable external VEP benchmark mapping (NAME in indelome, domainome, tsuboyama)."
+        ),
+    )
+    plan_parser.add_argument(
+        "--hmmer-db",
+        type=Path,
+        default=None,
+        help="Optional HMMER profile database path enabling hmmer_search (requires manifold).",
+    )
+    plan_parser.add_argument(
+        "--hmmer-image",
+        type=str,
+        default=None,
+        help="Optional container image for hmmer_search.",
+    )
+    plan_parser.add_argument(
+        "--clean-cmd-template",
+        type=str,
+        default=None,
+        help=(
+            "Optional CLEAN command template formatted with {fasta_dir}, {out_csv}, {out_dir} "
+            "(requires manifold)."
+        ),
+    )
+    plan_parser.add_argument(
+        "--clean-image",
+        type=str,
+        default=None,
+        help="Optional container image for clean_predict (no default tag hardcoded).",
     )
 
     agg_parser = subparsers.add_parser("aggregate", help="Merge Tier-2 metrics into summary JSON.")
@@ -425,6 +650,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
         return 0
 
+    vep_benchmarks = _parse_vep_benchmarks(args.vep_benchmark)
     cmds = build_tier2_eval_cmds(
         args.checkpoint,
         args.out_dir,
@@ -437,18 +663,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         structures_dir=args.structures_dir,
         phylogeny_branches_path=args.phylogeny_branches_path,
         phylogeny_trees_path=args.phylogeny_trees_path,
+        manifold_targets_json=args.manifold_targets_json,
+        vep_benchmarks=vep_benchmarks,
+        hmmer_db=args.hmmer_db,
+        hmmer_image=args.hmmer_image,
+        clean_cmd_template=args.clean_cmd_template,
+        clean_image=args.clean_image,
     )
     tier1_stages = ["simulate_trees", "engineering_pareto"]
     if args.phylogeny_branches_path is not None:
         tier1_stages.append("phylogeny_branches")
     if args.phylogeny_trees_path is not None:
         tier1_stages.append("phylogeny_trees")
+    if args.manifold_targets_json is not None:
+        tier1_stages.append("manifold_sweep")
+    if vep_benchmarks:
+        tier1_stages.extend(f"vep_{name}" for name in sorted(vep_benchmarks))
     fold_stage = "fold_boltz2" if args.use_boltz2 else "fold_esmfold"
+    tier2_stages = [fold_stage]
+    if args.hmmer_db is not None:
+        tier2_stages.append("hmmer_search")
+    if args.clean_cmd_template is not None:
+        tier2_stages.append("clean_predict")
+    tier3_stages = ["score_esmif"]
+    if args.manifold_targets_json is not None:
+        tier3_stages.append("manifold_parse_oracles")
     plan_output = {
         "execution_order": [
             tier1_stages,
-            [fold_stage],
-            ["score_esmif"],
+            tier2_stages,
+            tier3_stages,
             ["aggregate_summary"],
         ],
         "commands": cmds,
