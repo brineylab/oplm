@@ -76,6 +76,7 @@ class _IndexedCopy:
     chain_id: str
     sym_id: int
     named_residues: set[int]
+    res_token_counts: dict[int, int]
     name_map: dict[tuple[int, bytes], int]
     pos_map: dict[tuple[int, int, int], int]
 
@@ -119,6 +120,7 @@ def _index_chain_atoms(complex: MolecularComplex, chain_idx: int) -> _IndexedCop
         chain_id=complex.chains[chain_idx].chain_id,
         sym_id=int(complex.token_sym_id[toks[0]]),
         named_residues=named_residues,
+        res_token_counts={res_idx: len(res_toks) for res_idx, res_toks in res_groups.items()},
         name_map=name_map,
         pos_map=pos_map,
     )
@@ -183,7 +185,8 @@ def build_homomer_reference(
 
         crop_atoms: list[int] = []
         atom_keys: list[tuple[int, bool, bytes, int, int]] = []
-        orig_named = indexed_entities[ent][orig_copy].named_residues
+        orig_info = indexed_entities[ent][orig_copy]
+        orig_named = orig_info.named_residues
         tok_offset_by_res: dict[int, int] = defaultdict(int)
         for tok in crop_toks:
             tok_i = int(tok)
@@ -202,6 +205,18 @@ def build_homomer_reference(
         if not crop_atoms:
             continue
 
+        for res_idx, use_name, _name_bytes, _tok_offset, _slot in atom_keys:
+            if not use_name and tok_offset_by_res[res_idx] != orig_info.res_token_counts.get(
+                res_idx
+            ):
+                raise ValueError(
+                    f"partially sliced residue {res_idx} on chain {crop_chain_id!r} "
+                    f"(kept {tok_offset_by_res[res_idx]} of "
+                    f"{orig_info.res_token_counts.get(res_idx, 0)} tokens) lacks distinct "
+                    "non-zero atom_name_chars; crop multi-token unnamed components intact "
+                    "or provide distinct atom_name_chars"
+                )
+
         copies = indexed_entities[ent]
         num_copies = len(copies)
         n_atoms = len(crop_atoms)
@@ -211,8 +226,12 @@ def build_homomer_reference(
 
         for k, copy_info in enumerate(copies):
             for i, (res_idx, use_name, name_bytes, tok_offset, slot) in enumerate(atom_keys):
-                if use_name and res_idx in copy_info.named_residues:
-                    a_full = copy_info.name_map.get((res_idx, name_bytes))
+                if use_name:
+                    a_full = (
+                        copy_info.name_map.get((res_idx, name_bytes))
+                        if res_idx in copy_info.named_residues
+                        else None
+                    )
                 else:
                     a_full = copy_info.pos_map.get((res_idx, tok_offset, slot))
                 if a_full is not None:

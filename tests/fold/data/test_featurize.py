@@ -475,7 +475,7 @@ def test_build_homomer_reference_returns_none_when_no_repeated_crop_chains(
     assert ent1.size > 0
     only_unique_ent = hhb_mixed.select_tokens(hhb_mixed.chain_tokens(1)[:5])
     assert build_homomer_reference(only_unique_ent, hhb_mixed) is None
-    assert single_copy.num_tokens == 10
+    assert featurize_complex(single_copy, full_complex=single_copy).targets.homomer_refs == [None]
 
 
 def test_build_homomer_reference_multitoken_ligand_and_missing_atoms() -> None:
@@ -601,3 +601,93 @@ def test_build_homomer_reference_multitoken_ligand_and_missing_atoms() -> None:
     assert ref_partial.chains[0].orig_copy == 0
     assert ref_partial.chains[0].num_copies == 2
     assert ref_partial.chains[0].copy_resolved[1].tolist() == [False, True, True]
+
+    # Partial slice of an unnamed multi-token residue must raise ValueError instead of aliasing.
+    partial_unnamed = lig2.select_tokens(np.asarray([1], dtype=np.int64))
+    with pytest.raises(ValueError, match="partially sliced residue 0"):
+        build_homomer_reference(partial_unnamed, lig2)
+
+    # Partial slice of a named multi-token modified residue matches by atom name across copies.
+    named_multi = MolecularComplex(
+        id="named_multi",
+        is_distillation=False,
+        token_res_type=np.asarray([UNK_RES_TYPE] * 6, dtype=np.int8),
+        token_mol_type=np.asarray([MolType.PROTEIN] * 6, dtype=np.int8),
+        token_asym_id=np.asarray([0, 0, 0, 1, 1, 1], dtype=np.int32),
+        token_entity_id=np.asarray([0] * 6, dtype=np.int32),
+        token_sym_id=np.asarray([0, 0, 0, 1, 1, 1], dtype=np.int32),
+        token_residue_index=np.asarray([0] * 6, dtype=np.int32),
+        token_center_atom=np.arange(6, dtype=np.int32),
+        token_rep_atom=np.arange(6, dtype=np.int32),
+        token_atom_start=np.arange(6, dtype=np.int32),
+        token_atom_count=np.ones(6, dtype=np.int32),
+        token_frame_atoms=np.zeros((6, 3), dtype=np.int32),
+        token_frame_valid=np.zeros(6, dtype=np.bool_),
+        token_lm_pos=np.ones(6, dtype=np.int32),
+        atom_coords=np.asarray(
+            [
+                [1.0, 0.0, 0.0],  # copy 0: N
+                [2.0, 0.0, 0.0],  # copy 0: CA
+                [3.0, 0.0, 0.0],  # copy 0: C
+                [30.0, 0.0, 0.0],  # copy 1: C
+                [20.0, 0.0, 0.0],  # copy 1: CA
+                [10.0, 0.0, 0.0],  # copy 1: N
+            ],
+            dtype=np.float32,
+        ),
+        atom_resolved=np.ones(6, dtype=np.bool_),
+        atom_plddt=np.asarray([0.9, 0.8, 0.7, 0.6, 0.5, 0.4], dtype=np.float32),
+        atom_element=np.asarray([7, 6, 6, 6, 6, 7], dtype=np.uint8),
+        atom_charge=np.zeros(6, dtype=np.int8),
+        atom_name_chars=np.asarray(
+            [
+                encode_atom_name("N"),
+                encode_atom_name("CA"),
+                encode_atom_name("C"),
+                encode_atom_name("C"),
+                encode_atom_name("CA"),
+                encode_atom_name("N"),
+            ],
+            dtype=np.uint8,
+        ),
+        atom_ref_pos=np.zeros((6, 3), dtype=np.float32),
+        atom_ref_space_uid=np.asarray([0, 0, 0, 1, 1, 1], dtype=np.int32),
+        token_bonds_src=np.zeros(0, dtype=np.int32),
+        token_bonds_dst=np.zeros(0, dtype=np.int32),
+        atom_bonds_src=np.zeros(0, dtype=np.int32),
+        atom_bonds_dst=np.zeros(0, dtype=np.int32),
+        chains=[
+            ChainInfo("A", int(MolType.PROTEIN), "X"),
+            ChainInfo("B", int(MolType.PROTEIN), "X"),
+        ],
+    )
+    partial_named = named_multi.select_tokens(np.asarray([1], dtype=np.int64))
+    ref_pn = build_homomer_reference(partial_named, named_multi)
+    assert ref_pn is not None and len(ref_pn.chains) == 1
+    assert ref_pn.chains[0].copy_resolved.tolist() == [[True], [True]]
+    torch.testing.assert_close(
+        ref_pn.chains[0].copy_coords,
+        torch.tensor([[[2.0, 0.0, 0.0]], [[20.0, 0.0, 0.0]]]),
+    )
+
+    # Cross-mode guard: copy 1 lacks valid names while copy 0 is named -> leave copy 1 unresolved.
+    cross_mode = dataclasses.replace(
+        named,
+        atom_name_chars=np.asarray(
+            [
+                encode_atom_name("N"),
+                encode_atom_name("CA"),
+                encode_atom_name("C"),
+                (0, 0, 0, 0),
+                (0, 0, 0, 0),
+            ],
+            dtype=np.uint8,
+        ),
+    )
+    crop_named_only = cross_mode.select_tokens(np.asarray([0], dtype=np.int64))
+    ref_cm = build_homomer_reference(crop_named_only, cross_mode)
+    assert ref_cm is not None
+    assert ref_cm.chains[0].copy_resolved[0].tolist() == [True, True, True]
+    assert ref_cm.chains[0].copy_resolved[1].tolist() == [False, False, False]
+    assert torch.equal(ref_cm.chains[0].copy_coords[1], torch.zeros(3, 3))
+    assert torch.equal(ref_cm.chains[0].copy_plddt[1], torch.zeros(3))
