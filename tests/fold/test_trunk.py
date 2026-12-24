@@ -10,13 +10,22 @@ from torch.nn import functional as F
 
 from oplm.fold.configuration_fold import FoldConfig
 from oplm.fold.trunk import (
+    ContractiveRecurrence,
     GatedMLP,
+    NoRecurrence,
+    PairformerBlock,
+    PairOnlyBlock,
     PairStack,
     PairUpdateBlock,
     Recurrence,
+    ResidualRecurrence,
     Transition,
+    make_pair_block,
+    make_recurrence,
     pair_stack_kwargs,
 )
+
+from .helpers import tiny_fold_config
 
 _W = 32  # pair width (multiple of 32 for the trimul contract)
 
@@ -135,7 +144,7 @@ def test_recurrence_run_matches_a_transcribed_loop() -> None:
     z0 = rec.init_state(z_init, generator=torch.Generator().manual_seed(3))
 
     with torch.no_grad():
-        z = rec.run(trunk, lambda _t: z_init + lm, z0=z0, pair_mask=mask, num_loops=3)
+        z, s_out = rec.run(trunk, lambda _t: z_init + lm, z0=z0, pair_mask=mask, num_loops=3)
         a, b_mat = rec.dynamics()
         a = a.view(1, 1, 1, -1)
         ref = z0
@@ -143,6 +152,7 @@ def test_recurrence_run_matches_a_transcribed_loop() -> None:
             injected = rec.input_norm(z_init + lm)
             ref = a * ref + F.linear(injected, b_mat)
             ref = trunk(ref, mask)
+    assert s_out is None
     torch.testing.assert_close(z, ref)
 
 
@@ -152,7 +162,8 @@ def test_recurrence_grad_loops_truncate_backpropagation() -> None:
     trunk = PairStack(1, _W, trimul_backend="reference").train()
     z_init = _pair(seed=1).requires_grad_(True)
     z0 = rec.init_state(z_init.detach()).requires_grad_(True)
-    z = rec.run(trunk, lambda _t: z_init, z0=z0, pair_mask=None, num_loops=3, grad_loops=1)
+    z, s_out = rec.run(trunk, lambda _t: z_init, z0=z0, pair_mask=None, num_loops=3, grad_loops=1)
+    assert s_out is None
     z.sum().backward()
     assert z0.grad is None  # the first two loops ran under no_grad
     assert z_init.grad is not None and rec.log_delta.grad is not None
@@ -173,11 +184,23 @@ def test_recurrence_rejects_negative_grad_loops() -> None:
 
 
 def test_pair_stack_kwargs_come_from_config() -> None:
-    cfg = FoldConfig(trunk_dropout=0.1, trimul_backend="reference", trimul_chunk_size=None)
+    cfg = FoldConfig(
+        trunk_dropout=0.1,
+        trimul_backend="reference",
+        trimul_chunk_size=None,
+        trimul_hidden_width=128,
+        pair_ffn_type="geglu",
+        norm_type="rmsnorm",
+        dropout_mode="line",
+    )
     kw = pair_stack_kwargs(cfg)
     assert kw == {
+        "hidden_width": 128,
         "expansion": 4,
+        "ffn_type": "geglu",
+        "norm_type": "rmsnorm",
         "dropout": 0.1,
+        "dropout_mode": "line",
         "eps": 1e-5,
         "chunk_size": None,
         "trimul_backend": "reference",
@@ -186,6 +209,7 @@ def test_pair_stack_kwargs_come_from_config() -> None:
     stack = PairStack(cfg.trunk_blocks, cfg.pair_width, **kw)
     assert len(stack.layers) == 24
     assert stack.layers[0].pair_transition.mlp.gate_up_proj.weight.shape == (2048, 256)
+    assert stack.layers[0].tri_mul_out.proj_in_signal.weight.shape == (256, 256)
 
 
 @pytest.mark.parametrize("bad", [{"expansion": 0}, {"dropout": 1.0}])
@@ -242,7 +266,7 @@ def test_recurrence_nested_checkpointing_matches_plain_with_dropout_and_non_grad
         rec.gradient_checkpointing = ckpt
         trunk.gradient_checkpointing = ckpt
         torch.manual_seed(11)
-        out = rec.run(
+        out, _ = rec.run(
             trunk,
             lambda _t: F.dropout(z_init, p=0.25, training=True),
             z0=z0,
@@ -260,3 +284,336 @@ def test_recurrence_nested_checkpointing_matches_plain_with_dropout_and_non_grad
     torch.testing.assert_close(out_ckpt, out_plain, rtol=1e-5, atol=1e-5)
     for g_c, g_p in zip(grads_ckpt, grads_plain, strict=True):
         torch.testing.assert_close(g_c, g_p, rtol=1e-5, atol=1e-5)
+
+
+def test_aliases_preserve_backward_compatibility() -> None:
+    assert PairUpdateBlock is PairOnlyBlock
+    assert Recurrence is ContractiveRecurrence
+
+
+@pytest.mark.parametrize("recurrence_type", ["contractive", "residual", "none"])
+@pytest.mark.parametrize("trunk_block_type", ["pair_only", "pairformer"])
+def test_trunk_and_recurrence_combinations_forward_backward(
+    recurrence_type: str, trunk_block_type: str
+) -> None:
+    cfg = tiny_fold_config(
+        trunk_block_type=trunk_block_type,
+        recurrence_type=recurrence_type,
+        single_width=32,
+        single_heads=4,
+        tri_attn_heads=2,
+        tri_attn_head_dim=8,
+    )
+    stack = PairStack(cfg.trunk_blocks, cfg)
+    rec = make_recurrence(cfg)
+    z_in = torch.randn(1, 6, 6, cfg.pair_width, requires_grad=True)
+    s_in = (
+        torch.randn(1, 6, cfg.single_width, requires_grad=True)
+        if trunk_block_type == "pairformer"
+        else None
+    )
+    mask = torch.ones(1, 6, 6)
+    tok_mask = torch.ones(1, 6, dtype=torch.bool)
+    z_out, s_out = rec.run(
+        stack,
+        lambda _t: z_in,
+        s_init=s_in,
+        pair_mask=mask,
+        token_mask=tok_mask,
+        num_loops=3,
+        grad_loops=1,
+    )
+    z_out = rec.readout(z_out, mask)
+    loss = z_out.sum() + (s_out.sum() if s_out is not None else 0.0)
+    loss.backward()
+    assert z_in.grad is not None and torch.isfinite(z_in.grad).all()
+    if s_in is not None:
+        assert s_out is not None and s_in.grad is not None and torch.isfinite(s_in.grad).all()
+    else:
+        assert s_out is None
+    if isinstance(rec.output_stack, PairStack):
+        assert not rec.output_stack.is_pairformer
+
+
+@pytest.mark.parametrize("ffn_type", ["swiglu", "geglu", "relu2"])
+@pytest.mark.parametrize("norm_type", ["layernorm", "rmsnorm"])
+def test_pair_only_block_supports_asymmetric_hidden_ffn_and_norm(
+    ffn_type: str, norm_type: str
+) -> None:
+    block = PairOnlyBlock(
+        _W,
+        hidden_width=16,
+        expansion=2,
+        ffn_type=ffn_type,
+        norm_type=norm_type,
+        dropout_mode="none",
+        trimul_backend="reference",
+    )
+    assert block.tri_mul_out.hidden_width == 16
+    assert block.tri_mul_out.proj_in_signal.weight.shape == (32, _W)
+    z = _pair().requires_grad_(True)
+    out = block(z, torch.ones(1, 6, 6))
+    out.sum().backward()
+    assert z.grad is not None and torch.isfinite(z.grad).all()
+
+
+def test_pair_only_block_line_dropout_drops_rows_on_out_and_cols_on_in() -> None:
+    torch.manual_seed(0)
+    block = PairOnlyBlock(_W, dropout=0.5, dropout_mode="line", trimul_backend="reference").train()
+    delta = torch.ones(2, 5, 7, _W)
+    out_row = block.dropout_out(delta)
+    out_col = block.dropout_in(delta)
+    assert torch.equal(out_row[:, :, :1].expand_as(out_row), out_row)
+    assert torch.equal(out_col[:, :1, :].expand_as(out_col), out_col)
+
+
+def test_pairformer_block_tags_and_masked_forward_backward() -> None:
+    torch.manual_seed(0)
+    block = PairformerBlock(
+        _W,
+        single_width=24,
+        single_heads=4,
+        tri_mul_hidden_width=16,
+        tri_attn_heads=2,
+        tri_attn_head_dim=8,
+        pair_ffn_type="relu2",
+        single_ffn_type="geglu",
+        norm_type="rmsnorm",
+        dropout=0.5,
+        dropout_mode="line",
+        attention_backend="dense",
+        trimul_backend="reference",
+    ).eval()
+    assert block.single_attn.heads == 4
+    assert getattr(block.single_attn.gate_proj, "_is_sigmoid_gate", False) is True
+    z = _pair(b=2, n=5).requires_grad_(True)
+    s = torch.randn(2, 5, 24, requires_grad=True)
+    pair_mask = torch.ones(2, 5, 5)
+    pair_mask[1] = 0.0  # fully masked batch row must stay finite
+    tok_mask = torch.ones(2, 5, dtype=torch.bool)
+    tok_mask[1] = False
+    z_out, s_out = block(z, s, pair_mask, tok_mask)
+    assert z_out.shape == z.shape and s_out.shape == s.shape
+    (z_out.sum() + s_out.sum()).backward()
+    assert torch.isfinite(z.grad).all() and torch.isfinite(s.grad).all()
+
+
+def test_pair_stack_from_config_pairformer_checkpointing_and_force_pair_only() -> None:
+    torch.manual_seed(0)
+    cfg = tiny_fold_config(
+        trunk_block_type="pairformer",
+        single_width=32,
+        single_heads=4,
+        tri_attn_heads=2,
+        tri_attn_head_dim=8,
+        trunk_blocks=2,
+    )
+    stack = PairStack.from_config(cfg.trunk_blocks, cfg).train()
+    assert stack.is_pairformer and isinstance(stack.layers[0], PairformerBlock)
+    z = _pair().requires_grad_(True)
+    s = torch.randn(1, 6, 32, requires_grad=True)
+    mask = torch.ones(1, 6, 6)
+    tok_mask = torch.ones(1, 6, dtype=torch.bool)
+    with pytest.raises(ValueError, match="single tensor"):
+        stack(z, mask)
+    z_p, s_p = stack(z, mask, s=s, token_mask=tok_mask)
+    gz_plain, gs_plain = torch.autograd.grad(z_p.square().sum() + s_p.square().sum(), (z, s))
+    stack.gradient_checkpointing = True
+    z_c, s_c = stack(z, mask, s=s, token_mask=tok_mask)
+    gz_ckpt, gs_ckpt = torch.autograd.grad(z_c.square().sum() + s_c.square().sum(), (z, s))
+    torch.testing.assert_close(gz_ckpt, gz_plain)
+    torch.testing.assert_close(gs_ckpt, gs_plain)
+
+    pair_only = PairStack.from_config(1, cfg, force_pair_only=True)
+    assert not pair_only.is_pairformer and isinstance(pair_only.layers[0], PairOnlyBlock)
+    assert isinstance(pair_only(z.detach(), mask), torch.Tensor)
+    assert isinstance(make_pair_block(cfg), PairformerBlock)
+    assert isinstance(make_pair_block(cfg, force_pair_only=True), PairOnlyBlock)
+
+
+@pytest.mark.parametrize("recurrence_type", ["contractive", "residual"])
+def test_pairformer_recycle_params_always_in_autograd_on_single_loop(recurrence_type: str) -> None:
+    """Even at num_loops=1, recycle norm/proj must enter autograd (no unused DDP params)."""
+    torch.manual_seed(0)
+    cfg = tiny_fold_config(
+        trunk_block_type="pairformer",
+        recurrence_type=recurrence_type,
+        single_width=32,
+        single_heads=4,
+        tri_attn_heads=2,
+        tri_attn_head_dim=8,
+    )
+    stack = PairStack(cfg.trunk_blocks, cfg).train()
+    rec = make_recurrence(cfg).train()
+    assert rec.s_recycle_proj is not None and rec.s_recycle_norm is not None
+    assert getattr(rec.s_recycle_proj, "_init_zero", False) is True
+    assert torch.count_nonzero(rec.s_recycle_proj.weight) == 0
+    if isinstance(rec, ResidualRecurrence):
+        assert getattr(rec.z_recycle_proj, "_init_zero", False) is True
+        assert torch.count_nonzero(rec.z_recycle_proj.weight) == 0
+
+    z_in = _pair().requires_grad_(True)
+    s_in = torch.randn(1, 6, 32, requires_grad=True)
+    z_out, s_out = rec.run(
+        stack,
+        lambda _t: z_in,
+        s_init=s_in,
+        pair_mask=torch.ones(1, 6, 6),
+        token_mask=torch.ones(1, 6, dtype=torch.bool),
+        num_loops=1,
+        grad_loops=1,
+    )
+    assert s_out is not None
+    (z_out.sum() + s_out.sum()).backward()
+    assert rec.s_recycle_proj.weight.grad is not None
+    assert rec.s_recycle_norm.weight.grad is not None
+    if isinstance(rec, ResidualRecurrence):
+        assert rec.z_recycle_proj.weight.grad is not None
+        assert rec.z_recycle_norm.weight.grad is not None
+
+
+@pytest.mark.parametrize("recurrence_type", ["contractive", "residual", "none"])
+def test_recurrence_does_not_double_call_inject_when_z0_is_none(recurrence_type: str) -> None:
+    cfg = tiny_fold_config(recurrence_type=recurrence_type)
+    stack = PairStack(cfg.trunk_blocks, cfg).train()
+    rec = make_recurrence(cfg).train()
+    calls: list[int] = []
+    z_in = _pair().requires_grad_(True)
+
+    def inject(t: int) -> torch.Tensor:
+        calls.append(t)
+        return z_in
+
+    rec.gradient_checkpointing = True
+    z_out, s_out = rec.run(stack, inject, num_loops=2, grad_loops=2)
+    assert s_out is None
+    if recurrence_type == "none":
+        assert calls == [0]
+    else:
+        # loop 0 is cached for shape init without invoking inject(0) twice in forward
+        assert calls.count(0) == 1 and calls.count(1) >= 1
+    z_read = rec.readout(z_out, torch.ones(1, 6, 6))
+    z_read.sum().backward()
+    assert z_in.grad is not None and torch.isfinite(z_in.grad).all()
+
+
+def test_residual_and_none_recurrence_coda_zero_use_identity_readout() -> None:
+    z = _pair()
+    mask = torch.ones(1, 6, 6)
+    for rec in (
+        ResidualRecurrence(_W, coda_blocks=0, trimul_backend="reference"),
+        NoRecurrence(_W, coda_blocks=0, trimul_backend="reference"),
+    ):
+        assert isinstance(rec.output_stack, torch.nn.Identity)
+        assert rec.readout(z, mask) is z
+
+
+def test_residual_recurrence_grad_loops_truncate_and_nested_ckpt_matches() -> None:
+    torch.manual_seed(0)
+    cfg = tiny_fold_config(
+        trunk_block_type="pairformer",
+        recurrence_type="residual",
+        single_width=32,
+        single_heads=4,
+        tri_attn_heads=2,
+        tri_attn_head_dim=8,
+        trunk_dropout=0.25,
+    )
+    rec = make_recurrence(cfg).train()
+    trunk = PairStack(2, cfg).train()
+    z_in = _pair(seed=1)
+    s_in = torch.randn(1, 6, 32)
+    z0 = rec.init_state(z_in)
+    assert torch.count_nonzero(z0) == 0
+    z0_req = z0.clone().requires_grad_(True)
+    mask = torch.ones(1, 6, 6)
+    tok_mask = torch.ones(1, 6, dtype=torch.bool)
+    z_t, s_t = rec.run(
+        trunk,
+        lambda _t: z_in,
+        z0=z0_req,
+        s_init=s_in,
+        pair_mask=mask,
+        token_mask=tok_mask,
+        num_loops=3,
+        grad_loops=1,
+    )
+    assert s_t is not None
+    (z_t.sum() + s_t.sum()).backward()
+    assert z0_req.grad is None
+
+    def run(ckpt: bool) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
+        rec.zero_grad(set_to_none=True)
+        trunk.zero_grad(set_to_none=True)
+        rec.gradient_checkpointing = ckpt
+        trunk.gradient_checkpointing = ckpt
+        torch.manual_seed(17)
+        zo, so = rec.run(
+            trunk,
+            lambda _t: F.dropout(z_in, p=0.25, training=True),
+            s_init=s_in,
+            pair_mask=mask,
+            token_mask=tok_mask,
+            num_loops=3,
+            grad_loops=2,
+        )
+        assert so is not None
+        (zo.square().sum() + so.square().sum()).backward()
+        grads = [p.grad.clone() for m in (rec, trunk) for p in m.parameters() if p.grad is not None]
+        return zo.detach(), so.detach(), grads
+
+    zp, sp, gp = run(False)
+    zc, sc, gc = run(True)
+    torch.testing.assert_close(zc, zp, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(sc, sp, rtol=1e-5, atol=1e-5)
+    assert len(gc) == len(gp) and len(gc) > 0
+    for g_c, g_p in zip(gc, gp, strict=True):
+        torch.testing.assert_close(g_c, g_p, rtol=1e-5, atol=1e-5)
+
+
+def test_no_recurrence_runs_single_pass_with_outer_grad() -> None:
+    rec = NoRecurrence(_W, coda_blocks=0, trimul_backend="reference")
+    stack = PairStack(1, _W, trimul_backend="reference")
+    z_in = _pair().requires_grad_(True)
+    calls = 0
+
+    def inject(_t: int) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        return z_in
+
+    z0 = rec.init_state(z_in.detach())
+    assert torch.count_nonzero(z0) == 0
+    z_out, s_out = rec.run(stack, inject, num_loops=5, grad_loops=1)
+    assert calls == 1 and s_out is None
+    z_out.sum().backward()
+    assert z_in.grad is not None
+
+
+def test_make_recurrence_rejects_unknown_type() -> None:
+    cfg = tiny_fold_config()
+    cfg.recurrence_type = "bogus"
+    with pytest.raises(ValueError, match="recurrence_type"):
+        make_recurrence(cfg)
+
+
+def test_model_init_weights_respects_zero_init_recycle_proj() -> None:
+    from oplm.fold.modeling_fold import OplmForFolding
+
+    cfg = tiny_fold_config(
+        trunk_block_type="pairformer",
+        recurrence_type="residual",
+        single_width=32,
+        single_heads=4,
+        tri_attn_heads=2,
+        tri_attn_head_dim=8,
+    )
+    model = OplmForFolding(tiny_fold_config())
+    rec = make_recurrence(cfg)
+    assert isinstance(rec, ResidualRecurrence)
+    assert rec.s_recycle_proj is not None
+    torch.nn.init.ones_(rec.z_recycle_proj.weight)
+    torch.nn.init.ones_(rec.s_recycle_proj.weight)
+    model._init_weights(rec)
+    assert torch.count_nonzero(rec.z_recycle_proj.weight) == 0
+    assert torch.count_nonzero(rec.s_recycle_proj.weight) == 0

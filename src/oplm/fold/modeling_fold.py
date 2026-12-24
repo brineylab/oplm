@@ -73,7 +73,13 @@ from oplm.fold.losses import (
     resolved_loss,
     smooth_lddt,
 )
-from oplm.fold.trunk import PairStack, Recurrence, fp32_autocast_off, pair_stack_kwargs
+from oplm.fold.trunk import (
+    PairStack,
+    Recurrence,
+    ResidualRecurrence,
+    fp32_autocast_off,
+    pair_stack_kwargs,
+)
 from oplm.model import OplmModel
 
 if TYPE_CHECKING:
@@ -104,7 +110,7 @@ class OplmFoldPreTrainedModel(PreTrainedModel):
     base_model_prefix = "oplm_fold"
     main_input_name = "lm_input_ids"
     supports_gradient_checkpointing = True
-    _no_split_modules = ["PairUpdateBlock", "DiffusionBlock", "AtomBlock"]
+    _no_split_modules = ["PairOnlyBlock", "PairformerBlock", "DiffusionBlock", "AtomBlock"]
 
     def _init_weights(self, module: nn.Module) -> None:
         """Generic init plus the port's tagged exceptions; never touches loaded tensors."""
@@ -121,7 +127,7 @@ class OplmFoldPreTrainedModel(PreTrainedModel):
                 nn.init.zeros_(module.bias)
         elif isinstance(module, nn.Embedding):
             nn.init.trunc_normal_(module.weight, std=0.02, a=-0.04, b=0.04)
-        elif isinstance(module, Recurrence):
+        elif isinstance(module, (Recurrence, ResidualRecurrence)):
             module.reset_parameters()
         elif isinstance(module, LanguageModelShim):
             nn.init.zeros_(module.layer_weights)
@@ -476,7 +482,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     inject = _make_lm_inject(self.lm_encoder, z_init, lm_z, pair_mask, drop)
                     del z_init, lm_z
 
-                z = self.parcae.run(
+                z, _ = self.parcae.run(
                     self.folding_trunk,
                     inject,
                     z0=z0.to(z_dtype),
