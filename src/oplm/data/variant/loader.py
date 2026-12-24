@@ -49,11 +49,15 @@ _WILDTYPE_COLUMN = "wildtype"
 # variant sequence and lets us reconstruct the wild-type when none is supplied.
 _SCORE_BIN_COLUMN = "DMS_score_bin"
 _MUTATED_SEQUENCE_COLUMN = "mutated_sequence"
+_MUTATED_SEQUENCE_COLUMNS = (_MUTATED_SEQUENCE_COLUMN, "protein_sequence_mutated")
 
 # Clinical-substitution benchmark columns: the label lives in a (misleadingly
 # named) ``DMS_bin_score`` column as the categorical clinical significance, and
-# the wild-type is the constant ``protein_sequence`` column.
+# the wild-type is the constant ``protein_sequence`` column. Clinical-indel
+# CSVs in official ProteinGym use ``DMS_score_bin`` (and 3 ClinVar files use
+# ``protein_sequence_mutated``).
 _BIN_SCORE_COLUMN = "DMS_bin_score"
+_CLINICAL_INDEL_SCORE_COLUMNS = (_BIN_SCORE_COLUMN, _SCORE_BIN_COLUMN)
 _PROTEIN_SEQUENCE_COLUMN = "protein_sequence"
 _CLINICAL_LABEL_MAP = {"PATHOGENIC": 1.0, "BENIGN": 0.0}
 _CLINICAL_INDEL_LABEL_MAP = {
@@ -81,6 +85,8 @@ _INDEL_CLINICAL_WT_COLUMNS = (
 )
 _REFERENCE_CSV_NAMES = frozenset(
     {
+        "clinical_indels.csv",
+        "clinical_substitutions.csv",
         "dms_indels.csv",
         "dms_substitutions.csv",
         "reference.csv",
@@ -624,16 +630,18 @@ def _resolve_companion_fasta_wt(
     return shared.get(assay_name)
 
 
-def _is_reference_csv(csv_path: Path, columns: Sequence[str], *, score_column: str) -> bool:
+def _is_reference_csv(
+    csv_path: Path, columns: Sequence[str], *, score_columns: Sequence[str]
+) -> bool:
     """Return True when ``csv_path`` is a companion WT reference table rather than an assay."""
     col_set = set(columns)
-    if _MUTATED_SEQUENCE_COLUMN in col_set:
+    if any(col in col_set for col in _MUTATED_SEQUENCE_COLUMNS):
         return False
     if csv_path.name.lower() in _REFERENCE_CSV_NAMES:
         return True
     has_id = any(col in col_set for col in _REFERENCE_ID_COLUMNS)
     has_wt = any(col in col_set for col in _REFERENCE_WT_COLUMNS)
-    return has_id and has_wt and score_column not in col_set
+    return has_id and has_wt and not any(col in col_set for col in score_columns)
 
 
 def _read_reference_csv(csv_path: Path) -> dict[str, str]:
@@ -744,15 +752,24 @@ def _load_single_indel_assay(
     name = path.stem
     table = pa_csv.read_csv(str(path))
     columns = table.column_names
-    score_column = _BIN_SCORE_COLUMN if clinical else _SCORE_COLUMN
+    mut_seq_col = next((c for c in _MUTATED_SEQUENCE_COLUMNS if c in columns), None)
+    score_candidates = _CLINICAL_INDEL_SCORE_COLUMNS if clinical else (_SCORE_COLUMN,)
+    score_column = next((c for c in score_candidates if c in columns), None)
 
-    missing = [c for c in (_MUTATED_SEQUENCE_COLUMN, score_column) if c not in columns]
+    missing: list[str] = []
+    if mut_seq_col is None:
+        missing.append(_MUTATED_SEQUENCE_COLUMN)
+    if score_column is None:
+        missing.append(
+            score_candidates[0] if len(score_candidates) == 1 else " or ".join(score_candidates)
+        )
     if missing:
         raise ValueError(f"[{name}] CSV missing required column(s) {missing}; found {columns}")
+    assert mut_seq_col is not None and score_column is not None
     if table.num_rows == 0:
         raise ValueError(f"[{name}] indel assay CSV has no rows")
 
-    raw_seqs = table.column(_MUTATED_SEQUENCE_COLUMN).to_pylist()
+    raw_seqs = table.column(mut_seq_col).to_pylist()
     mutated_sequences: list[str] = []
     for row_idx, raw_seq in enumerate(raw_seqs):
         if raw_seq is None:
@@ -817,17 +834,21 @@ def load_indel_variant_assays(
     """Load ProteinGym DMS or clinical indel assay CSVs from a file or directory.
 
     Supports both single CSV files and directories of CSVs, automatically skipping
-    companion reference CSVs (e.g. ``DMS_indels.csv`` / ``reference.csv``) while
-    using their ``DMS_id`` -> ``target_seq`` entries for wild-type lookup.
+    companion reference CSVs (e.g. ``DMS_indels.csv`` / ``clinical_indels.csv`` /
+    ``reference.csv``) while using their ``DMS_id`` -> ``target_seq`` entries for
+    wild-type lookup. Accepts ``mutated_sequence`` or ``protein_sequence_mutated``
+    for variant sequences and, when ``clinical=True``, either ``DMS_bin_score`` or
+    ``DMS_score_bin`` for pathogenicity labels.
 
     Wild-type resolution order per assay:
         1. Explicit ``wildtypes`` mapping entry keyed by assay filename stem.
         2. Constant in-CSV wild-type column (``wildtype``/``target_seq``/``wt_sequence``/
            ``wt_seq``/``protein_sequence``).
-        3. Companion reference CSV (e.g. ``DMS_indels.csv`` or ``reference.csv``).
+        3. Companion reference CSV (e.g. ``DMS_indels.csv``, ``clinical_indels.csv``,
+           or ``reference.csv`` in the same directory or sibling/parent ``reference_files/``).
         4. Companion per-assay ``<assay_name>.fasta`` or shared FASTA in the directory.
         5. Deterministic consensus/longest-length fallback inferred from
-           ``mutated_sequence`` when no explicit wild-type source exists.
+           the mutated sequences when no explicit wild-type source exists.
     """
     if max_assays is not None and max_assays < 0:
         raise ValueError(f"max_assays must be >= 0 when provided, got {max_assays}")
@@ -836,7 +857,7 @@ def load_indel_variant_assays(
     if not resolved.exists():
         raise FileNotFoundError(f"indel variant path not found: {resolved}")
 
-    score_column = _BIN_SCORE_COLUMN if clinical else _SCORE_COLUMN
+    score_columns = _CLINICAL_INDEL_SCORE_COLUMNS if clinical else (_SCORE_COLUMN,)
     ref_wildtypes: dict[str, str] = {}
 
     if resolved.is_file():
@@ -845,7 +866,7 @@ def load_indel_variant_assays(
             if sibling == resolved:
                 continue
             cols = pa_csv.open_csv(str(sibling)).schema.names
-            if _is_reference_csv(sibling, cols, score_column=score_column):
+            if _is_reference_csv(sibling, cols, score_columns=score_columns):
                 ref_wildtypes.update(_read_reference_csv(sibling))
         assay_files = [resolved]
     elif resolved.is_dir():
@@ -853,7 +874,7 @@ def load_indel_variant_assays(
         assay_files = []
         for csv_path in _discover_variant_files(resolved):
             cols = pa_csv.open_csv(str(csv_path)).schema.names
-            if _is_reference_csv(csv_path, cols, score_column=score_column):
+            if _is_reference_csv(csv_path, cols, score_columns=score_columns):
                 ref_wildtypes.update(_read_reference_csv(csv_path))
                 continue
             assay_files.append(csv_path)
@@ -861,7 +882,8 @@ def load_indel_variant_assays(
         raise FileNotFoundError(f"expected a CSV file or directory of CSVs, got {resolved}")
 
     # Also check ProteinGym's standard sibling/parent ``reference_files/`` directory
-    # (e.g. ``ProteinGym/DMS/indels`` -> ``ProteinGym/reference_files/DMS_indels.csv``).
+    # (e.g. ``ProteinGym/DMS/indels`` -> ``ProteinGym/reference_files/DMS_indels.csv``
+    # or ``ProteinGym/clinical/indels`` -> ``ProteinGym/reference_files/clinical_indels.csv``).
     for candidate_dir in (
         search_dir.parent / "reference_files",
         search_dir.parent.parent / "reference_files",
@@ -870,7 +892,7 @@ def load_indel_variant_assays(
             continue
         for ref_csv in _discover_variant_files(candidate_dir):
             cols = pa_csv.open_csv(str(ref_csv)).schema.names
-            if _is_reference_csv(ref_csv, cols, score_column=score_column):
+            if _is_reference_csv(ref_csv, cols, score_columns=score_columns):
                 for key, seq in _read_reference_csv(ref_csv).items():
                     ref_wildtypes.setdefault(key, seq)
 

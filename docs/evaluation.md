@@ -25,7 +25,7 @@ callbacks (`on_eval_end`); there are no eval output files.
 | `antibody_cdr3` | implemented | `{loss,accuracy,perplexity}_{heavy,light,all}` | Per-position masked-LM metrics over antibody CDR3 residues, by chain type. |
 | `proteingym` | implemented | `spearman`, `spearman_single`, `spearman_multi`, `auroc`, `top_k_precision` | ProteinGym DMS variant-effect prediction by per-position log-likelihood ratio (`masked_marginals`, `wt_marginals`, or `ctmc`), with single- and multi-mutant Spearman stratification. |
 | `proteingym_clinical` | implemented | `auroc` | ProteinGym clinical pathogenicity (Pathogenic vs Benign) by per-position log-likelihood ratio (`masked_marginals`, `wt_marginals`, or `ctmc`). |
-| `proteingym_indels` | implemented | `spearman`, `auroc`, `top_k_precision` | ProteinGym DMS or clinical indel variant-effect prediction via bidirectional CTMC rate ratio (`score_variants_ctmc`). |
+| `proteingym_indels` | implemented | `spearman`, `auroc`, `top_k_precision` (+ `pooled_auroc` when `clinical: true`) | ProteinGym DMS or clinical indel variant-effect prediction via bidirectional CTMC rate ratio (`score_variants_ctmc`). |
 | `evo_bridge` | implemented | `loss`, `loss_mode1a`, `loss_mode1b`, `ins_del_ratio`, `rate_calibration_ratio`, `rate_cal_*`, `sub_aa_entropy`, `ins_aa_entropy`, `mode1a_budget_mae`, `ck_*`, `rollout_*` (+ optional `mini_tree_*`) | Held-out Layer 2 pair bridge loss (distance-bin, operation, and Mode 1a/1b breakdowns), calibration/entropy diagnostics, Chapman–Kolmogorov consistency, Mode 1b/1a rollout probes, and opt-in mini-tree evaluation. |
 | `tape`, `proteinglue`, `everest` | stub | | Registered so configs parse; they raise `NotImplementedError` when run. |
 
@@ -167,9 +167,12 @@ constant Spearman input). With no scorable assay the metric is `0.0`.
 `proteingym_indels` (`src/oplm/eval/tasks/proteingym_indels.py`) scores deletion, insertion,
 and compound indel assays via `score_variants_ctmc` (requiring `model.evo_enabled=true`). It
 reports `spearman`, `auroc`, and `top_k_precision` macro-averaged across scorable assays;
-setting `clinical: true` loads clinical indel CSVs and negates the CTMC LLR so higher
-scores predict pathogenicity. Per-task keys are in [config.md](config.md),
-*proteingym_indels*.
+setting `clinical: true` loads clinical indel CSVs (`DMS_score_bin` or `DMS_bin_score`,
+`mutated_sequence` or `protein_sequence_mutated`, resolving missing wild-types from
+`reference_files/clinical_indels.csv`), negates the CTMC LLR so higher scores predict
+pathogenicity, and adds `pooled_auroc` across all scorable variants (capturing single-class
+ClinVar and gnomAD genes alongside two-class genes). Per-task keys are in
+[config.md](config.md), *proteingym_indels*.
 
 ### evo_bridge
 

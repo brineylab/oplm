@@ -50,9 +50,11 @@ class ProteinGymIndelTaskConfig:
 
     Attributes:
         max_assays: Optional cap on the number of assays loaded.
-        clinical: When ``True``, load clinical indel CSVs (``DMS_bin_score`` with
-            ``PATHOGENIC``/``BENIGN`` or ``1``/``0``) and negate CTMC LLR so
-            pathogenic variants score higher.
+        clinical: When ``True``, load clinical indel CSVs (``DMS_score_bin`` or
+            ``DMS_bin_score`` with ``PATHOGENIC``/``BENIGN`` or ``1``/``0``), negate
+            CTMC LLR so pathogenic variants score higher, and add ``pooled_auroc``
+            to the default metrics so single-class genes (e.g. gnomAD benign controls)
+            contribute alongside two-class ClinVar genes.
         t_vep: Probe evolutionary time for :func:`score_variants_ctmc`.
         batch_size: Mutant sequences per forward pass.
         top_k_fraction: Top fraction for ``top_k_precision``. Default ``0.1``.
@@ -107,6 +109,8 @@ class ProteinGymIndelEvalTask(EvalTask["OplmForMaskedLM"]):
     def __init__(self, entry: EvalDatasetEntry, cfg: OplmConfig) -> None:
         super().__init__(entry, cfg)
         self.tcfg = ProteinGymIndelTaskConfig.from_extra(entry.extra)
+        if self.tcfg.clinical and entry.metrics is None and "pooled_auroc" not in self.metrics:
+            self.metrics = [*self.metrics, "pooled_auroc"]
         self._assays: list[IndelVariantAssay] | None = None
         self._tokenizer: OplmTokenizerFast | None = None
 
@@ -148,22 +152,29 @@ class ProteinGymIndelEvalTask(EvalTask["OplmForMaskedLM"]):
             large_assays = []
 
         rank_assays = small_assays[rank::world_size]
-        local_results = [
-            result
+        local_entries = [
+            entry
             for assay in rank_assays
-            if (result := self._score_assay(assay, model, device)) is not None
+            if (entry := self._score_assay(assay, model, device)) is not None
         ]
         for assay in large_assays:
-            result = self._score_large_assay_distributed(assay, model, accelerator)
-            if result is not None and rank == 0:
-                local_results.append(result)
+            entry = self._score_large_assay_distributed(assay, model, accelerator)
+            if entry is not None and rank == 0:
+                local_entries.append(entry)
 
-        all_results = gather_objects(local_results, accelerator)
-        if not all_results:
+        all_entries = gather_objects(local_entries, accelerator)
+        if not all_entries:
             logger.warning("No scorable indel assays in %s", self.path)
             return {m: 0.0 for m in self.metrics}
 
-        return {m: self._mean_metric(all_results, m) for m in self.metrics}
+        all_results = [item[0] for item in all_entries]
+        out: dict[str, float] = {}
+        for m in self.metrics:
+            if m == "pooled_auroc":
+                out[m] = self._pooled_auroc(all_entries)
+            else:
+                out[m] = self._mean_metric(all_results, m)
+        return out
 
     @staticmethod
     def _mean_metric(results: list[dict[str, float]], metric: str) -> float:
@@ -174,12 +185,38 @@ class ProteinGymIndelEvalTask(EvalTask["OplmForMaskedLM"]):
             return 0.0
         return sum(values) / len(values)
 
+    @staticmethod
+    def _pooled_auroc(
+        entries: list[tuple[dict[str, float], list[float] | None, list[float] | None]],
+    ) -> float:
+        """Compute pooled AUROC across all scorable variants with binary labels."""
+        pooled_labels: list[float] = []
+        pooled_scores: list[float] = []
+        for _, labels, scores in entries:
+            if labels is not None and scores is not None:
+                pooled_labels.extend(labels)
+                pooled_scores.extend(scores)
+        if not pooled_labels:
+            logger.warning("Indel metric 'pooled_auroc' had no scorable binary labels")
+            return 0.0
+        try:
+            val = float(
+                roc_auc_score(
+                    np.asarray(pooled_labels, dtype=np.float64),
+                    np.asarray(pooled_scores, dtype=np.float64),
+                )
+            )
+        except ValueError as err:
+            logger.warning("Indel metric 'pooled_auroc' undefined: %s", err)
+            return 0.0
+        return val if math.isfinite(val) else 0.0
+
     def _score_assay(
         self,
         assay: IndelVariantAssay,
         model: OplmForMaskedLM,
         device: torch.device,
-    ) -> dict[str, float] | None:
+    ) -> tuple[dict[str, float], list[float] | None, list[float] | None] | None:
         """Compute requested metrics for one indel assay, or ``None`` if unscorable."""
         assert self._tokenizer is not None
 
@@ -209,14 +246,14 @@ class ProteinGymIndelEvalTask(EvalTask["OplmForMaskedLM"]):
             logger.warning("[%s] skipping: %s", assay.name, err)
             return None
 
-        return self._metrics_from_llr(assay, llr)
+        return self._payload_from_llr(assay, llr)
 
     def _score_large_assay_distributed(
         self,
         assay: IndelVariantAssay,
         model: OplmForMaskedLM,
         accelerator: Accelerator,
-    ) -> dict[str, float] | None:
+    ) -> tuple[dict[str, float], list[float] | None, list[float] | None] | None:
         """Shard a large assay's mutants across ranks and compute exact assay metrics."""
         assert self._tokenizer is not None
         max_pos = resolved_max_position_embeddings(self.cfg.model.max_position_embeddings, model)
@@ -259,7 +296,28 @@ class ProteinGymIndelEvalTask(EvalTask["OplmForMaskedLM"]):
         for src_rank, _, arr in gathered:
             assert arr is not None
             full_llr[src_rank::world_size] = arr
-        return self._metrics_from_llr(assay, full_llr)
+        return self._payload_from_llr(assay, full_llr)
+
+    def _payload_from_llr(
+        self, assay: IndelVariantAssay, llr: np.ndarray
+    ) -> tuple[dict[str, float], list[float] | None, list[float] | None]:
+        """Bundle per-assay metrics and optional pooled binary labels/scores."""
+        metrics = self._metrics_from_llr(assay, llr)
+        if "pooled_auroc" not in self.metrics:
+            return (metrics, None, None)
+        auroc_labels = (
+            assay.bin_labels
+            if assay.bin_labels is not None
+            else (assay.labels if self.tcfg.clinical else None)
+        )
+        if auroc_labels is None:
+            return (metrics, None, None)
+        scores = -llr if self.tcfg.clinical else llr
+        return (
+            metrics,
+            np.asarray(auroc_labels, dtype=np.float64).tolist(),
+            np.asarray(scores, dtype=np.float64).tolist(),
+        )
 
     def _metrics_from_llr(self, assay: IndelVariantAssay, llr: np.ndarray) -> dict[str, float]:
         """Compute requested Spearman / top-k / AUROC metrics from CTMC LLR scores."""

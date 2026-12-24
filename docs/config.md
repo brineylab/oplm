@@ -506,12 +506,13 @@ clinical-substitution CSVs (`protein_sequence`, `mutant`, `DMS_bin_score`).
 ### proteingym_indels
 
 Zero-shot DMS or clinical indel variant-effect prediction via bidirectional CTMC
-VEP (`spearman`, `auroc`, `top_k_precision`). Requires `model.evo_enabled=true`.
+VEP (`spearman`, `auroc`, `top_k_precision`, plus `pooled_auroc` when `clinical=true`).
+Requires `model.evo_enabled=true`.
 
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `max_assays` | `int \| null` | `null` | Optional cap on assays (CSV files) loaded (`≥ 0` when set). |
-| `clinical` | `bool` | `false` | Load clinical indel CSVs (`DMS_bin_score`) and negate CTMC LLR so pathogenic variants score higher. |
+| `clinical` | `bool` | `false` | Load clinical indel CSVs (`DMS_score_bin` or `DMS_bin_score`; `mutated_sequence` or `protein_sequence_mutated`), negate CTMC LLR so pathogenic variants score higher, and add `pooled_auroc` to the default metrics. |
 | `t_vep` | `float` | `0.05` | Probe evolutionary time passed to `score_variants_ctmc`; finite and `> 0`. |
 | `batch_size` | `int` | `32` | Mutant sequences per forward pass; in `[1, 1024]`. |
 | `top_k_fraction` | `float` | `0.1` | Top fraction for `top_k_precision`; in `(0, 1]`. |
