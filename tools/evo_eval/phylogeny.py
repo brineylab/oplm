@@ -1242,13 +1242,18 @@ def _score_distance_matrix(
         spearman = None
     pearson = _pearson_corr(true_vec, pred_vec)
 
-    pred_tree = neighbor_joining(pred_dist, leaf_names)
-    nrf = normalized_rf_distance(true_tree, pred_tree)
+    if len(leaf_names) < 4:
+        nrf: float | None = None
+        split_recovery: float | None = None
+    else:
+        pred_tree = neighbor_joining(pred_dist, leaf_names)
+        nrf = normalized_rf_distance(true_tree, pred_tree)
+        split_recovery = float(1.0 - nrf)
     return {
         "patristic_spearman": spearman,
         "patristic_pearson": pearson,
         "normalized_rf": nrf,
-        "split_recovery": float(1.0 - nrf),
+        "split_recovery": split_recovery,
     }
 
 
