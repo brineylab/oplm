@@ -226,3 +226,32 @@ def test_evo_diagnostics_callback_end_to_end_with_trainer(
     trainer_off.accelerator.log = lambda values, **_kw: logged_off.append(dict(values))  # type: ignore[method-assign]
     trainer_off.train()
     assert not any(any(k.startswith("evo_diag/") for k in m) for m in logged_off)
+
+
+def test_adamw_decay_target_step_hooks_fire_once_on_unshifted_weights() -> None:
+    """Plain torch.optim.AdamW must not make oplm AdamW fire hooks on shifted weights."""
+    import torch
+
+    from oplm.training.optim import AdamW
+
+    # Simulate AuxContactManager (or any other component) instantiating plain torch.optim.AdamW,
+    # which patches torch.optim.AdamW.step in-place with PyTorch's profile_hook_step wrapper.
+    aux_param = torch.nn.Parameter(torch.ones(2))
+    _ = torch.optim.AdamW([aux_param], lr=1e-3)
+
+    norm_gain = torch.nn.Parameter(torch.ones(4))
+    norm_gain.grad = torch.zeros(4)
+    opt = AdamW([{"params": [norm_gain], "weight_decay": 0.1, "decay_target": 1.0}], lr=1e-3)
+
+    pre_seen: list[list[float]] = []
+    post_seen: list[list[float]] = []
+    opt.register_step_pre_hook(lambda *_args: pre_seen.append(norm_gain.detach().tolist()))
+    opt.register_step_post_hook(lambda *_args: post_seen.append(norm_gain.detach().tolist()))
+
+    opt.step()
+
+    assert len(pre_seen) == 1
+    assert len(post_seen) == 1
+    assert pre_seen[0] == pytest.approx([1.0, 1.0, 1.0, 1.0])
+    assert post_seen[0] == pytest.approx([1.0, 1.0, 1.0, 1.0])
+    assert norm_gain.detach().tolist() == pytest.approx([1.0, 1.0, 1.0, 1.0])

@@ -280,9 +280,18 @@ class AdamW(torch.optim.AdamW):
         ]
         for params, target in shifted:
             torch._foreach_sub_(params, target)
-        super().step()
-        for params, target in shifted:
-            torch._foreach_add_(params, target)
+        # Peel PyTorch's in-place profile_hook_step wrapper on the base class when a plain
+        # torch.optim.AdamW (e.g. AuxContactManager) has also been instantiated in the process;
+        # otherwise super().step() fires step_pre_hooks/step_post_hooks a second time while
+        # shifted parameters are still offset by -decay_target.
+        base_step: Callable[..., object] = torch.optim.AdamW.step
+        while getattr(base_step, "hooked", False) and hasattr(base_step, "__wrapped__"):
+            base_step = cast("Callable[..., object]", base_step.__wrapped__)
+        try:
+            base_step(self)
+        finally:
+            for params, target in shifted:
+                torch._foreach_add_(params, target)
         return None
 
 
