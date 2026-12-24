@@ -1,7 +1,9 @@
 # Pair-width 256 fold head training config (docs/FOLD.md). Point data.train and
-# data.eval.valid.path at self-contained Parquet shard directories in STRUCTURE_SCHEMA.
+# data.eval.valid.path at self-contained Parquet shard directories in STRUCTURE_SCHEMA v2
+# (32-column pre-tokenized all-atom schema; oplm.fold.data.complex).
 # Launch on Slurm via `oplm slurm generate --config configs/fold/proof-w256.yaml --name fold-proof-w256 --out <dir>`
 # (runs `python -m oplm.train`, which auto-selects FoldTask when `fold:` is set).
+# AdamW and μP-reset defaults are layered automatically from src/oplm/configs/fold/base.yaml.
 fold:
   lm: esmc:esmc_600m          # 36 blocks, width 1152 -> 37 hidden states (inferred at load)
   lm_max_chain_length: 1024
@@ -23,20 +25,16 @@ fold:
   loss_confidence: 1.0e-4
   loss_pae: 1.0
 train:
-  optimizer: adamw            # μP/Muon are the MLM defaults; the head trains with plain AdamW
-  adamw_lr_mult: 1.0
-  weight_decay_to_init: 0.0
-  embedding_weight_decay: 0.0
-  lr: 1.0e-3
+  # AdamW / μP-reset defaults (optimizer, adam_eps, adam_beta2, adamw_lr_mult,
+  # weight_decay_to_init, embedding_weight_decay, muon_adjust_lr_fn,
+  # mup_depth_lr_exponent, lr, warmup_steps, ema_decay) come from src/oplm/configs/fold/base.yaml.
   min_lr: 0.0
-  warmup_steps: 1000
   scheduler: warmup_linear
   weight_decay: 0.01
   max_grad_norm: 1.0
   batch_size: 4               # per device
   gradient_accumulation_steps: 1    # 32 devices x 4 x 1 = 128 (spec §6.3); 67.7 GiB peak, ~4.3 s/step
   max_steps: 50000
-  ema_decay: 0.999
   mixed_precision: bf16
   seed: 0
   save_every: 2000

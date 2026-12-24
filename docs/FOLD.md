@@ -2,39 +2,43 @@
 
 Architecture contract for the folding head, in the role [`architecture.md`](architecture.md)
 plays for the language model. The design records live in
-[`docs/superpowers/specs/2026-10-07-structure-prediction-head-design.md`](superpowers/specs/2026-10-07-structure-prediction-head-design.md)
-and [`docs/superpowers/specs/2026-12-05-fold-overhaul-design.md`](superpowers/specs/2026-12-05-fold-overhaul-design.md);
+[`docs/superpowers/specs/2026-10-07-structure-prediction-head-design.md`](superpowers/specs/2026-10-07-structure-prediction-head-design.md),
+[`docs/superpowers/specs/2026-12-05-fold-overhaul-design.md`](superpowers/specs/2026-12-05-fold-overhaul-design.md),
+and [`docs/superpowers/specs/2026-12-23-fold-v1-all-atom-modular-design.md`](superpowers/specs/2026-12-23-fold-v1-all-atom-modular-design.md);
 this document describes `main` today.
 
 ## Package layout
 
 ```
 src/oplm/fold/
-├── configuration_fold.py   # FoldConfig (model widths, blocks, inference/chunking knobs)
-├── modeling_fold.py        # OplmFoldPreTrainedModel, OplmForFolding, frozen-LM ownership
-├── lm_shim.py              # per-layer LN + proj, softmax layer mix, LM -> pair
+├── configuration_fold.py   # FoldConfig (modular widths, blocks, recurrence, EDR, confidence, chunking)
+├── modeling_fold.py        # OplmFoldPreTrainedModel, OplmForFolding, optional frozen-LM ownership
+├── lm_shim.py              # per-layer norm + proj, configurable layer mix, all-atom protein masking
 ├── esmc.py                 # temporary frozen ESM-C stand-in (FrozenEsmC, load_esmc; extra oplm[esmc])
-├── pair.py                 # block-local pair features (relative positions, outer product/diff)
-├── trimul.py               # staged triangle multiplication + cuEquivariance dispatch
-├── trunk.py                # pair update block, pair stack, contractive recurrence, map_rows
-├── atoms.py                # atom encoder/decoder, 3D RoPE, inputs embedder
+├── pair.py                 # block-local pair features (relative positions, outer ops, sparse token_bonds)
+├── ffn.py                  # norm, FFN (SwiGLU/GeGLU/relu2), Transition, dropout, map_rows factories
+├── trimul.py               # asymmetric triangle multiplication + cuEquivariance dispatch
+├── triattn.py              # starting/ending triangle attention + cuEquivariance dispatch
+├── trunk.py                # PairOnlyBlock, PairformerBlock, PairStack, contractive/residual/none recurrence
+├── atoms.py                # decoupled atom encoder/decoder, 3D RoPE, inputs embedder
 ├── attention.py            # pair-biased / sliding-window attention: FlexAttention + dense oracle
-├── diffusion.py            # DiT, EDM schedule, Karras sampler
-├── confidence.py           # confidence + distogram heads, pTM/ipTM
+├── diffusion.py            # DiT, EDR recycling wrapper, EDM schedule, Karras sampler
+├── confidence.py           # pair-only/pairformer confidence + distogram heads, pTM/ipTM
 ├── losses.py               # diffusion MSE, smooth lDDT, distogram and confidence losses (fp32)
-├── training.py             # FoldTask, build_fold_config, require_fold
+├── training.py             # FoldTask, build_fold_config, additive load_initial_head, require_fold
 ├── predict.py              # fold(), mmCIF writer, expandable-segments helper
 ├── cli.py                  # oplm fold predict | eval | compare
 ├── data/
-│   ├── ccd.py              # standard residue vocabulary + packaged CCD reference conformers
-│   ├── complex.py          # STRUCTURE_SCHEMA (9-col Parquet), ChainInfo, MolecularComplex
+│   ├── vocab.py            # 33-class all-atom token vocabulary, MolType, atom-name encoding
+│   ├── ccd.py              # packaged reference conformer templates + vocab re-exports
+│   ├── complex.py          # STRUCTURE_SCHEMA v2 (32-col Parquet), ChainInfo, MolecularComplex
 │   ├── crop.py             # contiguous / spatial single-chain crops
-│   ├── featurize.py        # ChainSpec or MolecularComplex -> FoldFeatures (+ FoldTargets)
-│   ├── collate.py          # FoldBatch under the atom budget
-│   └── dataset.py          # StructureDataset (ShardedProteinDataset subclass on Parquet shards)
+│   ├── featurize.py        # ChainSpec (predict) or vectorized MolecularComplex -> FoldFeatures (+ FoldTargets)
+│   ├── collate.py          # FoldBatch with token padding multiple & coarse atom bucketing
+│   └── dataset.py          # zero-scan footer-only StructureDataset on Parquet shards
 └── eval/
     ├── metrics.py          # TM-score and lDDT with explicit correspondence and masking
-    ├── targets.py          # held-out target loader directly from STRUCTURE_SCHEMA Parquet shards
+    ├── targets.py          # row-group streaming monomer target loader from STRUCTURE_SCHEMA v2
     ├── monomer.py          # fold and score one chain; score tables, summaries, comparison
     └── tasks.py            # fold_monomer eval task (in-training scoring; EMA when enabled)
 tests/fold/                 # mirrors src/oplm/fold/; tests/fixtures/fold/structures.parquet
@@ -49,9 +53,13 @@ text.
 
 ## Triangle multiplication
 
-Parameters match ESMFold2's `TriangleMultiplicativeBlock`: `norm_start`, `norm_mix` (LayerNorm,
-eps `1e-5`), `proj_bundle` (`D -> 4D`, rows `[0:2D]` signal / `[2D:4D]` gate logits), `proj_emit`,
-`proj_gate` (no biases). The staged reference forward has three stages:
+`TriangleMultiplication` (`trimul.py`) decouples the persistent pair residual width (`pair_width`,
+$c_z$) from the inner contraction width (`trimul_hidden_width`, $c_h$, defaulting to `pair_width`).
+Parameters are `norm_start`, `norm_mix` (LayerNorm or RMSNorm per `norm_type`, eps `1e-5`), separate
+`proj_in_signal` (`cz -> 2*ch`) and `proj_in_gate` (`cz -> 2*ch`) linears (no biases;
+`proj_in_gate` and `proj_gate` are tagged `_is_sigmoid_gate = True` so Muon keeps sigmoid gates on
+AdamW), `proj_emit` (`ch -> cz`), and `proj_gate` (`cz -> cz`). The staged reference forward has
+three stages:
 
 1. `trimul_pre` (pointwise): fp32-internal LayerNorm, signal and gate projections, sigmoid gate,
    pair mask → `left`, `right`, `zn`.
@@ -69,8 +77,8 @@ Dispatch (`resolve_trimul_path`) is explicit, per call, from device/dtype/width/
 
 | Path | When | Backward |
 | --- | --- | --- |
-| `reference` | CPU, no cuEquivariance, width not a multiple of 32, or `backend="reference"` | autograd through the staged reference |
-| `fused_autograd` | CUDA + cuEquivariance with `backend="auto"` | cuEquivariance library backward |
+| `reference` | CPU, no cuEquivariance, `norm_type != "layernorm"`, either `pair_width` or `trimul_hidden_width` not a multiple of 32, unsupported dtype, or `backend="reference"` | autograd through the staged reference |
+| `fused_autograd` | CUDA + cuEquivariance with `backend="auto"`, `norm_type == "layernorm"`, supported dtype (`fp32`/`bf16`/`fp16`), and both widths multiples of 32 | cuEquivariance library backward |
 
 `TriangleMultiplication.backend` accepts `"auto"` (default) or `"reference"`. On one B200 with
 cuEquivariance 0.12.0+ and bf16 (pinned benchmark report at
@@ -89,6 +97,11 @@ error against the fp32 reference than the bf16 reference (`1.10e-2` vs `1.73e-2`
 - `sliding_window_attention(q, k, v, valid, half_window)`: window measured in rank among *valid*
   atoms (`rank = cumsum(valid) - 1`), self always visible, invalid outputs zeroed — matching
   ESMFold2's reference-space semantics.
+- `TriangleAttention` (`triattn.py`): starting-node (row) and ending-node (column) triangular
+  self-attention (`tri_attn_heads`, `tri_attn_head_dim`), dispatching to
+  `cuequivariance_torch.triangle_attention` on CUDA when `backend="auto"`, dtype is in
+  `{fp32, bf16, fp16}`, `head_dim <= 128`, and `head_dim % 8 == 0`, with an fp32-softmax dense
+  reference fallback.
 
 `backend="auto"` selects compiled FlexAttention with block masks on CUDA and the dense oracle on
 CPU (FlexAttention has no CPU backward). Q/K/V dtypes are never changed by these functions.
@@ -98,29 +111,70 @@ new `(B, N, dtype)` compiles once (~1 s on a B200). A dynamic-shape graph runs 2
 and 2.5–5× slower forward+backward on token and atom shapes from 384 to 32768. Past dynamo's
 recompile limit (`ensure_flex_recompile_limit`: 64), FlexAttention would silently run eagerly and
 materialize the full score matrix, so `_flex` raises on limit hit, resets dynamo, and recompiles
-afresh (#107). Tokens pad to multiples of 128 on CUDA and callers pass precomputed `BlockMask`s.
+afresh (#107). `fold.pad_tokens_to_multiple` (default `128` on CUDA, `1` on CPU) and coarse atom
+bucketing (`fold.atom_bucket_multiple`, default `512`) keep shape counts well inside the 64-entry
+cache; callers pass precomputed `BlockMask`s.
 
 ## Model and prediction
 
-`FoldConfig` (`configuration_fold.py`) holds the head widths, block counts, diffusion/sampler
-schedule, `max_atoms_per_token = 14` (protein heavy atoms), `single_inputs_width = 417`
-(`inputs_token_width + num_res_types`, single-channel token features without duplicate slots or
-bond features), and `inference_chunk_size` (default `128`). `OplmForFolding` (`modeling_fold.py`,
-`base_model_prefix = "oplm_fold"`) owns the folding trunk (`parcae`), LM shim (`language_model`),
-inputs embedder (`input_embedder`), diffusion structure head (`structure_head`), distogram head,
-and confidence head (`confidence_head`).
+`FoldConfig` (`configuration_fold.py`) is the single flat, typed configuration class for all head
+widths, block counts, modularity toggles, diffusion/sampler schedules, `max_atoms_per_token = 24`
+(all-atom capacity covering protein heavy atoms up to 14 and standard nucleotides up to 23),
+`inputs_token_width` (defaults to `token_width // 2`, giving `single_inputs_width =
+inputs_token_width + num_res_types`, `417` by default), and `inference_chunk_size` (default `128`).
+`OplmForFolding` (`modeling_fold.py`, `base_model_prefix = "oplm_fold"`) owns the inputs embedder
+(`input_embedder`), optional LM shim (`language_model`) and `lm_encoder`, folding trunk
+(`folding_trunk`), recurrence module (`parcae`), distogram head, diffusion structure head
+(`structure_head`), and optional confidence head (`confidence_head`).
 
-- **Frozen LM ownership.** The frozen language model lives outside the module parameter tree via
-  `attach_lm` / `lm_name_or_path` so it never appears in trainable parameters, optimizer state, or
-  EMA copies (`__deepcopy__` shares the frozen LM reference). `from_pretrained` and
-  `oplm fold predict` cast the loaded LM to bf16 on CUDA; an explicitly attached LM keeps the
-  caller's dtype.
+- **Modular architecture axes (`ffn.py`, `trunk.py`, `triattn.py`, `atoms.py`).**
+  - *Trunk blocks:* `trunk_block_type` selects `"pair_only"` (default: `tri_mul_out -> tri_mul_in
+    -> pair_transition`) or `"pairformer"` (adds `tri_attn_start -> tri_attn_end` and a single track
+    with `single_width`, `single_heads`, and pair-biased gated single attention). `lm_encoder` and
+    `coda_blocks` always remain `pair_only`. Under `"pairformer"`, `DiffusionConditioning`
+    conditions on `concat[s_trunk, s_inputs]`.
+  - *Norms, dropout, and FFNs:* `norm_type` (`"layernorm"` or `"rmsnorm"`, fp32 internals),
+    `dropout_mode` (`"row_shared"`, `"line"`, or `"none"`), and `pair_ffn_type`, `single_ffn_type`,
+    `diffusion_ffn_type` (`"swiglu"`, `"geglu"`, or `"relu2"`).
+  - *Recurrence:* `make_recurrence` selects `recurrence_type`: `"contractive"` (default, learned
+    per-channel decay and input matrix with `coda_blocks`), `"residual"` (zero-initialized
+    `z_recycle_proj(norm(z_prev))`), or `"none"` (single pass). Under `"pairformer"`, the single
+    track recycles via a zero-initialized residual projection (`s_recycle_norm` / `s_recycle_proj`).
+    Training loop counts follow `recurrence_distribution` (`"poisson"` or `"uniform"`).
+  - *Decoupled atom encoders:* `input_atom_width` and `input_atom_heads` (defaulting to
+    `atom_width` and `atom_encoder_heads`) are independent of `diffusion_atom_width` and
+    `diffusion_atom_heads` (defaulting to `atom_width` and `4`); `atom_ffn_hidden_size` overrides
+    the atom FFN hidden width explicitly; `atom_attn_dtype` selects `"bf16"` (default) or `"fp32"`
+    for Q/K/V and 3D RoPE tables.
+  - *Sparse `token_bonds`:* `FoldFeatures` stores sparse `token_bonds_src/dst/mask` rather than a
+    dense `(B, L, L)` tensor; `token_bond_rows` (`pair.py`) scatters active bonds per row slice
+    inside `InputsEmbedder` (zero held pair memory, block-local for Fold-CP).
+  - *Early Diffusion Recycling (EDR):* `edr_enabled` (`false` by default) adds bias-free `edr_norm`
+    and zero-initialized `edr_proj` on `StructureHead` to iterate `token_transformer` on high-noise
+    draws (`σ >= edr_sigma_threshold`, default `16.0`): `edr_train_max_passes` (`10`) during
+    training (earlier passes under `torch.no_grad()`, gradient only through the final pass) and
+    `edr_eval_passes` (`2`) at inference. `AtomEncoder` and `AtomDecoder` still run once.
+  - *Confidence head:* `confidence_enabled` (`true` by default) instantiates `ConfidenceHead`;
+    `confidence_block_type` selects `"pair_only"` (default, `RowAttentionPooling`) or `"pairformer"`
+    (reading `plddt_weight`/`resolved_weight` directly from the confidence single track);
+    `confidence_single_residual` (`true` by default) uses `scored = folding_trunk(...)` instead of
+    ESMFold2's `pair + delta` double residual (`false`).
+- **Optional frozen LM & all-atom masking (`lm_shim.py`).** Setting `fold.lm: null` sets
+  `use_lm = false`, omitting `LanguageModelShim` and `lm_encoder` completely for LM-free baselines.
+  When `use_lm = true`, the frozen LM lives outside the module parameter tree via `attach_lm` /
+  `lm_name_or_path` so it never appears in trainable parameters, optimizer state, or EMA copies
+  (`__deepcopy__` shares the frozen LM reference). `from_pretrained` and `oplm fold predict` cast
+  the loaded LM to bf16 on CUDA; an explicitly attached LM keeps the caller's dtype. `lm_mix_type`
+  selects `"static_softmax"` (default), `"input_gated"`, or `"last_layer"`.
+  `frozen_lm_hidden_states` skips the LM forward and returns zeros on zero-protein batches, and
+  strictly zeroes gathered states outside `token_mask & (mol_type == MolType.PROTEIN) &
+  (lm_positions > 0)`.
 - **Temporary ESM-C stand-in (`esmc.py`).** `fold.lm: esmc:esmc_600m` (via optional extra
   `oplm[esmc]`, Python ≥ 3.12) wraps `biohub/ESMC-*` as `FrozenEsmC` so pilot training runs can
   exercise the fold head before a production OPLM checkpoint is ready. Once an OPLM base checkpoint
   replaces ESM-C, `esmc.py` and the `esmc` extra can be removed.
-- **Prediction & mmCIF output.** `featurize()` builds `FoldFeatures` from `ChainSpec` sequences
-  (one LM row per chain with BOS/EOS; atoms padded to 32; tokens padded to 128 on CUDA).
+- **Prediction & mmCIF output.** `featurize()` builds protein `FoldFeatures` from `ChainSpec`
+  sequences (one LM row per chain with BOS/EOS; atoms padded to 32; tokens padded to 128 on CUDA).
   `fold()` runs eval-mode inference with deterministic `torch.Generator` seeding and
   `return_pair_logits=False` (skipping `distogram_logits`, dropping final `pair` after the
   confidence input embedder, and releasing `pae_logits`/`pde_logits` as soon as `pae`, `pde`,
@@ -144,77 +198,115 @@ Dataset curation, homology clustering, filtering, and split assignment happen up
 `oplm`; each training or evaluation split is simply a directory of Parquet shards (or a single
 `.parquet` file) conforming to `STRUCTURE_SCHEMA`.
 
-### `STRUCTURE_SCHEMA` (`oplm.fold.data.complex`)
+### `STRUCTURE_SCHEMA` v2 (`oplm.fold.data.complex`)
 
-One row per protein entry (single-chain or multi-chain complex), with contiguous per-token atoms
-in the packaged CCD template order (`oplm.fold.data.ccd`):
+One row per biomolecular complex (monomer or multimer), stored pre-tokenized in a 32-column Arrow
+schema with zero sequence-to-atom derivation on read. Token vocabulary (`0..32`, AF3/Boltz order:
+standard AA + `UNK`, RNA `A/G/C/U` + `UNK_RNA`, DNA `DA/DG/DC/DT` + `UNK_DNA`), `MolType`
+(`0=PROTEIN`, `1=DNA`, `2=RNA`, `3=LIGAND`), `encode_atom_name`, and `SYMMETRIC_SWAP_PAIRS` live in
+`oplm.fold.data.vocab`:
 
 | Column | Arrow type | Contents |
 | --- | --- | --- |
-| `id` | `string` | Entry identifier (e.g. PDB ID or distillation structure ID) |
-| `is_distillation` | `bool` | `True` for predicted/distillation structures (AFDB/ESMFold), `False` for experimental structures |
+| `id` | `string` | Unique complex/entry identifier |
+| `is_distillation` | `bool` | `True` for predicted/teacher structures, `False` for experimental |
 | `chain_ids` | `list<string>` | Label chain IDs, length `C` |
-| `entity_ids` | `list<int32>` | Entity index per chain, length `C` |
-| `sym_ids` | `list<int32>` | Symmetry copy index within entity, length `C` |
-| `sequences` | `list<string>` | Full 1-letter residue sequence per chain (`X` for non-standard/unknown), length `C` |
-| `atom_coords` | `list<float32>` | Flat `3 * N_atoms` XYZ coordinates in Å, matching `sequences` expanded via `ccd.py` |
-| `atom_resolved` | `list<bool>` | Per-atom resolved mask, length `N_atoms` |
-| `atom_plddt` | `list<float32>` | Nullable per-atom pLDDT in `[0, 1]` (`None`/absent defaults to `1.0` where `atom_resolved` and `0.0` otherwise), length `N_atoms` |
+| `chain_mol_types` | `list<int8>` | Dominant `MolType` per chain, length `C` |
+| `protein_sequences` | `list<string>` | Full 1-letter protein sequence per chain (`""` for non-protein chains), length `C` |
+| `token_res_type` | `list<int8>` | Token vocab ID `0..32`, length `L` |
+| `token_mol_type` | `list<int8>` | `MolType` per token (`0..3`), length `L` |
+| `token_asym_id` | `list<int32>` | Chain index `0..C-1` per token, length `L` |
+| `token_entity_id` | `list<int32>` | Entity index per token (shared by homo-oligomer copies / identical ligands), length `L` |
+| `token_sym_id` | `list<int32>` | Copy index `0..k-1` within entity, length `L` |
+| `token_residue_index` | `list<int32>` | 0-based residue/component index within chain, length `L` |
+| `token_center_atom` | `list<int32>` | Flat atom index of token center (`CA` protein, `C1'` NA, self for atom-token), length `L` |
+| `token_rep_atom` | `list<int32>` | Flat atom index of distogram/PDE rep atom (`CB`/`CA` protein, `C4`/`C2` NA, self for atom-token), length `L` |
+| `token_atom_start` | `list<int32>` | Start offset into atom arrays, length `L` |
+| `token_atom_count` | `list<int32>` | Number of atoms in token, length `L` |
+| `token_frame_atoms` | `list<int32>` | Flat `3 * L` atom indices `(a, b, c)` defining each token's PAE frame |
+| `token_frame_valid` | `list<bool>` | Whether token `i` has a valid 3-atom frame, length `L` |
+| `token_lm_pos` | `list<int32>` | 1-based position inside `protein_sequences[asym_id]` (`<cls>` is 0); `-1` for non-protein tokens, length `L` |
+| `atom_coords` | `list<float32>` | Flat `3 * A` ground-truth XYZ coordinates in Å (`0.0` where unresolved) |
+| `atom_resolved` | `list<bool>` | Experimental/resolved mask, length `A` |
+| `atom_plddt` | `list<float32>` | Nullable per-atom teacher confidence in `[0, 1]` (defaults to `1.0` where resolved if null), length `A` |
+| `atom_element` | `list<uint8>` | Atomic number `1..127`, length `A` |
+| `atom_charge` | `list<int8>` | Formal charge, length `A` |
+| `atom_name_chars` | `list<uint8>` | Flat `4 * A` pre-encoded `ord(c) - 32` atom-name bytes |
+| `atom_ref_pos` | `list<float32>` | Flat `3 * A` pre-centered reference conformer coordinates |
+| `atom_ref_space_uid` | `list<int32>` | Reference conformer group ID per atom, length `A` |
+| `token_bonds_src` | `list<int32>` | Inter-token covalent bond source token indices, length `E_tok` |
+| `token_bonds_dst` | `list<int32>` | Inter-token covalent bond destination token indices, length `E_tok` |
+| `atom_bonds_src` | `list<int32>` | Supervised covalent bond source atom indices, length `E_atom` |
+| `atom_bonds_dst` | `list<int32>` | Supervised covalent bond destination atom indices, length `E_atom` |
+| `sym_atom_groups` | `list<int32>` | Nullable flat CSR-packed per-component atom automorphism permutations |
+| `sym_group_offsets` | `list<int32>` | Nullable flat `int32` triplets `(start, n_atoms, n_perms)` indexing `sym_atom_groups` |
 
-`MolecularComplex` holds the flat atom arrays (`atom_coords`, `atom_resolved`, `atom_plddt`,
-`atom_to_token`), token arrays (`token_res_type`, `token_asym_id`, `token_entity_id`,
-`token_sym_id`, `token_residue_index`, `token_atom_start`, `token_atom_count`,
-`token_center_atom`, `token_rep_atom`), `chains: list[ChainInfo]`, and `is_distillation: bool`. Helpers
-`from_chains_and_atoms`, `complex_to_row`, `rows_to_table`, and `row_to_complex` construct and
-round-trip Parquet rows; `atom_names()` reconstructs canonical template atom names on demand from
-`token_res_type` and `ccd.py`.
+`MolecularComplex` mirrors these flat arrays plus `chains: list[ChainInfo]` (`chain_id`,
+`mol_type`, `protein_sequence`) and `is_distillation: bool`. Helpers `protein_complex_from_sequences`,
+`complex_to_row`, `rows_to_table`, `row_to_complex`, and `table_row_to_complex` build and
+round-trip Parquet rows; `atom_names()` decodes `atom_name_chars` back to strings.
 
 ### Runtime (`StructureDataset`, cropping, featurization, collation)
 
 `StructureDataset(path, crop_size=384, contiguous_prob=0.5, max_chain_length=1024, ...)`
 subclasses `ShardedProteinDataset`: rank/worker striping, per-epoch shuffling, `InterleavedDataset`
 source mixing, and the data-exact resume contract (`set_resume_skip`, `_iter_pass`) are inherited.
-At initialization it scans only the lightweight `["sequences", "atom_resolved"]` columns to count
-eligible rows per Parquet row group (no separate `index.parquet` required).
+`__init__` reads Parquet footers only (zero row-group reads or column scans), scaling instantly to
+large shard collections.
 
-At iteration time, a generator seeded from `(seed, epoch, shard, row)` picks one eligible chain
-uniformly (length ≤ `max_chain_length` and ≥ `min_resolved_residues`, default `4`, residues with
-at least one resolved atom), crops it with `crop_chain`
-(contiguous window with probability `contiguous_prob`, otherwise spatial crop around a resolved
-center with unresolved tokens filling last), and calls `featurize_complex` with the full chain as
-the LM row (`lm_positions = residue_index + 1`) and fresh per-token random rotations of the
-centered reference conformers.
+`_read_unit` reads one Parquet row group via `pq.ParquetFile(...).read_row_group(rg_idx)` and
+converts rows via `table_row_to_complex` (Arrow/NumPy buffer slicing, no Python row-dict loops). A
+generator seeded from `(seed, epoch, shard, row)` selects one chain (multi-chain cropping follows in
+milestone 2), crops it with `crop_chain` (contiguous window with probability `contiguous_prob`,
+otherwise spatial crop around a resolved center with unresolved tokens filling last), and calls
+`featurize_complex`. `featurize_complex` slices flat NumPy buffers directly (no Python atom-by-atom
+loop or `ReferenceConformers` lookup), applies one random $SO(3)$ rotation per unique
+`atom_ref_space_uid` so multi-token conformers rotate rigidly, and builds LM rows only for chains
+with non-empty `protein_sequence` (yielding shape `(0, 0)` when none exist). When a protein chain
+exceeds `max_chain_length`, `_build_lm_features` slices a centered window of length
+`max_chain_length` and remaps `token_lm_pos` into it rather than dropping the entry.
 
-Rows yield `{"id": "<entry>_<chain>", "example": FoldExample(features, targets)}`.
-`collate_rows(rows, crop_size=...)` pads tokens to `crop_size` and atoms to
-`atoms_per_token_budget × crop_size` (default `14` for protein heavy atoms, rounded up to 32),
-stacks LM rows with offset `lm_rows`, and rejects over-budget examples rather than truncating.
-`FoldTargets` carries `coords`, `resolved`, `plddt`, 1D `is_distillation` `(B,)`, and
-`frame_atom_idx` (N/CA/C indices for frame-based losses).
+Rows yield `{"id": "<entry>_<chain ids>", "example": FoldExample(features, targets)}`.
+`collate_rows(rows, crop_size=..., atoms_per_token_budget=24, atom_pad_multiple=32,
+atom_bucket_multiple=512, pad_tokens_to_multiple=1)` pads tokens to
+`ceil(crop_size / pad_tokens_to_multiple) * pad_tokens_to_multiple` (`FoldTask` resolves
+`fold.pad_tokens_to_multiple=null` to `128` on CUDA and `1` on CPU). Atoms pad to the batch's max
+atom count rounded up to `atom_bucket_multiple` (capped at `atoms_per_token_budget × crop_size`
+rounded up to `atom_pad_multiple`, default `24 × crop_size` rounded to `32`); setting
+`atom_bucket_multiple=None` pads to the fixed budget. Over-budget examples raise instead of
+truncating. Sparse `token_bonds_*` and `atom_bonds_*` pad to the batch max edge count; LM rows are
+stacked and `lm_rows` is offset only on tokens with `token_mask & (lm_positions > 0)`.
+`FoldTargets` carries `coords`, `resolved`, `plddt`, `frame_atom_idx`, `frame_valid`,
+`atom_bonds_src`, `atom_bonds_dst`, `atom_bonds_mask`, and 1D `is_distillation` `(B,)`.
 
 ## Losses and training
 
 **One training step** runs inside `OplmForFolding.forward(features, targets=...)` so DDP
-synchronizes through a single forward pass. In train mode, inner residue tokens on the LM rows are
-masked with probability `0.1` (mask id `32`; never BOS, EOS, or padding), `FoldTask` draws a
-rank-identical clamped Poisson loop count (mean 3, clamped to 1–6; eval uses `inference_num_loops`)
-from a step-indexed CPU generator (restored on resume via `sync_aux_schedule`), the trunk runs with
-gradient through the last 2 loops and per-loop LM-pair dropout, and the distogram logits come from
-the symmetrized final pair. Next, `diffusion_samples` copies of the reference are centered,
-randomly rotated and translated (replacing unresolved/masked-out atoms with the sample's augmented
-centroid so no crystallographic origin leaks into the denoiser), noised at
-`σ = 16 · exp(N(−1.2, 1.5))`, and denoised in microbatches of `diffusion_microbatch` samples
+synchronizes through a single forward pass. In train mode (when `use_lm=True`), inner residue tokens
+on the LM rows are masked with probability `lm_input_mask_fraction` (`0.1`; mask id `32`; never BOS,
+EOS, or padding). `FoldTask` draws a rank-identical loop count from `recurrence_distribution`
+(`"poisson"`, mean 3 clamped to 1–6, or `"uniform"`; eval uses `inference_num_loops`)—and, when
+`edr_enabled=True`, a rank-identical `edr_passes` in `[1, edr_train_max_passes]`—from a step-indexed
+CPU generator (restored on resume via `sync_aux_schedule`). The trunk runs with gradient through
+the last `recurrence_grad_loops` (`2`) loops and per-loop LM-pair dropout (when `use_lm=True`), and
+the distogram logits come from the symmetrized final pair. Next, `diffusion_samples` copies of the
+reference are centered, randomly rotated and translated (replacing unresolved/masked-out atoms with
+the sample's augmented centroid so no crystallographic origin leaks into the denoiser), noised at
+`σ = 16 · exp(N(−1.2, 1.5))` (sorted per example by `σ` when `edr_enabled=True` so low-noise
+microbatches execute in 1 pass), and denoised in microbatches of `diffusion_microbatch` samples
 (default `4`; each chunk checkpointed when `diffusion_microbatch < diffusion_samples`, sharing the
-precomputed 12-layer DiT `pair_biases` across microbatches). A no-grad
-`confidence_rollout_steps`-step sampler rollout feeds the confidence head on detached trunk
-outputs. Planar $C_2$ side-chain atom ambiguities (`ARG`, `ASP`, `GLU`, `PHE`, `TYR`) are resolved
-on the detached target before diffusion MSE, smooth lDDT, and pLDDT supervision. For distillation
-examples (`is_distillation=True`), coordinate and distance losses mask out atoms below
-`fold.min_distillation_plddt` (`0.7`), while `resolved` supervision is averaged only over
-experimental examples (`~is_distillation`). Setting `fold.freeze_trunk=true` freezes every
-non-confidence submodule in `.eval()` mode, runs the trunk under `torch.no_grad()`, skips the noisy
-diffusion training loop, and optimizes only `confidence_head`. `FoldTrainOutput` returns the
-weighted loss, detached per-term metrics, valid token count, and example count.
+precomputed 12-layer DiT `pair_biases` across microbatches). When `confidence_enabled=True` and
+`loss_confidence > 0`, a no-grad `confidence_rollout_steps`-step sampler rollout feeds the
+confidence head on detached trunk outputs; otherwise (Stage-1 skip) both the rollout and confidence
+head forward are skipped completely. Planar $C_2$ side-chain atom ambiguities (`ARG`, `ASP`, `GLU`,
+`PHE`, `TYR`) are resolved on the detached target before diffusion MSE, smooth lDDT, and pLDDT
+supervision. For distillation examples (`is_distillation=True`), coordinate and distance losses mask
+out atoms below `fold.min_distillation_plddt` (`0.7`), while `resolved` supervision is averaged only
+over experimental examples (`~is_distillation`). Setting `fold.freeze_trunk=true` (requires
+`confidence_enabled=True` and `fold.loss_confidence > 0`) freezes every non-confidence submodule in
+`.eval()` mode, runs the trunk under `torch.no_grad()`, skips the noisy diffusion training loop, and
+optimizes only `confidence_head`. `FoldTrainOutput` returns the weighted loss, detached per-term
+metrics, valid token count, and example count.
 
 **Losses** (`losses.py`; all fp32 with outer autocast disabled, one value per sample, finite on
 empty masks):
@@ -241,18 +333,33 @@ accelerate launch -m oplm.train --config configs/fold/proof-w256.yaml
 oplm slurm generate --config configs/fold/proof-w256.yaml --name fold-proof-w256 --out jobs/fold
 ```
 
-`FoldTask.build_model` constructs `FoldConfig` from `fold.model` (`build_fold_config`), attaches
-the frozen LM on the process device (bf16 on CUDA; guarding `lm_max_chain_length + 2 <=
-max_position_embeddings` for `OplmModel`), enables non-reentrant activation checkpointing across
-every pair stack, outer recurrence iteration (`Recurrence.run`), pair embedders
-(`LanguageModelShim`, `InputsEmbedder`, `DiffusionConditioning`, `ConfidenceInputEmbedder`), and
-diffusion/atom stacks (`DiffusionTransformer`, `AtomEncoder`, `AtomDecoder`), and loads a matching
-`hf/` or `hf_ema/` head when `train.init_from` is set (permitting
-cross-stage overrides of dropout, chunk size, recurrence loop bounds, noise schedule, and sampling
-hyperparameters while still rejecting architecture shape mismatches). `load_config` automatically
-decouples un-overridden `configs/train/base.yaml` Muon defaults to plain AdamW (`optimizer: adamw`,
-`adamw_lr_mult: 1.0`, `weight_decay_to_init: 0.0`, `embedding_weight_decay: 0.0`), and
-`validate_fold_compat` rejects Muon or token-mode (`train.batch_tokens`) on fold runs.
+`FoldTask.build_model` constructs `FoldConfig` from `fold.model` (`build_fold_config`), optionally
+attaches the frozen LM on the process device (bf16 on CUDA; skipped when `fold.lm: null`; guarding
+`lm_max_chain_length + 2 <= max_position_embeddings` for `OplmModel`), freezes `confidence_head` in
+`.eval()` mode when `fold.loss_confidence == 0`, enables non-reentrant activation checkpointing across
+every pair stack, outer recurrence iteration (`Recurrence.run` / `ResidualRecurrence.run`), pair
+embedders (`LanguageModelShim`, `InputsEmbedder`, `DiffusionConditioning`,
+`ConfidenceInputEmbedder`), and diffusion/atom stacks (`DiffusionTransformer`, `AtomEncoder`,
+`AtomDecoder`), and loads a saved `hf/` or `hf_ema/` head when `train.init_from` is set.
+`load_initial_head` permits stage-mutable training/runtime hyperparameters (dropout, chunk sizes,
+loop/EDR schedules, sampler settings) and additive Stage-2 activations (`edr_enabled: False -> True`,
+allowing missing `structure_head.edr_norm.*`/`structure_head.edr_proj.*`, and
+`confidence_enabled: False -> True`, allowing missing `confidence_head.*` and confidence-only config
+overrides) while still rejecting incompatible architecture changes, unexpected keys, and shape
+mismatches.
+
+`load_config` automatically layers packaged [`src/oplm/configs/fold/base.yaml`](../src/oplm/configs/fold/base.yaml)
+between `configs/train/base.yaml` and user YAML/CLI overrides whenever `fold:` is non-null (setting
+plain AdamW and μP-reset defaults while leaving any user override free to switch `train.optimizer`
+to `muon` or tune any field), and validates `fold.model.*` keys early against `FoldConfig.__init__`.
+`validate_fold_compat` allows both `adamw` and `muon` and rejects token mode (`train.batch_tokens`).
+Under `train.optimizer=muon`, `partition_optimizer_params` routes parameters by module type and
+attribute tags: 1D/scalar parameters, `nn.Embedding`, identity-initialized recurrence weights
+(`_init_identity` / `input_matrix_continuous`), adaptive norms (`_is_adaln`), sigmoid gates
+(`_is_sigmoid_gate`, including `TriangleMultiplication.proj_in_gate`/`proj_gate`), and tagged output
+heads (`_is_output_head`) stay on AdamW; remaining 2D hidden weights use Muon, with
+`train.muon_per_head=true` orthogonalizing fold `q_proj.weight`/`k_proj.weight` per head using the
+enclosing attention module's `heads` attribute.
 `train.ema_decay` maintains an EMA of trainable head weights saved as `ema.pt`, exported as
 `hf_ema/` without duplicating the frozen LM (`training.md`, *Fault tolerance*), and evaluated
 in-loop once `n_averaged > 0` (`evaluation.md`, *Scheduling during training*). `flops_per_token`
@@ -279,9 +386,11 @@ atoms are never scored.
 - **pLDDT / pTM**: mean residue pLDDT (`0–1`) and best-sample pTM.
 
 **Targets** (`oplm.fold.eval.targets`). `load_targets(path, *, target_set=None, max_length=None,
-limit=None)` streams monomer chains directly from a `STRUCTURE_SCHEMA` Parquet file or shard
-directory. Chains longer than `max_length` (model `lm_max_chain_length`, default `1024`) or with
-fewer than 3 resolved CA atoms are skipped and reported in `TargetCoverage`.
+limit=None)` streams monomer protein chains row group by row group via `table_row_to_complex` from a
+`STRUCTURE_SCHEMA` v2 Parquet file or shard directory (skipping non-protein or empty-sequence
+chains). Chains longer than `max_length` (model `lm_max_chain_length`, default `1024`) or with fewer
+than 3 resolved CA atoms are skipped and reported in `TargetCoverage`. `score_result` checks
+coordinate shape equality against `target.coords` directly (no atom-name string re-validation).
 
 **In-training evaluation.** Add a `data.eval` entry with `type: fold_monomer` pointing `path` at a
 `STRUCTURE_SCHEMA` Parquet shard directory (see `configs/fold/proof-w256.yaml`). It shards targets
@@ -348,7 +457,7 @@ drops from 149 GiB to 89.2 GiB (`S=1`) and maximum 5-sample complex length incre
 
 **Single-GPU checkpointed training** (same B200 job `d2d16f24`, width 256, `batch_size=1`,
 `diffusion_samples=8`, `diffusion_microbatch=4`, `loops=3`, `grad_loops=2`,
-`atoms_per_token_budget=14`, full forward + backward + AdamW step;
+`atoms_per_token_budget=14` at that commit, full forward + backward + AdamW step;
 [`fold/inference-memory/65bbf5a-training.json`](fold/inference-memory/65bbf5a-training.json)):
 
 | Crop | Peak allocated (GiB) | Peak reserved (GiB) | Step time (s) |
@@ -366,10 +475,10 @@ per-layer LM gather + commuted `layer_weights` mix + row-chunked bf16 `LanguageM
 on-demand row-sliced `relpos_fn` (no held `emb.relpos`), early `lm_z`/`z_init`/`z` release,
 precomputed 12-layer bf16 DiT `pair_biases` broadcast inside `pair_biased_attention`, bf16
 `ConfidenceHead` base with row-chunked distance/readout projections, token-level contracted
-`plddt_weight`/`resolved_weight` readouts, `return_pair_logits=False` in `fold()` and
-`inference_length_sweep.py`, plus tiled sparse `< 15 Å` `smooth_lddt`, compacted `plddt_loss`,
-nested loop + module activation checkpointing, and protein defaults (`atoms_per_token_budget = 14`,
-`diffusion_microbatch = 4`).
+`plddt_weight`/`resolved_weight` readouts, `return_pair_logits=False` in `fold()` and `inference_length_sweep.py`, plus tiled sparse
+`< 15 Å` `smooth_lddt`, compacted `plddt_loss`, nested loop + module activation checkpointing, and
+`diffusion_microbatch = 4` (with `atoms_per_token_budget = 14` in that protein-only measurement;
+current default is `24` with coarse `atom_bucket_multiple = 512`).
 
 **How to change it.** Everything here changes how prediction runs, not its results:
 `tests/fold/test_modeling.py::test_inference_chunk_size_matches_unchunked` checks chunked

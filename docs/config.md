@@ -38,7 +38,9 @@ describe a *run* and are not part of the `hf/` export.
 
 Config sources are merged in this order; later sources win:
 
-1. In-package defaults — `src/oplm/configs/{model,train,data}/base.yaml`
+1. In-package defaults — `src/oplm/configs/{model,train,data}/base.yaml` (plus
+   `src/oplm/configs/fold/base.yaml` automatically layered next whenever overrides activate a
+   non-null `fold:` block)
 2. Optional size preset — `--preset {50M,170M,400M,600M,800M,1B,3B,6B,12B}`
 3. Optional YAML file — `--config path.yaml`
 4. Dotlist overrides — e.g. `model.num_hidden_layers=24 train.lr=3e-4`
@@ -316,7 +318,7 @@ Backed by `oplm.config.TrainConfig`.
 | `train.muon_momentum` | `float` | `0.95` | Must be `≥ 0`. |
 | `train.muon_nesterov` | `bool` | `true` | Muon Nesterov momentum. |
 | `train.muon_ns_steps` | `int` | `5` | Newton–Schulz steps; must be `≥ 1`. |
-| `train.muon_per_head` | `bool` | `false` | Per-Head Muon (Kimi K3 §2.5): orthogonalize attention `q_proj`/`k_proj`/`v_proj` weights independently per head (`(num_heads, head_dim, hidden_size)`) with spectral `√(head_dim / hidden_size)` scaling under `muon_adjust_lr_fn=original` to preserve μP width transfer. DDP only (incompatible with `train.parallelism=hsdp`). |
+| `train.muon_per_head` | `bool` | `false` | Per-Head Muon (Kimi K3 §2.5): orthogonalize attention `q_proj`/`k_proj`/`v_proj` weights independently per head (`(num_heads, head_dim, hidden_size)`) with spectral `√(head_dim / hidden_size)` scaling under `muon_adjust_lr_fn=original` to preserve μP width transfer. On fold models (`train.optimizer=muon`), orthogonalizes `q_proj`/`k_proj` using each attention module's `heads` attribute. DDP only (incompatible with `train.parallelism=hsdp`). |
 | `train.mup_depth_lr_exponent` | `float` | `0.5` | Repeated-block LR exponent; finite and `>= 0`. Zero is a no-op; the run default `0.5` is the sweep-verified correction (no-op at the 24-layer reference depth). Dataclass fallback `0.0`. |
 | `train.mup_depth_reference_layers` | `int` | `24` | Reference layer count in `(reference/L)^exponent`; must be `>= 1`. |
 | `train.adamw_lr_mult` | `float` | `0.333` | Multiplier on the AdamW-side LR only (under Muon: embeddings, head, norms, biases, residual gates, Canon kernels; under `adamw`: every group). Muon matrices are untouched. Must be finite and `> 0`. Run default `0.333` (μP refresh); dataclass fallback `1.0`. |
@@ -589,29 +591,36 @@ top-level `model.*` block (the MLM architecture) is not used.
 
 | Override | Type | Default | Valid values / notes |
 | --- | --- | --- | --- |
-| `fold.lm` | `str` | `esmc:esmc_600m` | The frozen language model: `esmc:<name>` (`esmc_300m`, `esmc_600m`, `esmc_6b`; needs `oplm[esmc]` on Python `≥ 3.12`; the `biohub/ESMC-*` weights are public, MIT-licensed and ungated), an OPLM checkpoint path, or a Hub id. Must be non-empty. |
+| `fold.lm` | `str \| null` | `esmc:esmc_600m` | The frozen language model: `esmc:<name>` (`esmc_300m`, `esmc_600m`, `esmc_6b`; needs `oplm[esmc]` on Python `≥ 3.12`; the `biohub/ESMC-*` weights are public, MIT-licensed and ungated), an OPLM checkpoint path, a Hub id, or `null` to omit the LM stack completely (`use_lm=false`). Must be non-empty when set. |
 | `fold.lm_revision` | `str \| null` | `null` | Hub revision of the LM weights; recorded in the saved head's config. |
-| `fold.lm_max_chain_length` | `int` | `1024` | Longest full chain the data pipeline samples (the LM reads the whole chain, not the crop); `≥ 1`. |
-| `fold.model` | `dict` | `{}` | `FoldConfig` overrides (`pair_width`, `trunk_blocks`, `inference_num_loops`, ...). Keys are `FoldConfig` constructor names, validated when the model is built (`build_fold_config` in `oplm.fold.training`): an unknown key raises, and the LM identity fields (`lm_name_or_path`, `lm_revision`, `lm_max_chain_length`) come from `fold.lm*` and may not be set here. Unset fields take the ESMFold2-Fast defaults; `lm_hidden_size` and `lm_num_hidden_states` are inferred from the loaded LM. |
-| `fold.crop_size` | `int` | `384` | Tokens per crop; a positive multiple of 128. |
+| `fold.lm_max_chain_length` | `int` | `1024` | Max protein chain length passed to the LM; longer chains are sliced to a centered window of this length with `token_lm_pos` remapped; `≥ 1`. |
+| `fold.model` | `dict` | `{}` | `FoldConfig` overrides (`pair_width`, `trimul_hidden_width`, `trunk_block_type`, `recurrence_type`, `edr_enabled`, `confidence_enabled`, ...). Keys are validated against `FoldConfig.__init__` at `load_config()` time and again in `build_fold_config()` (`oplm.fold.training`): unknown keys raise, the LM identity fields (`lm_name_or_path`, `lm_revision`, `lm_max_chain_length`) may not be set here, and `use_lm` may not conflict with `fold.lm`. `lm_hidden_size` and `lm_num_hidden_states` are inferred from the loaded LM when attached. |
+| `fold.crop_size` | `int` | `384` | Tokens per crop; `≥ 1` (token-axis padding for FlexAttention is handled by `fold.pad_tokens_to_multiple`). |
 | `fold.contiguous_prob` | `float` | `0.5` | Probability a crop is a contiguous window rather than a spatial crop; in `[0, 1]`. |
-| `fold.atoms_per_token_budget` | `int` | `14` | Atom-axis budget per token (protein heavy-atom max is 14; raise to `24` if extending to nucleotides): batches pad atoms to `atoms_per_token_budget × crop_size` rounded up to `fold.model.atom_pad_multiple` (32), and an example over the budget is rejected, not truncated; `≥ 1`. |
+| `fold.atoms_per_token_budget` | `int` | `24` | Atom-axis budget per token (covers protein heavy atoms up to 14 and standard nucleotides up to 23): upper bound is `atoms_per_token_budget × crop_size` rounded up to `fold.model.atom_pad_multiple` (32), and an example over the budget is rejected, not truncated; `≥ 1`. |
+| `fold.atom_bucket_multiple` | `int \| null` | `512` | Round each batch's max atom count up to this multiple (capped at the atom budget and rounded to `fold.model.atom_pad_multiple`); `null` pads every batch to the fixed atom budget. `≥ 1` when set. |
+| `fold.pad_tokens_to_multiple` | `int \| null` | `null` | Token-axis padding multiple for collation (`null` resolves to `128` on CUDA and `1` on CPU). `≥ 1` when set. |
 | `fold.diffusion_samples` | `int` | `8` | Noised copies of each example denoised per step; `≥ 1`. |
 | `fold.diffusion_microbatch` | `int \| null` | `4` | Samples per denoiser call. Below `diffusion_samples`, each chunk runs under activation checkpointing so one chunk's activations are live at a time; `null` (or `≥ diffusion_samples`) denoises all samples in one unchecked call, and activations scale with `diffusion_samples`. `≥ 1` when set. |
 | `fold.confidence_rollout_steps` | `int` | `20` | Sampler steps of the no-grad rollout the confidence head is scored on; `≥ 1`. |
 | `fold.loss_diffusion_mse` | `float` | `4.0` | Weight of the EDM-weighted diffusion MSE; `≥ 0`. |
 | `fold.loss_smooth_lddt` | `float` | `1.0` | Weight of the smooth-lDDT term; `≥ 0`. |
 | `fold.loss_distogram` | `float` | `0.03` | Weight of the distogram cross-entropy; `≥ 0`. |
-| `fold.loss_confidence` | `float` | `1e-4` | Weight of the confidence composite (pLDDT + PDE + resolved + `loss_pae` × PAE); `≥ 0`. |
+| `fold.loss_confidence` | `float` | `1e-4` | Weight of the confidence composite (pLDDT + PDE + resolved + `loss_pae` × PAE); `0.0` skips the no-grad rollout and confidence head forward during training; `≥ 0`. |
 | `fold.loss_pae` | `float` | `1.0` | Weight of the PAE sub-term inside the confidence composite; `≥ 0`. |
 | `fold.min_distillation_plddt` | `float` | `0.7` | Minimum per-atom reference pLDDT (`[0, 1]`) required to supervise coordinate and distance losses on distillation examples (`is_distillation=True`). |
-| `fold.freeze_trunk` | `bool` | `false` | Freeze every non-confidence submodule in `.eval()` mode, run the trunk under `torch.no_grad()`, skip the noisy diffusion training loop, and train only `confidence_head`. Requires `fold.loss_confidence > 0`. |
+| `fold.freeze_trunk` | `bool` | `false` | Freeze every non-confidence submodule in `.eval()` mode, run the trunk under `torch.no_grad()`, skip the noisy diffusion training loop, and train only `confidence_head`. Requires `fold.loss_confidence > 0` and `confidence_enabled=true`. |
 
-When `fold:` is set, `load_config` decouples un-overridden `configs/train/base.yaml` Muon defaults
-back to plain AdamW (`train.optimizer: adamw`, `train.adamw_lr_mult: 1.0`,
-`train.weight_decay_to_init: 0.0`, `train.embedding_weight_decay: 0.0`), while honoring any explicit
-YAML/CLI overrides. `validate_fold_compat` rejects `train.optimizer != "adamw"` and token mode
-(`train.batch_tokens`) on fold runs.
+When a non-null `fold:` block is present, `load_config` automatically layers packaged
+[`src/oplm/configs/fold/base.yaml`](../src/oplm/configs/fold/base.yaml) between
+`src/oplm/configs/train/base.yaml` and user YAML/CLI overrides, setting plain AdamW and μP-reset
+defaults (`train.optimizer: adamw`, `train.lr: 1e-3`, `train.adam_eps: 1e-8`,
+`train.adam_beta2: 0.95`, `train.adamw_lr_mult: 1.0`, `train.weight_decay_to_init: 0.0`,
+`train.embedding_weight_decay: 0.0`, `train.muon_adjust_lr_fn: match_rms_adamw`,
+`train.mup_depth_lr_exponent: 0.0`, `train.warmup_steps: 1000`, `train.ema_decay: 0.999`). User
+YAML or CLI overrides can switch freely between `train.optimizer=adamw` and `train.optimizer=muon`
+(see [FOLD.md, *Losses and training*](FOLD.md#losses-and-training) for tag-based AdamW/Muon routing).
+`validate_fold_compat` accepts both `adamw` and `muon` and rejects token mode (`train.batch_tokens`).
 [`configs/fold/proof-w256.yaml`](../configs/fold/proof-w256.yaml) is the reference pair-width-256
 fold run config.
 
