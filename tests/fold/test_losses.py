@@ -11,6 +11,7 @@ from torch.nn import functional as F
 
 from oplm.fold.data.collate import collate_examples
 from oplm.fold.data.featurize import featurize_complex
+from oplm.fold.data.vocab import MolType
 from oplm.fold.diffusion import random_rotations
 from oplm.fold.losses import (
     LossWeights,
@@ -19,6 +20,8 @@ from oplm.fold.losses import (
     distogram_loss,
     edm_weight,
     express_in_frames,
+    interface_atom_mask,
+    modality_atom_weights,
     pae_loss,
     pair_distances,
     pde_loss,
@@ -962,3 +965,362 @@ def test_bond_loss_exact_mse_and_empty_edges_connected_zero() -> None:
     assert torch.equal(loss_zero_a, torch.zeros(2))
     loss_zero_a.sum().backward()
     assert pred_zero_a.grad is not None and pred_zero_a.grad.shape == (2, 0, 3)
+
+
+def test_loss_weights_v1_defaults() -> None:
+    w = LossWeights()
+    assert (w.bond, w.interface_mse, w.protein_mse, w.dna_mse, w.rna_mse, w.ligand_mse) == (
+        0.0,
+        0.0,
+        1.0,
+        5.0,
+        5.0,
+        10.0,
+    )
+
+
+def test_modality_atom_weights_and_interface_mse_monomer_fallback() -> None:
+    """Modality weights, tiled interface_atom_mask, multimer interface MSE, monomer fallback."""
+    mol_type = torch.tensor(
+        [[MolType.PROTEIN, MolType.DNA, MolType.RNA, MolType.LIGAND]], dtype=torch.int8
+    )
+    atom_to_token = torch.tensor([[0, 0, 1, 2, 3, 3]], dtype=torch.long)
+    coord_mask = torch.tensor([[True, False, True, True, True, False]])
+    w = modality_atom_weights(mol_type, atom_to_token, coord_mask)
+    assert w.dtype == torch.float32
+    torch.testing.assert_close(w, torch.tensor([[1.0, 0.0, 5.0, 5.0, 10.0, 0.0]]))
+
+    # Broadcast (B=1, ...) base tensors to N=2 rows, plus custom weights.
+    coord_mask_n2 = torch.tensor(
+        [[True, True, True, True, True, True], [True, False, True, False, True, True]]
+    )
+    w_n2 = modality_atom_weights(
+        mol_type,
+        atom_to_token,
+        coord_mask_n2,
+        protein_weight=2.0,
+        dna_weight=3.0,
+        rna_weight=4.0,
+        ligand_weight=8.0,
+    )
+    torch.testing.assert_close(
+        w_n2,
+        torch.tensor([[2.0, 2.0, 3.0, 4.0, 8.0, 8.0], [2.0, 0.0, 3.0, 0.0, 8.0, 8.0]]),
+    )
+
+    # Empty atom axis returns empty fp32 tensor; out-of-range active mol_type raises ValueError.
+    empty = modality_atom_weights(mol_type, torch.zeros(1, 0, dtype=torch.long), torch.zeros(1, 0))
+    assert empty.shape == (1, 0) and empty.dtype == torch.float32
+    with pytest.raises(ValueError, match="mol_type"):
+        modality_atom_weights(
+            torch.tensor([[4, 0, 0, 0]], dtype=torch.int8), atom_to_token, coord_mask
+        )
+    # Invalid mol_type on masked-out padding atom is safely ignored and zeroed.
+    w_masked_bad = modality_atom_weights(
+        torch.tensor([[0, 99, 0, 0]], dtype=torch.int8),
+        torch.tensor([[0, 1]], dtype=torch.long),
+        torch.tensor([[True, False]]),
+    )
+    torch.testing.assert_close(w_masked_bad, torch.tensor([[1.0, 0.0]]))
+
+    # interface_atom_mask: chain 0 atoms 0..4, chain 1 atoms 5..9; only atoms 4 and 5 are < 10 Å
+    # across chains (distance 6.0 Å). Atom 6 is at exact cutoff 10.0 Å from atom 4 -> False.
+    # Invalid atom 7 at distance 1.0 Å from atom 0 -> False.
+    coords = torch.tensor(
+        [
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [16.0, 0.0, 0.0],  # 6.0 Å from atom 4
+                [20.0, 0.0, 0.0],  # 10.0 Å from atom 4 (strict < cutoff)
+                [0.5, 0.0, 0.0],  # invalid, close to atom 0
+                [40.0, 0.0, 0.0],
+                [41.0, 0.0, 0.0],
+            ],
+            [
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [0.0, 2.0, 0.0],
+                [0.0, 3.0, 0.0],
+                [1.0, 3.0, 0.0],
+                [2.0, 3.0, 0.0],
+                [3.0, 3.0, 0.0],
+                [4.0, 3.0, 0.0],
+                [5.0, 3.0, 0.0],
+            ],
+        ],
+        dtype=torch.float32,
+    )
+    asym_id = torch.tensor([[0, 1], [0, 0]], dtype=torch.long)  # row 1 is a single-chain monomer
+    a2t = torch.tensor(
+        [[0, 0, 0, 0, 0, 1, 1, 1, 1, 1], [0, 0, 0, 0, 0, 1, 1, 1, 1, 1]], dtype=torch.long
+    )
+    valid = torch.tensor(
+        [
+            [True, True, True, True, True, True, True, False, True, True],
+            [True] * 10,
+        ]
+    )
+    expected_if = torch.tensor(
+        [
+            [False, False, False, False, True, True, False, False, False, False],
+            [False] * 10,
+        ]
+    )
+    if_large_tile = interface_atom_mask(coords, asym_id, a2t, valid, cutoff=10.0, tile=2048)
+    if_small_tile = interface_atom_mask(coords, asym_id, a2t, valid, cutoff=10.0, tile=2)
+    assert if_large_tile.dtype == torch.bool
+    assert torch.equal(if_large_tile, expected_if)
+    assert torch.equal(if_small_tile, expected_if)
+
+    # Invalid tile / cutoff rejected.
+    with pytest.raises(ValueError, match="tile"):
+        interface_atom_mask(coords, asym_id, a2t, valid, tile=0)
+    with pytest.raises(ValueError, match="cutoff"):
+        interface_atom_mask(coords, asym_id, a2t, valid, cutoff=0.0)
+
+    # Broadcast base (B=2, ...) metadata onto N=4 rollout coords.
+    coords_n4 = coords.repeat_interleave(2, dim=0)
+    if_n4 = interface_atom_mask(coords_n4, asym_id, a2t, valid, cutoff=10.0, tile=3)
+    assert torch.equal(if_n4, expected_if.repeat_interleave(2, dim=0))
+
+    # diffusion_mse with interface_weight=2.0:
+    # Row 0 (multimer): matches base + 2.0 * interface_mse under the single global alignment.
+    # Row 1 (monomer, all-False interface_mask): exact base with finite gradients (Review Focus #4).
+    g = torch.Generator().manual_seed(17)
+    pred_base = coords + 0.7 * torch.randn(coords.shape, generator=g)
+    weights = valid.float()
+    weights[0, 5] = 10.0  # ligand interface atom gets higher weight in both base and interface MSE
+    p_base = pred_base.clone().requires_grad_(True)
+    loss_base = diffusion_mse(p_base, coords, weights)
+    loss_base.sum().backward()
+
+    p_if = pred_base.clone().requires_grad_(True)
+    loss_if = diffusion_mse(
+        p_if, coords, weights, interface_mask=if_large_tile, interface_weight=2.0
+    )
+    assert torch.isfinite(loss_if).all()
+    assert float(loss_if[0].detach()) > float(loss_base[0].detach()) + 1e-4
+    assert torch.equal(loss_if[1], loss_base[1])
+
+    # Explicit verification of row 0's global alignment + weighted interface MSE.
+    from oplm.fold.diffusion import weighted_rigid_align
+
+    aligned = weighted_rigid_align(coords[:1], pred_base[:1].detach(), weights[:1]).detach()
+    err0 = ((pred_base[:1] - aligned) ** 2).sum(-1)
+    w_if0 = weights[:1] * if_large_tile[:1].float()
+    expected_row0 = loss_base[0].detach() + 2.0 * (err0 * w_if0).sum(-1) / (3.0 * w_if0.sum(-1))
+    torch.testing.assert_close(loss_if[:1], expected_row0, atol=1e-5, rtol=1e-5)
+
+    loss_if.sum().backward()
+    assert p_if.grad is not None and torch.isfinite(p_if.grad).all()
+    assert p_base.grad is not None
+    torch.testing.assert_close(p_if.grad[1], p_base.grad[1])
+
+    # Broadcasting (B=2, A) interface_mask onto N=4 rollouts works; negative weight raises.
+    loss_if_n4 = diffusion_mse(
+        pred_base.repeat_interleave(2, dim=0),
+        coords.repeat_interleave(2, dim=0),
+        weights.repeat_interleave(2, dim=0),
+        interface_mask=if_large_tile,
+        interface_weight=2.0,
+    )
+    torch.testing.assert_close(loss_if_n4, loss_if.detach().repeat_interleave(2))
+    with pytest.raises(ValueError, match="interface_weight"):
+        diffusion_mse(pred_base, coords, weights, interface_weight=-0.5)
+
+
+def test_smooth_lddt_and_plddt_use_30A_cutoff_for_nucleic_acids_and_15A_for_protein() -> None:
+    """Two atoms 22 Å apart are ignored for PROTEIN/LIGAND (15 Å) and scored for DNA/RNA (30 Å)."""
+    target = torch.tensor(
+        [
+            [[0.0, 0.0, 0.0], [22.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [22.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [22.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [22.0, 0.0, 0.0]],
+        ],
+        dtype=torch.float32,
+    )
+    # Perturb atom 1 by +3 Å so d_pred = 25 Å, |Δd| = 3.0 Å.
+    pred = target.clone()
+    pred[:, 1, 0] = 25.0
+    mask = torch.ones(4, 2, dtype=torch.bool)
+    mol_types = torch.tensor(
+        [
+            [MolType.PROTEIN, MolType.PROTEIN],
+            [MolType.DNA, MolType.DNA],
+            [MolType.RNA, MolType.RNA],
+            [MolType.LIGAND, MolType.LIGAND],
+        ],
+        dtype=torch.int8,
+    )
+    p_s = pred.clone().requires_grad_(True)
+    s_loss = smooth_lddt(p_s, target, mask, tile=1, atom_mol_type=mol_types)
+    s_loss.sum().backward()
+    expected_eps = sum(torch.sigmoid(torch.tensor(t - 3.0)) for t in (0.5, 1.0, 2.0, 4.0)) / 4.0
+    expected_na = 1.0 - expected_eps
+    torch.testing.assert_close(s_loss[0], torch.tensor(1.0))  # PROTEIN: no pair < 15 Å
+    torch.testing.assert_close(s_loss[1], expected_na, atol=1e-5, rtol=1e-5)  # DNA: < 30 Å
+    torch.testing.assert_close(s_loss[2], expected_na, atol=1e-5, rtol=1e-5)  # RNA: < 30 Å
+    torch.testing.assert_close(s_loss[3], torch.tensor(1.0))  # LIGAND: no pair < 15 Å
+    assert p_s.grad is not None
+    assert torch.equal(p_s.grad[0], torch.zeros_like(p_s.grad[0]))
+    assert torch.equal(p_s.grad[3], torch.zeros_like(p_s.grad[3]))
+    assert float(p_s.grad[1].abs().sum()) > 0.0
+    assert float(p_s.grad[2].abs().sum()) > 0.0
+
+    # Mixed DNA + PROTEIN pair 22 Å apart: DNA row scores the pair (30 Å); PROTEIN row does not.
+    mixed_mol = torch.tensor([[MolType.DNA, MolType.PROTEIN]], dtype=torch.int8)
+    p_mix = pred[:1].clone().requires_grad_(True)
+    s_mix_1 = smooth_lddt(p_mix, target[:1], mask[:1], tile=1, atom_mol_type=mixed_mol)
+    s_mix_full = smooth_lddt(pred[:1], target[:1], mask[:1], tile=2048, atom_mol_type=mixed_mol)
+    torch.testing.assert_close(s_mix_1, expected_na.expand(1), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(s_mix_full, s_mix_1, atol=1e-6, rtol=1e-6)
+
+    # Broadcast atom_mol_type (B=1) to N=2 rollouts.
+    s_bcast = smooth_lddt(pred[:2], target[:2], mask[:2], atom_mol_type=mixed_mol)
+    torch.testing.assert_close(s_bcast, expected_na.expand(2), atol=1e-5, rtol=1e-5)
+
+    # plddt_loss on the same 22 Å mixed DNA/PROTEIN pair:
+    # DNA atom 0 sees center atom 1 at 22 Å (|Δd|=3.0 Å -> passes 4.0 Å -> lDDT=0.25 -> bin 2).
+    # PROTEIN atom 1 sees nothing under 15 Å -> masked out (zero gradient).
+    torch.manual_seed(11)
+    logits = torch.randn(1, 2, 10, requires_grad=True)
+    rep_idx = torch.tensor([[0, 1]], dtype=torch.long)
+    tok_mask = torch.ones(1, 2, dtype=torch.bool)
+    p_loss = plddt_loss(
+        logits, pred[:1], target[:1], mask[:1], mask[:1], tok_mask, rep_idx, atom_mol_type=mixed_mol
+    )
+    expected_ce = F.cross_entropy(logits.detach()[0, 0:1], torch.tensor([2]))
+    torch.testing.assert_close(p_loss, expected_ce.expand(1), atol=1e-5, rtol=1e-5)
+    p_loss.sum().backward()
+    assert logits.grad is not None
+    assert float(logits.grad[0, 0].abs().sum()) > 0.0
+    assert torch.equal(logits.grad[0, 1], torch.zeros_like(logits.grad[0, 1]))
+
+    # All-PROTEIN pair 22 Å apart has no scored neighbors -> exact 0.0 loss and zero grad.
+    logits_prot = logits.detach().clone().requires_grad_(True)
+    p_prot = plddt_loss(
+        logits_prot,
+        pred[:1],
+        target[:1],
+        mask[:1],
+        mask[:1],
+        tok_mask,
+        rep_idx,
+        atom_mol_type=mol_types[:1],
+    )
+    torch.testing.assert_close(p_prot, torch.zeros(1))
+    p_prot.sum().backward()
+    assert logits_prot.grad is not None and torch.equal(
+        logits_prot.grad, torch.zeros_like(logits_prot.grad)
+    )
+
+
+def test_pae_loss_and_plddt_loss_handle_single_atom_ion_with_frame_valid_false() -> None:
+    """Review Focus #3: ion frame row is masked while column j scores center_atom_idx=3."""
+    # Token 0: protein with valid non-collinear frame (atoms 0=N, 1=CA, 2=C), center=1.
+    # Token 1: single-atom ion with frame_valid=False, frame_atom_idx=[0,0,0], center_atom_idx=3.
+    target = torch.tensor(
+        [
+            [
+                [-1.4, 0.0, 0.0],  # atom 0 (N)
+                [0.0, 0.0, 0.0],  # atom 1 (CA)
+                [0.5, 1.4, 0.0],  # atom 2 (C)
+                [8.0, 0.0, 0.0],  # atom 3 (ion)
+            ]
+        ],
+        dtype=torch.float32,
+    )
+    # Keep protein frame atoms identical; shift ion atom 3 by +10 Å so PAE(0, 1) == 10.0 Å
+    # (if PAE mistakenly read fidx[1, 1] == 0, PAE(0, 1) would be 0.0 Å).
+    pred = target.clone()
+    pred[0, 3] = torch.tensor([18.0, 0.0, 0.0])
+
+    resolved = torch.ones(1, 4, dtype=torch.bool)
+    atom_mask = torch.ones(1, 4, dtype=torch.bool)
+    token_mask = torch.ones(1, 2, dtype=torch.bool)
+    frame_atom_idx = torch.tensor([[[0, 1, 2], [0, 0, 0]]], dtype=torch.long)
+    frame_valid = torch.tensor([[True, False]])
+    center_atom_idx = torch.tensor([[1, 3]], dtype=torch.long)
+
+    # Check express_in_frames with explicit target_points distinct from frame centers.
+    frames, centers, ok = token_frames(target, frame_atom_idx, resolved, token_mask & frame_valid)
+    assert ok.tolist() == [[True, False]]
+    pts = torch.gather(target, 1, center_atom_idx[..., None].expand(-1, -1, 3))
+    in_frame = express_in_frames(frames, centers, pts)
+    torch.testing.assert_close(in_frame[0, 0, 1].norm(), torch.tensor(8.0), atol=1e-4, rtol=1e-4)
+
+    # BINS=8, MAX_DIST=32.0 -> 4.0 Å per bin:
+    # pair (0, 0): error 0.0 Å -> bin 0
+    # pair (0, 1): error 10.0 Å -> bin floor(10 * 8 / 32) = 2
+    torch.manual_seed(19)
+    logits = torch.randn(1, 2, 2, BINS, requires_grad=True)
+    loss = pae_loss(
+        logits,
+        pred,
+        target,
+        resolved,
+        token_mask,
+        frame_atom_idx,
+        max_dist=MAX_DIST,
+        frame_valid=frame_valid,
+        center_atom_idx=center_atom_idx,
+    )
+    expected_ce = 0.5 * (
+        F.cross_entropy(logits.detach()[0, 0, 0:1], torch.tensor([0]))
+        + F.cross_entropy(logits.detach()[0, 0, 1:2], torch.tensor([2]))
+    )
+    torch.testing.assert_close(loss, expected_ce.expand(1), atol=1e-5, rtol=1e-5)
+    loss.sum().backward()
+    assert logits.grad is not None
+    assert torch.equal(logits.grad[0, 1], torch.zeros_like(logits.grad[0, 1]))
+    assert float(logits.grad[0, 0, 1].abs().sum()) > 0.0
+
+    # Perturbing ion logit row 1 leaves loss identical; perturbing (0, 1) moves the loss.
+    bumped_row1 = logits.detach().clone()
+    bumped_row1[0, 1, :, 0] += 10.0
+    loss_row1 = pae_loss(
+        bumped_row1,
+        pred,
+        target,
+        resolved,
+        token_mask,
+        frame_atom_idx,
+        max_dist=MAX_DIST,
+        frame_valid=frame_valid,
+        center_atom_idx=center_atom_idx,
+    )
+    torch.testing.assert_close(loss_row1, loss.detach())
+
+    # Broadcast frame_valid and center_atom_idx from B=1 to N=2.
+    loss_n2 = pae_loss(
+        logits.detach().repeat(2, 1, 1, 1),
+        pred.repeat(2, 1, 1),
+        target,
+        resolved,
+        token_mask,
+        frame_atom_idx,
+        max_dist=MAX_DIST,
+        frame_valid=frame_valid,
+        center_atom_idx=center_atom_idx,
+    )
+    torch.testing.assert_close(loss_n2, loss.detach().repeat(2), atol=1e-5, rtol=1e-5)
+
+    # plddt_loss using center_atom_idx=[1, 3] scores atom 3 against atom 1 (8 Å -> 18 Å, |Δd|=10 Å
+    # -> lDDT=0.0 -> bin 0), while protein atoms 0..2 match each other (1.0 -> bin 9) except
+    # penalized by atom 3 (18 Å vs 8 Å -> 0/4 on that neighbor).
+    plddt_logits = torch.randn(1, 4, 10, requires_grad=True)
+    p_loss = plddt_loss(
+        plddt_logits, pred, target, resolved, atom_mask, token_mask, center_atom_idx
+    )
+    # Atom 3 has 1 neighbor (center atom 1 at 8.0 Å, Δ=10.0 Å) -> lDDT 0.0 -> bin 0.
+    # Atom 1 has 1 neighbor (center atom 3 at 8.0 Å, Δ=10.0 Å; own center excluded) -> bin 0.
+    # Atoms 0, 2 have 2 neighbors (center 1 unchanged=1.0, center 3 shifted=0.0) -> lDDT 0.5, bin 5.
+    expected_bins = torch.tensor([5, 0, 5, 0], dtype=torch.long)
+    expected_plddt = F.cross_entropy(plddt_logits.detach()[0], expected_bins)
+    torch.testing.assert_close(p_loss, expected_plddt.expand(1), atol=1e-5, rtol=1e-5)
