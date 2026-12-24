@@ -933,6 +933,46 @@ def test_fold_block_validates_its_fields() -> None:
         FoldRunConfig(lm="   ")
 
 
+def test_fold_run_config_m2_crop_and_loss_weight_defaults_and_validation() -> None:
+    from oplm.config import FoldRunConfig
+
+    cfg = FoldRunConfig()
+    assert (cfg.contiguous_prob, cfg.spatial_prob, cfg.interface_prob) == (0.2, 0.4, 0.4)
+    assert (cfg.loss_bond, cfg.interface_mse_weight) == (0.0, 0.0)
+    assert (
+        cfg.protein_mse_weight,
+        cfg.dna_mse_weight,
+        cfg.rna_mse_weight,
+        cfg.ligand_mse_weight,
+    ) == (1.0, 5.0, 5.0, 10.0)
+
+    with pytest.raises(ValueError, match="crop probabilities"):
+        FoldRunConfig(contiguous_prob=0.0, spatial_prob=0.0, interface_prob=0.0)
+    for prob_field in ("contiguous_prob", "spatial_prob", "interface_prob"):
+        for bad in (-0.1, 1.1, float("nan"), float("inf"), True):
+            with pytest.raises(ValueError, match=prob_field):
+                FoldRunConfig(**{prob_field: bad})  # type: ignore[arg-type]
+
+    for weight_field in (
+        "loss_bond",
+        "interface_mse_weight",
+        "protein_mse_weight",
+        "dna_mse_weight",
+        "rna_mse_weight",
+        "ligand_mse_weight",
+    ):
+        for bad in (-0.1, float("nan"), float("inf"), True):
+            with pytest.raises(ValueError, match=weight_field):
+                FoldRunConfig(**{weight_field: bad})  # type: ignore[arg-type]
+
+    # Legacy configs setting only contiguous_prob: 0.5 remain valid (probabilities normalize).
+    proof = load_config(["--config", "configs/fold/proof-w256.yaml"])
+    assert proof.fold is not None
+    assert proof.fold.contiguous_prob == 0.5
+    assert proof.fold.spatial_prob == 0.4
+    assert proof.fold.interface_prob == 0.4
+
+
 # --- token mode (train.tokens_per_step / train.batch_tokens) ---------------------
 
 

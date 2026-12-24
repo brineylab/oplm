@@ -60,7 +60,16 @@ def test_single_file_and_sharded_dir(fixture_dataset: Path, single_process: None
 
 def test_long_chains_windowed_not_dropped(fixture_dataset: Path, single_process: None) -> None:
     # max_chain_length=50 keeps all 6 entries and windows LM rows on 2ds7 (51) and 4hhb (141/146).
-    ds = StructureDataset(fixture_dataset, crop_size=16, max_chain_length=50, seed=0)
+    # Contiguous crops span <= 16 <= 50 residues per chain, so every protein token maps in-window.
+    ds = StructureDataset(
+        fixture_dataset,
+        crop_size=16,
+        contiguous_prob=1.0,
+        spatial_prob=0.0,
+        interface_prob=0.0,
+        max_chain_length=50,
+        seed=0,
+    )
     assert len(ds) == 6 and ds.total_length == 6
     ds.set_epoch(0)
     rows = list(ds)
@@ -72,10 +81,18 @@ def test_long_chains_windowed_not_dropped(fixture_dataset: Path, single_process:
         assert (f.lm_positions[valid] >= 1).all()
         assert (f.lm_positions[valid] <= f.lm_input_ids.shape[1] - 2).all()
 
+    # Spatial crops can span > max_chain_length on a folded chain; out-of-window tokens map to 0.
+    ds_spatial = StructureDataset(fixture_dataset, crop_size=16, max_chain_length=50, seed=0)
+    ds_spatial.set_epoch(0)
+    for r in ds_spatial:
+        f = r["example"].features
+        assert f.lm_input_ids.shape[1] <= 52
+        valid = f.token_mask & (f.mol_type == 0)
+        assert (f.lm_positions[valid] >= 0).all()
+        assert (f.lm_positions[valid] <= f.lm_input_ids.shape[1] - 2).all()
 
-def test_examples_are_seeded_single_chain_crops(
-    fixture_dataset: Path, single_process: None
-) -> None:
+
+def test_examples_are_seeded_complex_crops(fixture_dataset: Path, single_process: None) -> None:
     ds = StructureDataset(fixture_dataset, crop_size=16, seed=0)
     ds.set_epoch(0)
     rows = list(ds)
@@ -95,15 +112,21 @@ def test_examples_are_seeded_single_chain_crops(
     for r in rows:
         ex = r["example"]
         f = ex.features
-        entry, chain_id = ex.id.split("_")
-        sequence = by_id[entry][chain_id]
-        assert f.num_tokens <= 16 and f.num_chains == 1 and f.asym_id.eq(0).all()
-        assert f.lm_input_ids.shape[1] == len(sequence) + 2  # LM row is the full chain
+        parts = ex.id.split("_")
+        entry, chain_ids = parts[0], parts[1:]
+        assert f.chain_ids == chain_ids
+        assert f.num_tokens <= 16 and f.num_chains == len(chain_ids)
+        assert f.lm_input_ids.shape[1] == max(len(by_id[entry][cid]) for cid in chain_ids) + 2
         assert ex.targets.coords.shape[1] == f.num_atoms
         starts = f.atom_to_token[0, f.atom_mask[0]]
         for token in range(f.num_tokens):  # rotated, centered conformers
             atoms = f.ref_pos[0, f.atom_mask[0]][starts == token]
             assert torch.allclose(atoms.mean(0), torch.zeros(3), atol=1e-4)
+        if entry in ("1crn", "1ejg", "1l2y", "2ds7"):
+            assert f.num_chains == 1 and f.asym_id.eq(0).all()
+            assert ex.targets.homomer_refs == [None]
+        elif entry in ("1jb6", "4hhb"):
+            assert ex.targets.homomer_refs[0] is not None
     hhb = next(r for r in rows if str(r["id"]).startswith("4hhb"))
     assert hhb["example"].features.lm_input_ids.shape[1] in (143, 148)
     again = StructureDataset(fixture_dataset, crop_size=16, seed=0)
@@ -114,6 +137,31 @@ def test_examples_are_seeded_single_chain_crops(
     other = StructureDataset(fixture_dataset, crop_size=16, seed=1)
     other.set_epoch(0)
     assert stream(other) != stream(again)
+
+
+def test_structure_dataset_interface_crops_multichain_and_enforces_atom_budget(
+    tmp_path: Path, single_process: None
+) -> None:
+    table = pq.read_table(STRUCTURES_PARQUET)
+    hhb_path = tmp_path / "hhb.parquet"
+    pq.write_table(table.slice(5, 1), hhb_path)
+    ds = StructureDataset(
+        hhb_path,
+        crop_size=64,
+        contiguous_prob=0.0,
+        spatial_prob=0.0,
+        interface_prob=1.0,
+        atoms_per_token_budget=12,
+        seed=0,
+    )
+    ds.set_epoch(0)
+    row = next(iter(ds))
+    ex = row["example"]
+    f = ex.features
+    assert f.num_tokens <= 64
+    assert int(f.atom_mask.sum()) <= -(-12 * 64 // 32) * 32
+    assert f.num_chains >= 2
+    assert ex.targets.homomer_refs[0] is not None
 
 
 @pytest.mark.parametrize("skip", [0, 1, 2, 5])

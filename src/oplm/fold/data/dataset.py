@@ -8,8 +8,9 @@ import pyarrow.parquet as pq
 import torch
 
 from oplm.data.sequence.dataset import ShardedProteinDataset
+from oplm.fold.data.collate import atom_budget
 from oplm.fold.data.complex import table_row_to_complex
-from oplm.fold.data.crop import crop_chain
+from oplm.fold.data.crop import crop_complex
 from oplm.fold.data.featurize import featurize_complex
 
 if TYPE_CHECKING:
@@ -22,7 +23,7 @@ _MASK32 = 0xFFFF_FFFF
 
 
 def _example_seed(epoch_seed: int, shard: int, row: int) -> int:
-    """Seed for one example's chain choice, crop, and conformer rotations."""
+    """Seed for one example's crop and conformer rotations."""
     mixed = (epoch_seed * 0x9E37_79B1) ^ (shard * 0xC2B2_AE3D) ^ (row * 0x27D4_EB2F)
     return (mixed + 0x1656_67B1) & _MASK32
 
@@ -44,7 +45,10 @@ class StructureDataset(ShardedProteinDataset):
         path: str | Path,
         *,
         crop_size: int = 384,
-        contiguous_prob: float = 0.5,
+        contiguous_prob: float = 0.2,
+        spatial_prob: float = 0.4,
+        interface_prob: float = 0.4,
+        atoms_per_token_budget: int = 24,
         max_chain_length: int = 1024,
         seed: int = 0,
         shuffle_shards: bool = True,
@@ -52,6 +56,10 @@ class StructureDataset(ShardedProteinDataset):
         drop_remainder: bool = False,
         atom_pad_multiple: int = 32,
     ) -> None:
+        if atoms_per_token_budget < 1:
+            raise ValueError(f"atoms_per_token_budget must be >= 1, got {atoms_per_token_budget}")
+        if atom_pad_multiple < 1:
+            raise ValueError(f"atom_pad_multiple must be >= 1, got {atom_pad_multiple}")
         super().__init__(
             path,
             shuffle_shards=shuffle_shards,
@@ -61,6 +69,9 @@ class StructureDataset(ShardedProteinDataset):
         )
         self._crop_size = crop_size
         self._contiguous_prob = contiguous_prob
+        self._spatial_prob = spatial_prob
+        self._interface_prob = interface_prob
+        self._atoms_per_token_budget = atoms_per_token_budget
         self._max_chain_length = max_chain_length
         self._atom_pad_multiple = atom_pad_multiple
 
@@ -70,18 +81,19 @@ class StructureDataset(ShardedProteinDataset):
         """Read one Parquet row group once and yield cropped, featurized examples."""
         shard_idx, rg_idx, rg_offset, _ = self._units[unit_idx]
         rg_table = pq.ParquetFile(self._shards[shard_idx]).read_row_group(rg_idx)
+        budget = atom_budget(self._crop_size, self._atoms_per_token_budget, self._atom_pad_multiple)
         for local_row in local_indices:
             complex = table_row_to_complex(rg_table, local_row)
             generator = torch.Generator().manual_seed(
                 _example_seed(epoch_seed, shard_idx, rg_offset + local_row)
             )
-            # M1 picks one chain per example; M2 upgrades this to full multi-chain crop_complex.
-            chain = int(torch.randint(0, len(complex.chains), (1,), generator=generator))
-            cropped = crop_chain(
+            cropped = crop_complex(
                 complex,
-                chain,
                 self._crop_size,
+                atom_budget=budget,
                 contiguous_prob=self._contiguous_prob,
+                spatial_prob=self._spatial_prob,
+                interface_prob=self._interface_prob,
                 generator=generator,
             )
             example = featurize_complex(
@@ -89,5 +101,6 @@ class StructureDataset(ShardedProteinDataset):
                 atom_pad_multiple=self._atom_pad_multiple,
                 max_chain_length=self._max_chain_length,
                 generator=generator,
+                full_complex=complex,
             )
             yield {"id": example.id, "example": example}
