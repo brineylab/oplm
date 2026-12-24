@@ -102,7 +102,7 @@ def test_bridge_terminal_insertions_budgets_and_noncanonical_aa() -> None:
     n_term_seen = False
     c_term_seen = False
     modes_seen: set[tuple[bool, bool]] = set()
-    for _ in range(200):
+    for _ in range(400):
         s = sample_evo_bridge(
             seq_a,
             seq_b,
@@ -112,6 +112,7 @@ def test_bridge_terminal_insertions_budgets_and_noncanonical_aa() -> None:
             p_flip=0.0,
             p_drop_budget=0.50,
             p_indel_only_budget=0.15,
+            p_sub_only_budget=0.10,
             p_lock=0.50,
         )
         modes_seen.add((s.has_sub_budget, s.has_indel_budget))
@@ -127,7 +128,41 @@ def test_bridge_terminal_insertions_budgets_and_noncanonical_aa() -> None:
                 c_term_seen = True
                 assert aa_idx == EVO_AA_TO_INDEX["P"] or count < 3
     assert n_term_seen and c_term_seen
-    assert modes_seen == {(False, False), (False, True), (True, True)}
+    assert modes_seen == {(False, False), (False, True), (True, False), (True, True)}
+
+    # Explicit p_sub_only_budget=0.0 disables (True, False) and invalid sums raise ValueError.
+    no_sub_only_modes = {
+        (s.has_sub_budget, s.has_indel_budget)
+        for s in (
+            sample_evo_bridge(
+                seq_a,
+                seq_b,
+                cigar,
+                0.4,
+                rng=rng,
+                p_flip=0.0,
+                p_drop_budget=0.50,
+                p_indel_only_budget=0.15,
+                p_sub_only_budget=0.0,
+                p_lock=0.0,
+            )
+            for _ in range(150)
+        )
+    }
+    assert (True, False) not in no_sub_only_modes
+    with pytest.raises(ValueError, match="p_sub_only_budget"):
+        sample_evo_bridge(seq_a, seq_b, cigar, 0.4, rng=rng, p_sub_only_budget=-0.05)
+    with pytest.raises(ValueError, match="sum to <= 1.0"):
+        sample_evo_bridge(
+            seq_a,
+            seq_b,
+            cigar,
+            0.4,
+            rng=rng,
+            p_drop_budget=0.50,
+            p_indel_only_budget=0.30,
+            p_sub_only_budget=0.30,
+        )
 
     # Ambiguous residue 'X' in seq_a/seq_b should never crash or emit out-of-range AA index
     s_noncan = sample_evo_bridge(

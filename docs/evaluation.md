@@ -165,7 +165,9 @@ constant Spearman input). With no scorable assay the metric is `0.0`.
 ### proteingym_indels
 
 `proteingym_indels` (`src/oplm/eval/tasks/proteingym_indels.py`) scores deletion, insertion,
-and compound indel assays via `score_variants_ctmc` (requiring `model.evo_enabled=true`). It
+and compound indel assays via `score_variants_ctmc` (requiring `model.evo_enabled=true`),
+with length-entropy normalization (`+(len(mut) - len(wt)) * ln(20)`) enabled by default
+(`length_normalize: true`). It
 reports `spearman`, `auroc`, and `top_k_precision` macro-averaged across scorable assays;
 setting `clinical: true` loads clinical indel CSVs (`DMS_score_bin` or `DMS_bin_score`,
 `mutated_sequence` or `protein_sequence_mutated`, resolving missing wild-types from

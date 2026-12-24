@@ -58,6 +58,9 @@ class ProteinGymIndelTaskConfig:
         t_vep: Probe evolutionary time for :func:`score_variants_ctmc`.
         batch_size: Mutant sequences per forward pass.
         top_k_fraction: Top fraction for ``top_k_precision``. Default ``0.1``.
+        length_normalize: When ``True`` (default), add
+            ``(len(mut) - len(wt)) * ln(20)`` to each CTMC LLR before clinical
+            negation to cancel the per-residue insertion alphabet-entropy offset.
     """
 
     max_assays: int | None = None
@@ -65,6 +68,7 @@ class ProteinGymIndelTaskConfig:
     t_vep: float = 0.05
     batch_size: int = 32
     top_k_fraction: float = 0.1
+    length_normalize: bool = True
 
     @classmethod
     def from_extra(cls, extra: dict[str, Any]) -> ProteinGymIndelTaskConfig:
@@ -74,6 +78,12 @@ class ProteinGymIndelTaskConfig:
             raise ValueError(
                 f"proteingym_indels 'clinical' must be a bool, got {clinical!r} "
                 f"({type(clinical).__name__})"
+            )
+        length_normalize = extra.get("length_normalize", True)
+        if not isinstance(length_normalize, bool):
+            raise ValueError(
+                "proteingym_indels 'length_normalize' must be a bool, got "
+                f"{length_normalize!r} ({type(length_normalize).__name__})"
             )
         raw_max_assays = extra.get("max_assays")
         if raw_max_assays is not None and isinstance(raw_max_assays, bool):
@@ -88,6 +98,7 @@ class ProteinGymIndelTaskConfig:
             t_vep=float(extra.get("t_vep", 0.05)),
             batch_size=int(raw_batch_size),
             top_k_fraction=float(extra.get("top_k_fraction", 0.1)),
+            length_normalize=length_normalize,
         )
         if cfg.max_assays is not None and cfg.max_assays < 0:
             raise ValueError("max_assays must be >= 0 when provided")
@@ -239,6 +250,7 @@ class ProteinGymIndelEvalTask(EvalTask["OplmForMaskedLM"]):
                 device,
                 t_vep=self.tcfg.t_vep,
                 batch_size=self.tcfg.batch_size,
+                length_normalize=self.tcfg.length_normalize,
             )
             if not np.all(np.isfinite(llr)):
                 raise ValueError("non-finite CTMC variant scores")
@@ -280,6 +292,7 @@ class ProteinGymIndelEvalTask(EvalTask["OplmForMaskedLM"]):
                 accelerator.device,
                 t_vep=self.tcfg.t_vep,
                 batch_size=self.tcfg.batch_size,
+                length_normalize=self.tcfg.length_normalize,
             )
             if not np.all(np.isfinite(local_llr)):
                 raise ValueError("non-finite CTMC variant scores")

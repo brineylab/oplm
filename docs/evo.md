@@ -273,7 +273,8 @@ scores = score_variants_ctmc(
   manifold sweep (`tools/evo_eval/manifold.py`), check per-`(mode, target_id_pct)`
   `mean_achieved_identity`, `std_achieved_identity`, `identity_mae`, `mean_blosum62`,
   `aa_composition_jsd`, `length_ratio_mean`, `length_ratio_std`, `intra_library_diversity`,
-  and `lock_violation_rate` (`0.0` for locked `mode1a_sub_only` and `mode1a_sub_and_indel`;
+  and `lock_violation_rate` (`0.0` for locked `mode1a_sub_only` and joint-budget
+  `mode1a_sub_and_indel`, where `--indel-fraction` defaults to `0.15`;
   `null` for autonomous `mode1b_calibrated`). From `manifold parse-oracles`, check
   `hmmer_hit_rate`, `hmmer_bitscore_ratio_{hits,all}`, `clean_ec4_top1_retention`,
   `clean_ec3_top1_retention`, `clean_ec4_any_retention`, `mean_plddt`, `mean_tm_score`,
@@ -305,7 +306,7 @@ scores = score_variants_ctmc(
 - **Pair sources and divergence balance:** add/reweight `{short,medium,deep}` entries under
   `data.train` without re-sharding.
 - **Bridge sampling and rate priors:** adjust `evo.p_flip`, `evo.p_drop_budget`,
-  `evo.p_indel_only_budget`, `evo.p_lock`, `evo.t_min`, `evo.eps_u`, and
+  `evo.p_indel_only_budget`, `evo.p_sub_only_budget`, `evo.p_lock`, `evo.t_min`, `evo.eps_u`, and
   `evo.evo_head_lr_mult`, or `model.evo_*` defaults before training.
 
 ## Why and what was ruled out

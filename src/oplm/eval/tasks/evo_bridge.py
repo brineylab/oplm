@@ -1059,6 +1059,7 @@ class EvoBridgeEvalTask(EvalTask["OplmForMaskedLM"]):
         seed_tag: int,
         p_drop_budget: float = 0.50,
         p_indel_only_budget: float = 0.15,
+        p_sub_only_budget: float = 0.10,
         p_lock: float = 0.50,
     ) -> dict[str, float | int]:
         max_seq_len = max_pos - 2
@@ -1120,6 +1121,7 @@ class EvoBridgeEvalTask(EvalTask["OplmForMaskedLM"]):
                     t_min=t_min,
                     p_drop_budget=p_drop_budget,
                     p_indel_only_budget=p_indel_only_budget,
+                    p_sub_only_budget=p_sub_only_budget,
                     p_lock=p_lock,
                 )
             )
@@ -1518,6 +1520,7 @@ class EvoBridgeEvalTask(EvalTask["OplmForMaskedLM"]):
                 seed_tag=1,
                 p_drop_budget=0.0,
                 p_indel_only_budget=0.0,
+                p_sub_only_budget=0.0,
                 p_lock=0.0,
             )
             gathered_m1a = gather_objects([local_m1a], accelerator)

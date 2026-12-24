@@ -630,6 +630,42 @@ def test_proteingym_indels_eval_task_dms_and_clinical(tmp_path: Path) -> None:
     assert 0.0 <= clin_metrics["auroc"] <= 1.0
     assert clin_metrics["pooled_auroc"] == pytest.approx(clin_metrics["auroc"], abs=1e-6)
 
+    # length_normalize defaults to True, validates strict bool, and runs before clinical negation.
+    assert ProteinGymIndelTaskConfig.from_extra({}).length_normalize is True
+    assert (
+        ProteinGymIndelTaskConfig.from_extra({"length_normalize": False}).length_normalize is False
+    )
+    with pytest.raises(ValueError, match="length_normalize"):
+        ProteinGymIndelTaskConfig.from_extra({"length_normalize": "true"})
+
+    # Construct a mixed deletion/insertion clinical assay where raw vs length-normalized CTMC LLR
+    # produces measurably different scores (and verifies length_normalize applies before negation).
+    from oplm.evo.vep import score_variants_ctmc
+
+    clin_muts = [_WT_SHORT[2:], _WT_SHORT[:-2], "GG" + _WT_SHORT, _WT_SHORT + "AA"]
+    raw_llrs = score_variants_ctmc(
+        _WT_SHORT, clin_muts, model, get_tokenizer(), torch.device("cpu"), t_vep=0.05
+    )
+    norm_llrs = score_variants_ctmc(
+        _WT_SHORT,
+        clin_muts,
+        model,
+        get_tokenizer(),
+        torch.device("cpu"),
+        t_vep=0.05,
+        length_normalize=True,
+    )
+    assert not np.allclose(raw_llrs, norm_llrs)
+    clin_raw_entry = EvalDatasetEntry(
+        name="pg_clin_indels_raw",
+        path=str(clin_dir),
+        type="proteingym_indels",
+        schedule=ScheduleSpec("steps", 1),
+        extra={"clinical": True, "t_vep": 0.05, "batch_size": 2, "length_normalize": False},
+    )
+    clin_raw_metrics = task_cls(clin_raw_entry, cfg).evaluate(model, accelerator)
+    assert math.isfinite(clin_raw_metrics["auroc"]) and 0.0 <= clin_raw_metrics["auroc"] <= 1.0
+
     # Non-evo model must fail cleanly.
     non_evo = _make_evo_model(evo_enabled=False, max_position_embeddings=128)
     with pytest.raises(ValueError, match="evo_enabled"):
@@ -1385,6 +1421,7 @@ def test_proteingym_indels_distributed_large_assay_sharding_exactness(
                 torch.device("cpu"),
                 t_vep=0.05,
                 batch_size=2,
+                length_normalize=True,
             )
             shard_items.append((rank, True, local_llr))
 

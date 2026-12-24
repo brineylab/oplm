@@ -11,6 +11,7 @@ import torch
 from tools.evo_eval.manifold import (
     DEFAULT_TARGET_IDENTITIES,
     ManifoldTarget,
+    _build_manifold_config,
     main,
     parse_clean_ec_predictions,
     parse_fold_stability_metrics,
@@ -648,3 +649,40 @@ def test_manifold_sweep_cli_and_validation(tmp_path: Path) -> None:
             samples_per_target=1,
             device=torch.device("cpu"),
         )
+
+    # mode1a_sub_and_indel passes an explicit joint Mode 1a budget summing to divergence = 1 - id.
+    cfg_sub_only = _build_manifold_config(
+        "mode1a_sub_only", 0.70, temperature=1.0, min_len=10, max_len=100, seed=1
+    )
+    assert cfg_sub_only.sub_budget == pytest.approx(0.30)
+    assert cfg_sub_only.indel_budget == pytest.approx(0.0)
+
+    cfg_joint = _build_manifold_config(
+        "mode1a_sub_and_indel",
+        0.70,
+        temperature=1.0,
+        min_len=10,
+        max_len=100,
+        seed=1,
+        indel_fraction=0.20,
+    )
+    assert cfg_joint.sub_budget == pytest.approx(0.24)
+    assert cfg_joint.indel_budget == pytest.approx(0.06)
+    assert (cfg_joint.sub_budget + cfg_joint.indel_budget) == pytest.approx(0.30)
+
+    cfg_m1b = _build_manifold_config(
+        "mode1b_calibrated", 0.70, temperature=1.0, min_len=10, max_len=100, seed=1
+    )
+    assert cfg_m1b.sub_budget is None and cfg_m1b.indel_budget is None
+
+    for bad_frac in (0.0, 1.0, -0.1, float("nan"), True):
+        with pytest.raises(ValueError, match="indel_fraction"):
+            run_identity_manifold_sweep(
+                model,
+                tok,
+                [ManifoldTarget(target_id="t1", sequence="MKTAYIAKQR")],
+                target_identities=(0.80,),
+                samples_per_target=1,
+                indel_fraction=bad_frac,  # type: ignore[arg-type]
+                device=torch.device("cpu"),
+            )
