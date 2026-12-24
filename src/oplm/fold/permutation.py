@@ -26,8 +26,6 @@ __all__ = [
     "linear_sum_assignment",
 ]
 
-_UNRESOLVED_COST = 1e9
-
 
 @dataclass
 class HomomerChainRef:
@@ -402,10 +400,10 @@ def align_chain_permutations(
 
     When a sample has at least 3 resolved unique (non-repeated) atoms, those atoms anchor a
     single rigid alignment before solving optimal copy assignment per repeated entity. Otherwise
-    (all-repeated complexes), the chain with the fewest physical copies (breaking ties by
-    largest resolved atom count, preferring ``>= 3`` resolved atoms) is anchored against every
-    physical copy that has at least one resolved atom, and the candidate minimizing total MSE
-    over all resolved atoms wins.
+    (all-repeated complexes), the anchor chain is selected by resolvedness tier first (``>= 3``
+    resolved atoms, then ``1..2``, then ``0``), breaking ties by fewest physical copies and then
+    largest resolved atom count; it is anchored against every physical copy that has at least one
+    resolved atom, and the candidate minimizing total MSE over all resolved atoms wins.
     """
     with fp32_autocast_off(pred.device), torch.no_grad():
         n_rows = pred.shape[0]
@@ -417,10 +415,10 @@ def align_chain_permutations(
             return t_coords.detach(), t_res.detach(), t_plddt.detach()
 
         b_refs = len(homomer_refs)
-        if b_refs != target_coords.shape[0] and (n_rows == 0 or n_rows % b_refs != 0):
+        if b_refs not in (target_coords.shape[0], n_rows):
             raise ValueError(
                 f"homomer_refs length ({b_refs}) must match target batch size "
-                f"({target_coords.shape[0]}) or divide pred batch size ({n_rows})"
+                f"({target_coords.shape[0]}) or pred batch size ({n_rows})"
             )
         if all(r is None or len(r.chains) == 0 for r in homomer_refs):
             return t_coords.detach(), t_res.detach(), t_plddt.detach()
@@ -477,11 +475,16 @@ def align_chain_permutations(
                 candidates.append((rot, src_mean, dst_mean, None))
             else:
                 anchor_idx = 0
-                best_key: tuple[int, int, int] | None = None
+                best_key: tuple[int, int, int, int] | None = None
                 for ref_idx, ch in enumerate(ref.chains):
                     cr = ref_resolved[ref_idx]
                     max_res = int(cr.sum(dim=1).max().item()) if cr.shape[0] > 0 else 0
-                    key = (ch.num_copies, -(1 if max_res >= 3 else 0), -max_res)
+                    key = (
+                        -(1 if max_res >= 3 else 0),
+                        -(1 if max_res > 0 else 0),
+                        ch.num_copies,
+                        -max_res,
+                    )
                     if best_key is None or key < best_key:
                         best_key = key
                         anchor_idx = ref_idx
@@ -550,7 +553,7 @@ def align_chain_permutations(
                         row_costs = torch.where(
                             counts > 0,
                             masked_sq_sum / counts.clamp(min=1).float(),
-                            torch.full_like(masked_sq_sum, _UNRESOLVED_COST),
+                            torch.full_like(masked_sq_sum, float("inf")),
                         )
                         cost_np[ri] = row_costs.cpu().numpy()
                         sq_sums_np[ri] = masked_sq_sum.cpu().numpy()

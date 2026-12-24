@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import ast
 import dataclasses
+import inspect
 import itertools
-import sys
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 import torch
 
+from oplm.fold import permutation as permutation_mod
 from oplm.fold.data.complex import ChainInfo, MolecularComplex
 from oplm.fold.data.featurize import featurize_complex
 from oplm.fold.data.vocab import UNK_RES_TYPE, MolType
@@ -128,7 +130,14 @@ def test_linear_sum_assignment_matches_brute_force_on_rectangular_matrices() -> 
 
 
 def test_linear_sum_assignment_validation_and_no_scipy() -> None:
-    assert "scipy" not in sys.modules or "scipy.optimize" not in sys.modules
+    tree = ast.parse(inspect.getsource(permutation_mod))
+    imported: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported.append(node.module)
+    assert not any(name == "scipy" or name.startswith("scipy.") for name in imported)
     with pytest.raises(ValueError):
         linear_sum_assignment(np.zeros((3,), dtype=np.float64))
     with pytest.raises(ValueError):
@@ -236,12 +245,6 @@ def test_align_chain_permutations_handles_asymmetric_homomer_swap_and_resolved_m
     assert bool(c_c.copy_resolved[0].all())
     assert not torch.equal(c_a.copy_resolved[0], c_a.copy_resolved[1])
 
-    # Break A/C symmetry cleanly by displacing physical copy C's coords? No — real 4hhb A and C
-    # already have distinct positions in the tetramer frame, AND make the swap unambiguous by
-    # adding a small rigid-internal offset between copy 0 and copy 1 in the full complex check:
-    # actually verify using c_a.copy_coords[1] / c_c.copy_coords[0] directly!
-    # In real 4hhb, alpha copies A and C are related by a 2-fold rotation (not identity), so
-    # swapping ONLY coords relative to the dimer placement tests full asymmetric alignment.
     gen = torch.Generator().manual_seed(23)
     rot = random_rotations(1, device=torch.device("cpu"), dtype=torch.float32, generator=gen)[0]
     shift = torch.tensor([-5.0, 9.0, -3.5])
@@ -358,7 +361,7 @@ def test_align_chain_permutations_multisample_broadcasting_and_mixed_batch(
     assert torch.equal(mix_coords[1], batch.targets.coords[1])
     assert torch.equal(mix_res[1], batch.targets.resolved[1])
 
-    # Validation: mismatched homomer_refs length that neither equals B nor divides N.
+    # Validation: homomer_refs length must equal B or N (reject proper divisors too).
     with pytest.raises(ValueError):
         align_chain_permutations(
             pred.repeat(2, 1, 1),
@@ -366,6 +369,22 @@ def test_align_chain_permutations_multisample_broadcasting_and_mixed_batch(
             ex.targets.resolved.repeat(2, 1),
             ex.targets.plddt.repeat(2, 1),
             [ref, None, None],
+        )
+    with pytest.raises(ValueError):
+        align_chain_permutations(
+            pred.repeat(2, 1, 1),
+            ex.targets.coords.repeat(4, 1, 1),
+            ex.targets.resolved.repeat(4, 1),
+            ex.targets.plddt.repeat(4, 1),
+            [ref, None],
+        )
+    with pytest.raises(ValueError):
+        align_chain_permutations(
+            pred.repeat(2, 1, 1),
+            ex.targets.coords.repeat(2, 1, 1),
+            ex.targets.resolved.repeat(2, 1),
+            ex.targets.plddt.repeat(2, 1),
+            [ref],
         )
 
 
@@ -472,6 +491,50 @@ def test_align_chain_permutations_unresolved_copies_and_small_anchor() -> None:
     assert torch.equal(out_c, target_coords)
     assert torch.equal(out_r, target_res)
     assert torch.equal(out_p, target_plddt)
+
+
+def test_align_chain_permutations_anchor_prefers_resolved_over_fewer_copies() -> None:
+    # Entity 0: 2 copies, completely unresolved. Entity 1: 3 copies, resolved (3 atoms each).
+    # Anchor selection must pick entity 1 rather than skipping alignment on unresolved entity 0.
+    unres_coords = torch.zeros((2, 2, 3), dtype=torch.float32)
+    unres_mask = torch.zeros((2, 2), dtype=torch.bool)
+    unres_plddt = torch.zeros((2, 2), dtype=torch.float32)
+
+    tri_0 = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 2.0, 0.0]], dtype=torch.float32)
+    tri_1 = tri_0 + torch.tensor([10.0, 0.0, 0.0])
+    tri_2 = tri_0 + torch.tensor([0.0, 15.0, 0.0])
+    res_coords = torch.stack([tri_0, tri_1, tri_2], dim=0)
+    res_mask = torch.ones((3, 3), dtype=torch.bool)
+    res_plddt = torch.tensor([[0.9, 0.9, 0.9], [0.7, 0.7, 0.7], [0.5, 0.5, 0.5]])
+
+    e0_c0 = HomomerChainRef(0, 0, 2, torch.tensor([0, 1]), unres_coords, unres_mask, unres_plddt)
+    e0_c1 = HomomerChainRef(0, 1, 2, torch.tensor([2, 3]), unres_coords, unres_mask, unres_plddt)
+    e1_c0 = HomomerChainRef(1, 0, 3, torch.tensor([4, 5, 6]), res_coords, res_mask, res_plddt)
+    e1_c1 = HomomerChainRef(1, 1, 3, torch.tensor([7, 8, 9]), res_coords, res_mask, res_plddt)
+    ref = HomomerReference(chains=[e0_c0, e0_c1, e1_c0, e1_c1])
+
+    target_coords = torch.cat([unres_coords[0], unres_coords[1], tri_0, tri_1], dim=0)[None]
+    target_res = torch.cat([unres_mask[0], unres_mask[1], res_mask[0], res_mask[1]], dim=0)[None]
+    target_plddt = torch.cat([unres_plddt[0], unres_plddt[1], res_plddt[0], res_plddt[1]], dim=0)[
+        None
+    ]
+
+    gen = torch.Generator().manual_seed(71)
+    rot = random_rotations(1, device=torch.device("cpu"), dtype=torch.float32, generator=gen)[0]
+    shift = torch.tensor([3.0, -6.0, 2.0])
+    pred = target_coords.clone()
+    pred[0, 4:7] = _apply_rigid(tri_2, rot, shift)
+    pred[0, 7:10] = _apply_rigid(tri_0, rot, shift)
+
+    out_coords, out_res, out_plddt = align_chain_permutations(
+        pred, target_coords, target_res, target_plddt, [ref]
+    )
+    torch.testing.assert_close(out_coords[0, 4:7], tri_2)
+    torch.testing.assert_close(out_coords[0, 7:10], tri_0)
+    torch.testing.assert_close(out_plddt[0, 4:7], res_plddt[2])
+    torch.testing.assert_close(out_plddt[0, 7:10], res_plddt[0])
+    assert bool(out_res[0, 4:10].all())
+    assert not bool(out_res[0, :4].any())
 
 
 def test_align_chain_permutations_validates_entity_copy_count() -> None:
