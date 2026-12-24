@@ -89,23 +89,36 @@ _UNTIED_LOOP_NORM_MARKERS = (
 _NORM_TYPES = (nn.LayerNorm, nn.RMSNorm, OplmLayerNorm, OplmRMSNorm)
 _PER_HEAD_MUON_NAMES = ("q_proj.weight", "k_proj.weight", "v_proj.weight")
 _PER_HEAD_MUON_SUFFIXES = tuple(f".{name}" for name in _PER_HEAD_MUON_NAMES)
+_PER_HEAD_MUON_QK_NAMES = ("q_proj.weight", "k_proj.weight")
+_PER_HEAD_MUON_QK_SUFFIXES = tuple(f".{name}" for name in _PER_HEAD_MUON_QK_NAMES)
 
 
 def _muon_num_heads(
-    name: str, param: torch.Tensor, model_config: OplmConfig, cfg: TrainConfig
+    name: str,
+    param: torch.Tensor,
+    model_config: OplmConfig,
+    cfg: TrainConfig,
+    enclosing: nn.Module | None = None,
 ) -> int:
     """Return the per-head orthogonalization split count for one Muon parameter."""
     if not cfg.muon_per_head:
         return 1
-    if name not in _PER_HEAD_MUON_NAMES and not name.endswith(_PER_HEAD_MUON_SUFFIXES):
-        return 1
-    num_heads = int(getattr(model_config, "num_attention_heads", 1))
+    if hasattr(model_config, "num_attention_heads"):
+        if name not in _PER_HEAD_MUON_NAMES and not name.endswith(_PER_HEAD_MUON_SUFFIXES):
+            return 1
+        num_heads = int(getattr(model_config, "num_attention_heads", 1))
+        label = f"num_attention_heads={num_heads}"
+    else:
+        if name not in _PER_HEAD_MUON_QK_NAMES and not name.endswith(_PER_HEAD_MUON_QK_SUFFIXES):
+            return 1
+        num_heads = int(getattr(enclosing, "heads", None) or 1)
+        label = f"heads={num_heads}"
     if num_heads <= 1:
         return 1
     if param.shape[0] % num_heads != 0:
         raise ValueError(
             f"Per-head Muon parameter {name!r} has {param.shape[0]} output rows, "
-            f"not divisible by num_attention_heads={num_heads}"
+            f"not divisible by {label}"
         )
     return num_heads
 
@@ -186,8 +199,9 @@ def partition_optimizer_params(
     # by module type and tags rather than brittle name substrings. Tied weights
     # (e.g. embed_tokens + lm_head.decoder) keep the first module visited
     # (nn.Embedding) via setdefault.
+    named_mods = dict(model.named_modules())
     owner: dict[int, tuple[nn.Module, str]] = {}
-    for mod in model.modules():
+    for mod in named_mods.values():
         for attr, p in mod.named_parameters(recurse=False):
             owner.setdefault(id(p), (mod, attr))
 
@@ -221,8 +235,12 @@ def partition_optimizer_params(
             and param.ndim == 2
             and min(param.shape) > 1  # keep degenerate rank-1 2D weights (e.g. (16, 1)) on AdamW
             and not name.startswith(("lm_head.", "evo_head."))
+            and not getattr(parent, "_is_sigmoid_gate", False)
+            and not getattr(parent, "_is_adaln", False)
+            and not getattr(parent, "_is_output_head", False)
         ):
-            num_heads = _muon_num_heads(name, param, model_config, cfg)
+            enclosing = named_mods.get(name.rsplit(".", 2)[0]) if name.count(".") >= 2 else None
+            num_heads = _muon_num_heads(name, param, model_config, cfg, enclosing=enclosing)
             muon_buckets.setdefault((depth_mult * evo_mult, num_heads), []).append(param)
             continue
         elif cfg.weight_decay:

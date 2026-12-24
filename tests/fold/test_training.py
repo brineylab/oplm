@@ -578,3 +578,240 @@ def test_freeze_trunk_trains_only_confidence_head_and_skips_diffusion_training(
     assert len(denoise_grad_flags) == 4
     assert not any(denoise_grad_flags)
     assert [m["train/diffusion_mse"] for _, m in callback.train_logs] == [0.0, 0.0]
+
+
+def test_load_initial_head_additive_stage2_and_strict_mismatch(tmp_path: Path) -> None:
+    """Stage-1 -> Stage-2 allows edr/confidence False->True and rejects all other mismatches."""
+    from safetensors.torch import load_file, save_file
+
+    stage1_dir = tmp_path / "stage1"
+    stage1_cfg = build_fold_config(
+        FoldRunConfig(model={**TINY_FOLD_MODEL, "edr_enabled": False, "confidence_enabled": False}),
+        lm=tiny_lm(),
+    )
+    source = OplmForFolding(stage1_cfg)
+    source.save_pretrained(stage1_dir)
+    assert source.structure_head.edr_proj is None and source.confidence_head is None
+
+    stage2_cfg = build_fold_config(
+        FoldRunConfig(
+            model={
+                **TINY_FOLD_MODEL,
+                "edr_enabled": True,
+                "edr_eval_passes": 3,
+                "edr_train_max_passes": 6,
+                "edr_sigma_threshold": 12.0,
+                "recurrence_distribution": "uniform",
+                "confidence_enabled": True,
+            }
+        ),
+        lm=tiny_lm(),
+    )
+    loaded = load_initial_head(stage1_dir, stage2_cfg)
+    assert loaded.config.edr_enabled is True and loaded.config.confidence_enabled is True
+    assert loaded.config.edr_eval_passes == 3
+    assert loaded.config.recurrence_distribution == "uniform"
+    assert loaded.structure_head.edr_proj is not None
+    assert loaded.structure_head.edr_norm is not None
+    assert torch.equal(
+        loaded.structure_head.edr_proj.weight,
+        torch.zeros_like(loaded.structure_head.edr_proj.weight),
+    )
+    assert torch.equal(
+        loaded.structure_head.edr_norm.weight,
+        torch.ones_like(loaded.structure_head.edr_norm.weight),
+    )
+    assert loaded.confidence_head is not None
+    assert torch.equal(
+        loaded.confidence_head.plddt_weight,
+        torch.zeros_like(loaded.confidence_head.plddt_weight),
+    )
+    for k, v in source.state_dict().items():
+        assert torch.equal(v, loaded.state_dict()[k]), k
+
+    # Architecture mismatch still raises ValueError.
+    diff_trimul = build_fold_config(
+        FoldRunConfig(
+            model={
+                **TINY_FOLD_MODEL,
+                "edr_enabled": True,
+                "confidence_enabled": True,
+                "trimul_hidden_width": 16,
+            }
+        ),
+        lm=tiny_lm(),
+    )
+    with pytest.raises(ValueError, match="trimul_hidden_width"):
+        load_initial_head(stage1_dir, diff_trimul)
+
+    # Disabling previously enabled features (True -> False) is rejected.
+    stage2_dir = tmp_path / "stage2"
+    loaded.save_pretrained(stage2_dir)
+    with pytest.raises(ValueError, match="edr_enabled"):
+        load_initial_head(stage2_dir, stage1_cfg)
+
+    # Unexpected key is rejected.
+    extra_dir = tmp_path / "extra"
+    stage2_tensors = load_file(str(stage2_dir / "model.safetensors"))
+    extra_dir.mkdir()
+    (extra_dir / "config.json").write_text((stage2_dir / "config.json").read_text())
+    save_file(
+        {**stage2_tensors, "bogus.weight": torch.zeros(1)},
+        str(extra_dir / "model.safetensors"),
+    )
+    with pytest.raises(ValueError, match="unexpected_keys"):
+        load_initial_head(extra_dir, stage2_cfg)
+
+    # Missing non-allowed key is rejected even when additive transitions are active.
+    missing_dir = tmp_path / "missing"
+    stage1_tensors = load_file(str(stage1_dir / "model.safetensors"))
+    missing_dir.mkdir()
+    (missing_dir / "config.json").write_text((stage1_dir / "config.json").read_text())
+    save_file(
+        {k: v for k, v in stage1_tensors.items() if k != "distogram_head.weight"},
+        str(missing_dir / "model.safetensors"),
+    )
+    with pytest.raises(ValueError, match="distogram_head.weight"):
+        load_initial_head(missing_dir, stage2_cfg)
+
+    # Shape mismatch is rejected with ValueError before loading.
+    bad_shape_dir = tmp_path / "bad_shape"
+    bad_shape_dir.mkdir()
+    (bad_shape_dir / "config.json").write_text((stage1_dir / "config.json").read_text())
+    save_file(
+        {**stage1_tensors, "distogram_head.weight": torch.zeros(2, 2)},
+        str(bad_shape_dir / "model.safetensors"),
+    )
+    with pytest.raises(ValueError, match="shape"):
+        load_initial_head(bad_shape_dir, stage2_cfg)
+
+
+def test_build_fold_config_no_lm_validation() -> None:
+    """fold.lm=None sets use_lm=False and rejects conflicting explicit use_lm flags."""
+    cfg_no_lm = build_fold_config(FoldRunConfig(lm=None, model=dict(TINY_FOLD_MODEL)))
+    assert cfg_no_lm.use_lm is False and cfg_no_lm.lm_name_or_path is None
+    with pytest.raises(ValueError, match="use_lm"):
+        build_fold_config(FoldRunConfig(lm=None, model={**TINY_FOLD_MODEL, "use_lm": True}))
+    with pytest.raises(ValueError, match="use_lm"):
+        build_fold_config(FoldRunConfig(lm="x", model={**TINY_FOLD_MODEL, "use_lm": False}))
+
+
+def test_build_model_no_lm_and_stage1_confidence_freeze(
+    tmp_path: Path, fixture_dataset: Path, lm_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run.lm=None skips LM loading; loss_confidence=0.0 freezes confidence_head for DDP."""
+    from accelerate import PartialState
+
+    configure_accelerator_device("cpu", monkeypatch)
+    PartialState(cpu=True)
+
+    cfg = tiny_fold_run_cfg(tmp_path / "nolm", fixture_dataset, lm_dir, batch_size=1)
+    assert cfg.fold is not None
+    cfg.fold.lm = None
+    cfg.fold.loss_confidence = 0.0
+    cfg.fold.crop_size = 10
+    cfg.fold.atom_bucket_multiple = 64
+
+    task = FoldTask()
+    model = task.build_model(cfg, None)
+    assert isinstance(model, OplmForFolding)
+    assert model.config.use_lm is False
+    assert model.lm is None and model.language_model is None and model.lm_encoder is None
+    assert model.confidence_head is not None
+    assert all(not p.requires_grad for p in model.confidence_head.parameters())
+    assert model.confidence_head.training is False
+
+    # Default pad_tokens_to_multiple=None after CPU build_model stays at 1 (no forced 128 pad).
+    loader = task.build_dataloader(cfg)
+    batch = next(iter(loader))
+    assert batch.features.token_mask.shape[1] == 10
+    assert batch.features.atom_mask.shape[1] % 64 == 0
+    assert batch.features.atom_mask.shape[1] < 10 * 24
+
+    res = task.step(model, batch)
+    assert torch.isfinite(res.loss)
+    res.loss.backward()
+    assert all(p.grad is None for p in model.confidence_head.parameters())
+    assert all(
+        p.grad is not None and torch.isfinite(p.grad).all()
+        for p in model.parameters()
+        if p.requires_grad
+    )
+
+
+def test_build_dataloader_explicit_pad_tokens_to_multiple(
+    tmp_path: Path, fixture_dataset: Path, lm_dir: Path
+) -> None:
+    """Explicit pad_tokens_to_multiple and atom_bucket_multiple flow into collate_rows."""
+    cfg = tiny_fold_run_cfg(tmp_path / "bucket", fixture_dataset, lm_dir, batch_size=1)
+    assert cfg.fold is not None
+    cfg.fold.crop_size = 10
+    cfg.fold.atom_bucket_multiple = 64
+    cfg.fold.pad_tokens_to_multiple = 16
+    batch = next(iter(FoldTask().build_dataloader(cfg)))
+    assert batch.features.token_mask.shape[1] == 16
+    assert batch.features.atom_mask.shape[1] % 64 == 0
+
+
+def test_step_draws_rank_identical_edr_passes_and_uniform_loops(
+    tmp_path: Path, fixture_dataset: Path, lm_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EDR passes and uniform loop counts stay rank-identical and resume cleanly."""
+    from accelerate import PartialState
+
+    configure_accelerator_device("cpu", monkeypatch)
+    PartialState(cpu=True)
+
+    cfg = tiny_fold_run_cfg(tmp_path / "edr", fixture_dataset, lm_dir, seed=13, batch_size=1)
+    cfg.train.gradient_accumulation_steps = 2
+    assert cfg.fold is not None and cfg.fold.model is not None
+    cfg.fold.lm = None
+    cfg.fold.loss_confidence = 0.0
+    cfg.fold.model = {
+        **cfg.fold.model,
+        "edr_enabled": True,
+        "edr_train_max_passes": 5,
+        "recurrence_distribution": "uniform",
+        "recurrence_min_loops": 2,
+        "recurrence_max_loops": 5,
+    }
+    task0 = FoldTask()
+    model0 = task0.build_model(cfg, None)
+    task1 = FoldTask()
+    model1 = task1.build_model(cfg, None)
+    batch = next(iter(task0.build_dataloader(cfg)))
+
+    def spy(model: OplmForFolding) -> list[tuple[int | None, int | None]]:
+        seen: list[tuple[int | None, int | None]] = []
+        orig = model.forward
+
+        def wrapped(*args, **kwargs):
+            seen.append((kwargs.get("num_loops"), kwargs.get("edr_passes")))
+            return orig(*args, **kwargs)
+
+        monkeypatch.setattr(model, "forward", wrapped)
+        return seen
+
+    seen0 = spy(model0)
+    seen1 = spy(model1)
+    with torch.no_grad():
+        for i in range(16):
+            torch.manual_seed(10 + i)
+            task0.step(model0, batch)
+            torch.manual_seed(900 + i)
+            task1.step(model1, batch)
+
+    assert seen0 == seen1
+    assert all(loops is not None and 2 <= loops <= 5 for loops, _ in seen0)
+    assert all(passes is not None and 1 <= passes <= 5 for _, passes in seen0)
+    assert len({loops for loops, _ in seen0}) > 1
+    assert len({passes for _, passes in seen0}) > 1
+
+    # Resume at global_step=3 with accum=2 -> micro_step=6.
+    task1.sync_aux_schedule(global_step=3, fresh_start=True)
+    seen1.clear()
+    with torch.no_grad():
+        for i in range(4):
+            torch.manual_seed(300 + i)
+            task1.step(model1, batch)
+    assert seen1 == seen0[6:10]

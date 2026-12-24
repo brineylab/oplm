@@ -70,6 +70,7 @@ class LanguageModelShim(nn.Module):
             self.layer_gate = nn.Linear(
                 config.lm_hidden_size, config.lm_num_hidden_states, bias=True
             )
+            self.layer_gate._is_output_head = True  # ty: ignore[unresolved-attribute]  # read by optim
         elif self.mix_type != "last_layer":
             raise ValueError(
                 f"Unknown lm_mix_type {self.mix_type!r}; "
