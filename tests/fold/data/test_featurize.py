@@ -104,6 +104,20 @@ def test_token_padding_and_atom_budget() -> None:
     assert f.lm_rows[0, 3:].eq(0).all()
     with pytest.raises(ValueError, match="pad_tokens_to"):
         featurize([ChainSpec("MKV", "A")], pad_tokens_to=2)
+    with pytest.raises(ValueError, match="atom_pad_multiple"):
+        featurize([ChainSpec("MKV", "A")], atom_pad_multiple=0)
+    with pytest.raises(ValueError, match="atom_pad_multiple"):
+        featurize([ChainSpec("MKV", "A")], atom_pad_multiple=-8)
+
+
+def test_featurize_complex_rejects_nonpositive_atom_pad_multiple(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    c = parsed("1l2y")
+    with pytest.raises(ValueError, match="atom_pad_multiple"):
+        featurize_complex(c, atom_pad_multiple=0)
+    with pytest.raises(ValueError, match="atom_pad_multiple"):
+        featurize_complex(c, atom_pad_multiple=-4)
 
 
 def test_to_device_and_custom_conformers() -> None:

@@ -10,7 +10,7 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from oplm.data.sequence.dataset import ShardedProteinDataset
-from oplm.fold.data.complex import table_row_to_complex
+from oplm.fold.data.complex import _REQUIRED_ROW_KEYS, table_row_to_complex
 from oplm.fold.data.vocab import MolType
 
 if TYPE_CHECKING:
@@ -80,34 +80,72 @@ def load_targets(
     shards = ShardedProteinDataset._discover_shards(src)
     name = src.stem if target_set is None else target_set
 
-    candidates: list[tuple[MolecularComplex, int]] = []
-    for shard in shards:
+    _metadata_columns = ["id", "chain_ids", "chain_mol_types", "protein_sequences"]
+    # (entry_id, chain_id, seq_len, shard_idx, rg_idx, row_idx, chain_idx)
+    candidates: list[tuple[str, str, int, int, int, int, int]] = []
+    for shard_idx, shard in enumerate(shards):
         pf = pq.ParquetFile(shard)
+        missing = [key for key in _REQUIRED_ROW_KEYS if key not in pf.schema_arrow.names]
+        if missing:
+            raise ValueError(f"missing required STRUCTURE_SCHEMA columns: {', '.join(missing)}")
         for rg_idx in range(pf.num_row_groups):
-            rg_table = pf.read_row_group(rg_idx)
-            for row_idx in range(rg_table.num_rows):
-                complex = table_row_to_complex(rg_table, row_idx)
-                for chain_idx, ch in enumerate(complex.chains):
-                    if ch.mol_type == MolType.PROTEIN and ch.protein_sequence:
-                        candidates.append((complex, chain_idx))
-    candidates.sort(key=lambda item: (item[0].id, item[0].chains[item[1]].chain_id))
+            rg_meta = pf.read_row_group(rg_idx, columns=_metadata_columns)
+            ids = rg_meta.column("id").to_pylist()
+            chain_ids_col = rg_meta.column("chain_ids").to_pylist()
+            chain_mol_types_col = rg_meta.column("chain_mol_types").to_pylist()
+            protein_seqs_col = rg_meta.column("protein_sequences").to_pylist()
+            for row_idx in range(rg_meta.num_rows):
+                raw_id = ids[row_idx]
+                cids = chain_ids_col[row_idx]
+                cmts = chain_mol_types_col[row_idx]
+                seqs = protein_seqs_col[row_idx]
+                if raw_id is None or cids is None or cmts is None or seqs is None:
+                    raise ValueError(
+                        f"null required metadata value in {shard} row group {rg_idx} row {row_idx}"
+                    )
+                entry_id = str(raw_id)
+                for chain_idx, (cid, mt, seq) in enumerate(zip(cids, cmts, seqs, strict=True)):
+                    if int(mt) == MolType.PROTEIN and seq:
+                        candidates.append(
+                            (entry_id, str(cid), len(seq), shard_idx, rg_idx, row_idx, chain_idx)
+                        )
+            del rg_meta
+    candidates.sort(key=lambda item: (item[0], item[1]))
 
     coverage = TargetCoverage(target_set=name, listed=len(candidates))
-    eligible: list[tuple[MolecularComplex, int]] = []
-    for complex, chain_idx in candidates:
-        ch = complex.chains[chain_idx]
-        if max_length is not None and len(ch.protein_sequence) > max_length:
-            coverage.skipped[f"{complex.id}_{ch.chain_id}"] = (
-                f"length {len(ch.protein_sequence)} > max_length {max_length}"
+    eligible: list[tuple[str, str, int, int, int, int, int]] = []
+    for item in candidates:
+        entry_id, chain_id, seq_len = item[0], item[1], item[2]
+        if max_length is not None and seq_len > max_length:
+            coverage.skipped[f"{entry_id}_{chain_id}"] = (
+                f"length {seq_len} > max_length {max_length}"
             )
         else:
-            eligible.append((complex, chain_idx))
+            eligible.append(item)
     if limit is not None:
         eligible = eligible[:limit]
 
+    by_rg: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
+    for out_idx, item in enumerate(eligible):
+        by_rg.setdefault((item[3], item[4]), []).append((out_idx, item[5], item[6]))
+
+    loaded: list[EvalTarget | None] = [None] * len(eligible)
+    prev_shard: int | None = None
+    pf_sel: pq.ParquetFile | None = None
+    for shard_idx, rg_idx in sorted(by_rg):
+        if shard_idx != prev_shard:
+            pf_sel = pq.ParquetFile(shards[shard_idx])
+            prev_shard = shard_idx
+        assert pf_sel is not None
+        rg_table = pf_sel.read_row_group(rg_idx)
+        for out_idx, row_idx, chain_idx in by_rg[(shard_idx, rg_idx)]:
+            complex = table_row_to_complex(rg_table, row_idx)
+            loaded[out_idx] = _chain_target(complex, chain_idx, name)
+        del rg_table
+
     targets: list[EvalTarget] = []
-    for complex, chain_idx in eligible:
-        target = _chain_target(complex, chain_idx, name)
+    for target in loaded:
+        assert target is not None
         if int(target.resolved[target.ca_index].sum()) < 3:
             coverage.skipped[target.key] = "fewer than 3 resolved CA atoms"
         else:

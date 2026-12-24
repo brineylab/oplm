@@ -379,6 +379,8 @@ class ConfidenceHead(nn.Module):
                 # trimul in fp32 at twice the memory (docs/FOLD.md, *Inference memory and maximum
                 # length*). Training and inference both come through here.
                 trunk_in = pair.to(torch.bfloat16) if pair.is_cuda else pair
+                if self.single_residual:
+                    del pair
                 if self.is_pairformer:
                     assert self.s_init_proj is not None and s_inputs is not None
                     s_init = self.s_init_proj(s_inputs.float()).to(trunk_in.dtype)
@@ -387,8 +389,12 @@ class ConfidenceHead(nn.Module):
                     )
                 else:
                     delta = self.folding_trunk(trunk_in, pair_mask)
-            scored = delta.float() if self.single_residual else pair + delta.float()
-            del pair, trunk_in, delta
+            if self.single_residual:
+                scored = delta.float()
+                del trunk_in, delta
+            else:
+                scored = pair + delta.float()
+                del pair, trunk_in, delta
 
         if self.is_pairformer:
             assert s_conf is not None

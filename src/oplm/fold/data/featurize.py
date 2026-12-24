@@ -299,6 +299,8 @@ def featurize(
         ValueError: ``pad_tokens_to`` is smaller than the token count, a chain is empty, or
             two chains (after ``copies`` expansion to ``ID``, ``ID_2``, ...) share an id.
     """
+    if atom_pad_multiple < 1:
+        raise ValueError(f"atom_pad_multiple must be >= 1, got {atom_pad_multiple}")
     table = conformers or ReferenceConformers.load()
     expanded = _expand_chains(chains)
     if any(not seq for _, seq, _, _ in expanded):
@@ -401,6 +403,8 @@ def featurize_complex(
     L = n_tokens if pad_tokens_to is None else pad_tokens_to
     if n_tokens > L:
         raise ValueError(f"pad_tokens_to={pad_tokens_to} < token count {n_tokens}")
+    if atom_pad_multiple < 1:
+        raise ValueError(f"atom_pad_multiple must be >= 1, got {atom_pad_multiple}")
     if max_chain_length is not None and max_chain_length < 1:
         raise ValueError(f"max_chain_length must be >= 1, got {max_chain_length}")
     n_atoms = complex.num_atoms

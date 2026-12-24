@@ -61,14 +61,14 @@ Parameters are `norm_start`, `norm_mix` (LayerNorm or RMSNorm per `norm_type`, e
 AdamW), `proj_emit` (`ch -> cz`), and `proj_gate` (`cz -> cz`). The staged reference forward has
 three stages:
 
-1. `trimul_pre` (pointwise): fp32-internal LayerNorm, signal and gate projections, sigmoid gate,
+1. `trimul_pre` (pointwise): fp32-internal norm, signal and gate projections, sigmoid gate,
    pair mask → `left`, `right`, `zn`.
 2. `trimul_contract` (the only cross-row/column op): outgoing
    `out[i,j] = Σ_k left[i,k]·right[j,k]`, incoming `out[i,j] = Σ_k left[k,i]·right[k,j]`, fp32
    accumulation, chunked over output rows (`chunk_size`, default 64). Chunking bounds forward /
    no-grad memory only; under autograd the reference saves both fp32 operands. The pair block must
    be square (`I == J`).
-3. `trimul_post` (pointwise): fp32-internal LayerNorm, `proj_emit`, output gate.
+3. `trimul_post` (pointwise): fp32-internal norm, `proj_emit`, output gate.
 
 Stages 1 and 3 are block-local by construction (tested on random sub-blocks), preserving the
 discipline required for future Fold-CP sharding.
@@ -373,9 +373,10 @@ selecting **width 256** (`configs/fold/proof-w256.yaml`).
 
 ## Held-out monomer evaluation
 
-**Metrics** (`oplm.fold.eval.metrics`). Predicted and reference atoms correspond by index because
-both come from the same entity sequence and packaged conformer templates; unresolved reference
-atoms are never scored.
+**Metrics** (`oplm.fold.eval.metrics`). Reference atoms are stored pre-tokenized in
+`STRUCTURE_SCHEMA` v2 (`target.coords`), which aligns by index with `featurize()` conformer
+templates for canonical protein chains (`score_result` verifies coordinate shape equality);
+unresolved reference atoms are never scored.
 
 - **TM-score**: resolved CA atoms normalized by resolved CA count, `d0 = 1.24·(L−15)^⅓ − 1.8`
   (`0.5` for `L ≤ 21`), fragment-seeded iterative superposition matching TM-align to machine

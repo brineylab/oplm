@@ -64,6 +64,8 @@ class LanguageModelShim(nn.Module):
     def __init__(self, config: FoldConfig) -> None:
         super().__init__()
         self.mix_type = config.lm_mix_type
+        self.layer_weights = None
+        self.layer_gate = None
         if self.mix_type == "static_softmax":
             self.layer_weights = nn.Parameter(torch.zeros(config.lm_num_hidden_states))
         elif self.mix_type == "input_gated":
@@ -89,18 +91,18 @@ class LanguageModelShim(nn.Module):
 
     def mix(self, hidden_states: Tensor) -> Tensor:
         """Per-state norm, configured layer mix, then bias-free projection."""
+        if self.mix_type == "last_layer":
+            return self.pair_proj(self.pair_input_norm(hidden_states[:, :, -1, :]))
         normed = self.pair_input_norm(hidden_states)
         if self.mix_type == "static_softmax":
             assert self.layer_weights is not None
             weights = torch.softmax(self.layer_weights.float(), dim=0).to(normed.dtype)
             mixed = torch.einsum("k,blkd->bld", weights, normed)
-        elif self.mix_type == "input_gated":
+        else:
             assert self.layer_gate is not None
             logits = self.layer_gate(normed[:, :, -1, :]).float()
             weights = torch.softmax(logits, dim=-1).to(normed.dtype)
             mixed = torch.einsum("blk,blkd->bld", weights, normed)
-        else:
-            mixed = normed[:, :, -1, :]
         return self.pair_proj(mixed)
 
     def _forward_impl(self, hidden_states: Tensor) -> Tensor:

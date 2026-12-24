@@ -1475,7 +1475,7 @@ def _reject_unknown_fold_model_keys(fold_model_dict: dict[str, Any], fold_config
         for name, p in params.items()
         if name != "self" and p.kind not in (p.VAR_KEYWORD, p.VAR_POSITIONAL)
     }
-    unknown = sorted(set(fold_model_dict) - allowed)
+    unknown = sorted(set(fold_model_dict) - allowed, key=str)
     if unknown:
         raise ValueError(f"unknown FoldConfig key(s) in fold.model: {unknown}")
 

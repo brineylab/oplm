@@ -86,6 +86,8 @@ def atom_budget(crop_size: int, atoms_per_token_budget: int, atom_pad_multiple: 
 
 
 def _pad(t: Tensor, dim: int, size: int, value: float = 0) -> Tensor:
+    if t.shape[dim] > size:
+        raise ValueError(f"cannot pad dim {dim} of length {t.shape[dim]} down to {size}")
     if t.shape[dim] == size:
         return t
     shape = list(t.shape)
@@ -112,6 +114,8 @@ def collate_examples(
         raise ValueError("collate_examples needs at least one example")
     if crop_size < 1:
         raise ValueError(f"crop_size must be >= 1, got {crop_size}")
+    if atoms_per_token_budget < 1:
+        raise ValueError(f"atoms_per_token_budget must be >= 1, got {atoms_per_token_budget}")
     if atom_pad_multiple < 1:
         raise ValueError(f"atom_pad_multiple must be >= 1, got {atom_pad_multiple}")
     if pad_tokens_to_multiple < 1:

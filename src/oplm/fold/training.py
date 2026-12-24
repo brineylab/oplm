@@ -360,6 +360,9 @@ class FoldTask:
         entries = parse_train_configs(cfg.data.train)
         if not entries:
             raise ValueError("cfg.data.train resolved to no datasets; nothing to train on")
+        atom_pad_multiple = int(
+            (run.model or {}).get("atom_pad_multiple", FoldConfig().atom_pad_multiple)
+        )
         sources = [
             StructureDataset(
                 entry.path,
@@ -370,6 +373,7 @@ class FoldTask:
                 shuffle_shards=cfg.data.shuffle_shards,
                 shuffle_rows=cfg.data.shuffle_rows,
                 drop_remainder=cfg.data.drop_last,
+                atom_pad_multiple=atom_pad_multiple,
             )
             for entry in entries
         ]
@@ -383,9 +387,6 @@ class FoldTask:
             )
             if len(sources) > 1
             else sources[0]
-        )
-        atom_pad_multiple = int(
-            (run.model or {}).get("atom_pad_multiple", FoldConfig().atom_pad_multiple)
         )
         if run.pad_tokens_to_multiple is not None:
             pad_tokens_to_multiple = run.pad_tokens_to_multiple

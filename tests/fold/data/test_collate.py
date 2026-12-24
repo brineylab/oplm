@@ -167,6 +167,46 @@ def test_over_budget_and_over_crop_examples_are_rejected(
         collate_examples([ex], crop_size=64, atoms_per_token_budget=1)
     with pytest.raises(ValueError, match="crop_size"):
         collate_examples([ex], crop_size=32)
+    with pytest.raises(ValueError, match="atoms_per_token_budget"):
+        collate_examples([ex], crop_size=64, atoms_per_token_budget=0)
+    with pytest.raises(ValueError, match="atoms_per_token_budget"):
+        collate_examples([ex], crop_size=64, atoms_per_token_budget=-2)
+
+    wide_tok = featurize_complex(parsed("1l2y"), pad_tokens_to=80)
+    with pytest.raises(ValueError, match="cannot pad dim 1"):
+        collate_examples([wide_tok], crop_size=64)
+
+    wide_atom = featurize_complex(parsed("1l2y"), atom_pad_multiple=1024)
+    with pytest.raises(ValueError, match="cannot pad dim 1"):
+        collate_examples([wide_atom], crop_size=32, atoms_per_token_budget=24)
+
+
+def test_collate_zero_atoms_and_bucket_exceeding_budget(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    empty_complex = parsed("1l2y").select_tokens(torch.tensor([], dtype=torch.int64).numpy())
+    ex_empty = featurize_complex(empty_complex)
+    assert int(ex_empty.features.atom_mask.sum()) == 0
+    batch_empty = collate_examples(
+        [ex_empty],
+        crop_size=16,
+        atoms_per_token_budget=24,
+        atom_pad_multiple=32,
+        atom_bucket_multiple=512,
+    )
+    assert batch_empty.features.num_atoms == 384  # capped at budget 16*24=384 rounded to 32 -> 384
+    assert batch_empty.features.atom_mask.sum() == 0
+
+    ex_small = featurize_complex(parsed("1l2y"))
+    # budget = 32 * 8 = 256 < atom_bucket_multiple=512, real atoms (154) <= 256.
+    capped = collate_examples(
+        [ex_small],
+        crop_size=32,
+        atoms_per_token_budget=8,
+        atom_pad_multiple=32,
+        atom_bucket_multiple=512,
+    )
+    assert capped.features.num_atoms == 256
 
 
 def test_collate_rows_unwraps_dataset_rows(parsed: Callable[[str], MolecularComplex]) -> None:

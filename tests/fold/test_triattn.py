@@ -145,6 +145,10 @@ def test_metadata_tags_and_rmsnorm_and_validation() -> None:
         TriangleAttention(32, head_dim=8, num_heads=2, orientation="starting", backend="triton")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="square"):
         m(torch.randn(1, 4, 5, 32))
+    with pytest.raises(ValueError, match="mask must have shape"):
+        m(z, torch.ones(1, 5, 5, 1))
+    with pytest.raises(ValueError, match="mask must have shape"):
+        m(z, torch.ones(1, 4, 5))
 
 
 def test_resolve_triattn_path_and_mocked_cueq_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:

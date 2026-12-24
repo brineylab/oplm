@@ -64,14 +64,15 @@ def _reference_triangle_attention(
 
     Rows with zero valid keys produce exact ``0.0`` (finite in forward and backward).
     """
-    logits = torch.matmul(q.float(), k.float().transpose(-1, -2)) * scale + bias.float()
-    if mask is None:
-        probs = F.softmax(logits, dim=-1)
-    else:
-        any_valid = mask.any(dim=-1, keepdim=True)
-        masked = logits.masked_fill(~mask, float("-inf"))
-        safe = torch.where(any_valid, masked, torch.zeros_like(masked))
-        probs = F.softmax(safe, dim=-1) * any_valid.float()
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        logits = torch.matmul(q.float(), k.float().transpose(-1, -2)) * scale + bias.float()
+        if mask is None:
+            probs = F.softmax(logits, dim=-1)
+        else:
+            any_valid = mask.any(dim=-1, keepdim=True)
+            masked = logits.masked_fill(~mask, float("-inf"))
+            safe = torch.where(any_valid, masked, torch.zeros_like(masked))
+            probs = F.softmax(safe, dim=-1) * any_valid.float()
     return torch.matmul(probs.to(v.dtype), v)
 
 
@@ -188,6 +189,11 @@ class TriangleAttention(nn.Module):
         z_work = z.transpose(1, 2) if self.orientation == "ending" else z
         mask_bool: Tensor | None = None
         if mask is not None:
+            if mask.shape != z.shape[:3]:
+                raise ValueError(
+                    f"TriangleAttention mask must have shape {tuple(z.shape[:3])}, "
+                    f"got {tuple(mask.shape)}"
+                )
             mask_work = mask.transpose(1, 2) if self.orientation == "ending" else mask
             mask_bool = mask_work.to(torch.bool)
 

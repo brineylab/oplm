@@ -131,11 +131,15 @@ def test_dataloader_mixes_sources_with_the_run_seed(
         "a": {"path": str(fixture_dataset), "fraction": 0.5},
         "b": str(fixture_dataset),
     }
+    cfg.fold.model["atom_pad_multiple"] = 64
     loader = FoldTask().build_dataloader(cfg)
     dataset = loader.dataset
     assert isinstance(dataset, InterleavedDataset)
     sources = dataset._datasets
-    assert all(isinstance(s, StructureDataset) and s._seed == 11 for s in sources)
+    assert all(
+        isinstance(s, StructureDataset) and s._seed == 11 and s._atom_pad_multiple == 64
+        for s in sources
+    )
     assert len(dataset) == sum(len(s) for s in sources)
 
 

@@ -186,9 +186,18 @@ def test_lm_shim_handles_zero_protein_chains_and_masks_non_protein(mix_type: str
     shim = LanguageModelShim(cfg)
     if mix_type == "static_softmax":
         assert "layer_weights" in shim.state_dict()
+        assert shim.layer_weights is not None
+        assert shim.layer_gate is None
+    elif mix_type == "input_gated":
+        assert "layer_weights" not in shim.state_dict()
+        assert "layer_weights" not in dict(shim.named_parameters())
+        assert shim.layer_weights is None
+        assert shim.layer_gate is not None
     else:
         assert "layer_weights" not in shim.state_dict()
         assert "layer_weights" not in dict(shim.named_parameters())
+        assert shim.layer_weights is None
+        assert shim.layer_gate is None
     # Full model init must succeed for every mix mode (not assume layer_weights exists).
     _ = OplmForFolding(cfg)
 
@@ -214,11 +223,25 @@ def test_lm_shim_handles_zero_protein_chains_and_masks_non_protein(mix_type: str
     assert hs[0, :2].abs().sum() > 0  # in-window protein tokens populated
     assert hs[0, 2:].abs().sum() == 0  # out-of-window protein, RNA, ligand, and pad strictly zero
 
-    # Verify exact mix math per mode.
+    # Verify exact mix math per mode (and that last_layer only norms (B, L, D)).
     rand_hs = torch.randn(2, 5, 3, 32)
+    seen_norm_shapes: list[tuple[int, ...]] = []
+    norm_hook = shim.pair_input_norm.register_forward_pre_hook(
+        lambda _m, args: seen_norm_shapes.append(tuple(args[0].shape))
+    )
+    try:
+        with torch.no_grad():
+            actual_mix = shim.mix(rand_hs)
+    finally:
+        norm_hook.remove()
+    if mix_type == "last_layer":
+        assert seen_norm_shapes == [(2, 5, 32)]
+    else:
+        assert seen_norm_shapes == [(2, 5, 3, 32)]
     with torch.no_grad():
         normed = shim.pair_input_norm(rand_hs)
         if mix_type == "static_softmax":
+            assert shim.layer_weights is not None
             w = torch.softmax(shim.layer_weights.float(), dim=0).to(normed.dtype)
             expected = shim.pair_proj(torch.einsum("k,blkd->bld", w, normed))
         elif mix_type == "input_gated":
@@ -230,7 +253,7 @@ def test_lm_shim_handles_zero_protein_chains_and_masks_non_protein(mix_type: str
             expected = shim.pair_proj(torch.einsum("blk,blkd->bld", w, normed))
         else:
             expected = shim.pair_proj(normed[:, :, -1, :])
-        torch.testing.assert_close(shim.mix(rand_hs), expected)
+        torch.testing.assert_close(actual_mix, expected)
 
     # Zero-protein batch: must return zeros without calling lm.forward.
     zero_f = replace(

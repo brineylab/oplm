@@ -447,3 +447,25 @@ def test_table_row_to_complex_validates_schema_and_defaults_optional_columns() -
     half_sym = sym_table.drop(["sym_group_offsets"])
     with pytest.raises(ValueError, match="sym_atom_groups and sym_group_offsets"):
         table_row_to_complex(half_sym, 0)
+
+
+def test_compact_sym_groups_rejects_out_of_bounds_or_invalid_offsets() -> None:
+    base = mixed_all_atom_complex()
+    for bad_offsets in (
+        np.asarray([-1, 2, 2], dtype=np.int32),
+        np.asarray([0, 0, 2], dtype=np.int32),
+        np.asarray([0, 2, 0], dtype=np.int32),
+        np.asarray([2, 2, 2], dtype=np.int32),  # ends at 6 > 4
+        np.asarray([0, 2], dtype=np.int32),  # not divisible by 3
+    ):
+        bad = dataclasses.replace(base, sym_group_offsets=bad_offsets)
+        with pytest.raises(ValueError, match="sym_group_offsets"):
+            bad.select_tokens(np.array([4, 5]))
+
+
+def test_table_row_to_complex_rejects_null_required_list_column() -> None:
+    row = complex_to_row(two_chain_protein_complex())
+    row["atom_coords"] = None
+    table = rows_to_table([row])
+    with pytest.raises(ValueError, match="atom_coords.*null"):
+        table_row_to_complex(table, 0)

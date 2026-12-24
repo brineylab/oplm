@@ -228,6 +228,10 @@ def _compact_sym_groups(
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
     if sym_atom_groups is None or sym_group_offsets is None or sym_group_offsets.size == 0:
         return None, None
+    if sym_group_offsets.size % 3 != 0:
+        raise ValueError(
+            f"sym_group_offsets length must be a multiple of 3, got {sym_group_offsets.size}"
+        )
     kept_groups: list[np.ndarray] = []
     kept_offsets: list[int] = []
     cursor = 0
@@ -235,8 +239,24 @@ def _compact_sym_groups(
         start = int(sym_group_offsets[g])
         n_atoms = int(sym_group_offsets[g + 1])
         n_perms = int(sym_group_offsets[g + 2])
-        span = sym_atom_groups[start : start + n_perms * n_atoms]
-        if span.size == 0 or atom_map.size == 0:
+        if start < 0 or n_atoms <= 0 or n_perms <= 0:
+            raise ValueError(
+                f"invalid sym_group_offsets triplet at {g}: "
+                f"(start={start}, n_atoms={n_atoms}, n_perms={n_perms})"
+            )
+        expected = n_perms * n_atoms
+        end = start + expected
+        if end > sym_atom_groups.size:
+            raise ValueError(
+                f"sym_group_offsets triplet at {g} ends at {end}, "
+                f"exceeding sym_atom_groups size {sym_atom_groups.size}"
+            )
+        span = sym_atom_groups[start:end]
+        if span.size != expected:
+            raise ValueError(
+                f"sym_group_offsets triplet at {g} expected {expected} elements, got {span.size}"
+            )
+        if atom_map.size == 0:
             continue
         if np.any(span < 0) or np.any(span >= atom_map.size):
             continue
@@ -529,6 +549,8 @@ def row_to_complex(row: Mapping[str, Any]) -> MolecularComplex:
 
 def _arrow_list_numpy(table: pa.Table, name: str, index: int, dtype: np.dtype[Any]) -> np.ndarray:
     scalar = table.column(name)[index]
+    if not scalar.is_valid:
+        raise ValueError(f"required column {name!r} has null value at row {index}")
     values = cast("pa.ListScalar[Any]", scalar).values
     return np.asarray(values.to_numpy(zero_copy_only=False), dtype=dtype)
 
