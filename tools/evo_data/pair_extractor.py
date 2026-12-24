@@ -28,12 +28,6 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from tools.evo_data.alignment import align_pair, compute_lg_distance
 from tools.evo_data.holdouts import run_mmseqs_screen, run_mmseqs_screen_grouped
-from tools.evo_data.s3_stream import (
-    closing_iterator,
-    is_s3_uri,
-    iter_prefetched_s3_files,
-    list_s3_parquet_uris,
-)
 from tools.evo_data.schemas import (
     BIT_STRUCTURE,
     BIT_TRROSETTA,
@@ -1212,103 +1206,34 @@ def write_bin_sharded_pairs(
     }
 
 
-def _discover_layer1_shards(
-    input_dir: Path | str,
-    *,
-    endpoint_url: str | None = None,
-    s5cmd_bin: str = "s5cmd",
-) -> tuple[bool, list[tuple[str, str | Path]]]:
-    """Discover sorted Layer 1 Parquet shards from a local directory or S3 prefix."""
-    if is_s3_uri(input_dir):
-        uris = list_s3_parquet_uris(
-            str(input_dir),
-            endpoint_url=endpoint_url,
-            pattern="*.parquet",
-            s5cmd_bin=s5cmd_bin,
-        )
-        return True, [(uri.rstrip("/").rsplit("/", 1)[-1], uri) for uri in uris]
-
-    local_dir = Path(input_dir)
-    if not local_dir.is_dir():
-        raise FileNotFoundError(f"input-dir not found: {local_dir}")
-    shards = [p for p in sorted(local_dir.glob("*.parquet")) if not p.name.startswith(".")]
-    if not shards:
-        raise FileNotFoundError(f"No Parquet shards found in {local_dir}")
-    return False, [(p.name, p) for p in shards]
-
-
-def iter_layer1_parquet_shards(
-    input_dir: Path | str,
-    *,
-    endpoint_url: str | None = None,
-    prefetch: int = 1,
-    cache_dir: Path | None = None,
-    s5cmd_bin: str = "s5cmd",
-    skip_stems: set[str] | frozenset[str] = frozenset(),
-) -> Iterator[tuple[str, Path]]:
-    """Yield ``(shard_name, local_path)`` for Layer 1 Parquet shards (local or S3-streamed).
-
-    When ``input_dir`` is an ``s3://`` URI, shards whose stem is in ``skip_stems`` are
-    skipped before downloading, and each downloaded shard is deleted immediately after
-    being yielded.
-
-    Args:
-        input_dir: Local directory or ``s3://`` prefix containing Layer 1 ``*.parquet`` shards.
-        endpoint_url: Optional custom S3 endpoint URL for ``s5cmd``.
-        prefetch: Number of S3 shards to prefetch ahead of consumption (``0`` = synchronous).
-        cache_dir: Optional local directory for transient S3 downloads. When omitted, a
-            temporary directory is created and removed automatically on exit.
-        s5cmd_bin: Executable name or path for ``s5cmd``.
-        skip_stems: Optional set of shard filename stems to skip before downloading/yielding.
-
-    Yields:
-        Tuples ``(shard_name, local_shard_path)`` in deterministic sorted shard order.
-    """
-    is_s3, discovered = _discover_layer1_shards(
-        input_dir, endpoint_url=endpoint_url, s5cmd_bin=s5cmd_bin
-    )
-    pending = [(name, loc) for name, loc in discovered if Path(name).stem not in skip_stems]
-    if not pending:
-        return
-
-    if not is_s3:
-        for name, loc in pending:
-            yield name, Path(loc)
-        return
-
-    pending_uris = [str(loc) for _, loc in pending]
-    owned_tmp_dir: Path | None = None
-    active_cache_dir = cache_dir
-    if active_cache_dir is None:
-        owned_tmp_dir = Path(tempfile.mkdtemp(prefix="evo_s3_l1_cache_"))
-        active_cache_dir = owned_tmp_dir / "shards"
-
-    try:
-        stream = iter_prefetched_s3_files(
-            pending_uris,
-            active_cache_dir,
-            endpoint_url=endpoint_url,
-            prefetch=prefetch,
-            s5cmd_bin=s5cmd_bin,
-        )
-        with closing_iterator(stream):
-            yield from stream
-    finally:
-        if owned_tmp_dir is not None:
-            shutil.rmtree(owned_tmp_dir, ignore_errors=True)
-
-
-def _iter_single_parquet_msas(
-    shard_path: Path,
+def iter_layer1_parquet_msas(
+    input_dir: Path,
     *,
     allowed_seq_ids: set[str] | None = None,
     disallowed_flag_mask: int = 0xFFFF,
     min_depth: int = 2,
 ) -> Iterator[tuple[str, str, str]]:
-    """Yield eligible ``(sequence_id, c30_cluster_id, msa_a3m)`` triples from one shard."""
+    """Stream eligible ``(family_id, c30_cluster_id, msa_a3m)`` triples from Layer 1 Parquets.
+
+    Args:
+        input_dir: Directory containing Layer 1 ``MSA_SCHEMA`` ``*.parquet`` shards.
+        allowed_seq_ids: Optional whitelist of ``sequence_id``s (for Bit 3 val/test splits).
+        disallowed_flag_mask: Bitmask of holdout bits that disqualify a row.
+        min_depth: Minimum ``msa_depth`` required (default ``2``).
+
+    Yields:
+        Tuples ``(sequence_id, c30_cluster_id, msa_a3m)`` sequentially per shard.
+    """
+    if not input_dir.is_dir():
+        raise FileNotFoundError(f"input-dir not found: {input_dir}")
+
+    shards = [p for p in sorted(input_dir.glob("*.parquet")) if not p.name.startswith(".")]
+    if not shards:
+        raise FileNotFoundError(f"No Parquet shards found in {input_dir}")
+
     cols = ["sequence_id", "msa_a3m", "msa_depth", "c30_cluster_id", "holdout_flags"]
-    pf = pq.ParquetFile(shard_path)
-    try:
+    for shard_path in shards:
+        pf = pq.ParquetFile(shard_path)
         for batch in pf.iter_batches(batch_size=10_000, columns=cols):
             sids = batch.column("sequence_id").to_pylist()
             a3ms = batch.column("msa_a3m").to_pylist()
@@ -1330,52 +1255,6 @@ def _iter_single_parquet_msas(
                     continue
                 c30 = str(c30_id) if c30_id else seq_id
                 yield (seq_id, c30, str(a3m_text))
-    finally:
-        del pf
-
-
-def iter_layer1_parquet_msas(
-    input_dir: Path | str,
-    *,
-    allowed_seq_ids: set[str] | None = None,
-    disallowed_flag_mask: int = 0xFFFF,
-    min_depth: int = 2,
-    endpoint_url: str | None = None,
-    prefetch: int = 1,
-    cache_dir: Path | None = None,
-    s5cmd_bin: str = "s5cmd",
-) -> Iterator[tuple[str, str, str]]:
-    """Stream eligible ``(family_id, c30_cluster_id, msa_a3m)`` triples from Layer 1 Parquets.
-
-    Args:
-        input_dir: Local directory or ``s3://`` prefix containing Layer 1 ``MSA_SCHEMA``
-            ``*.parquet`` shards.
-        allowed_seq_ids: Optional whitelist of ``sequence_id``s (for Bit 3 val/test splits).
-        disallowed_flag_mask: Bitmask of holdout bits that disqualify a row.
-        min_depth: Minimum ``msa_depth`` required (default ``2``).
-        endpoint_url: Optional custom S3 endpoint URL when ``input_dir`` is an ``s3://`` URI.
-        prefetch: Number of S3 shards to prefetch ahead of consumption (``0`` = synchronous).
-        cache_dir: Optional local cache directory for transient S3 downloads.
-        s5cmd_bin: Executable name or path for ``s5cmd``.
-
-    Yields:
-        Tuples ``(sequence_id, c30_cluster_id, msa_a3m)`` sequentially per shard.
-    """
-    shard_iter = iter_layer1_parquet_shards(
-        input_dir,
-        endpoint_url=endpoint_url,
-        prefetch=prefetch,
-        cache_dir=cache_dir,
-        s5cmd_bin=s5cmd_bin,
-    )
-    with closing_iterator(shard_iter):
-        for _shard_name, shard_path in shard_iter:
-            yield from _iter_single_parquet_msas(
-                shard_path,
-                allowed_seq_ids=allowed_seq_ids,
-                disallowed_flag_mask=disallowed_flag_mask,
-                min_depth=min_depth,
-            )
 
 
 def iter_a3m_dir_msas(
@@ -1633,7 +1512,6 @@ def _extract_msas_to_pair_buckets(
     workers: int,
     num_buckets: int,
     flush_rows: int,
-    pool: Any | None = None,
 ) -> tuple[int, int, int]:
     """Extract MSAs and spill rows into <= ``num_buckets`` persistent Parquet files."""
     pair_stage_dir.mkdir(parents=True, exist_ok=True)
@@ -1692,10 +1570,10 @@ def _extract_msas_to_pair_buckets(
                 pairs_aligned += n_aligned
                 _record_pairs(result_pairs)
         else:
+            ctx = mp.get_context("spawn")
             batch_size = max(64, workers * 16)
             next_progress_log = 250_000
-            owns_pool = pool is None
-            active_pool = mp.get_context("spawn").Pool(processes=workers) if owns_pool else pool
+            pool = ctx.Pool(processes=workers)
             try:
                 for batch in _iter_batches(msa_iter, batch_size):
                     n_msas += len(batch)
@@ -1713,7 +1591,7 @@ def _extract_msas_to_pair_buckets(
                         for family_id, c30_cluster_id, a3m_text in batch
                     ]
                     chunksize = max(1, len(tasks) // (workers * 4))
-                    for result_pairs, n_aligned in active_pool.map(
+                    for result_pairs, n_aligned in pool.map(
                         _extract_msa_worker, tasks, chunksize=chunksize
                     ):
                         pairs_aligned += n_aligned
@@ -1724,226 +1602,15 @@ def _extract_msas_to_pair_buckets(
                             f"{pairs_aligned:,} aligned, {extracted_total:,} filtered pairs."
                         )
                         next_progress_log += 250_000
-                if owns_pool:
-                    active_pool.close()
+                pool.close()
             except BaseException:
-                if owns_pool:
-                    active_pool.terminate()
+                pool.terminate()
                 raise
             finally:
-                if owns_pool:
-                    active_pool.join()
+                pool.join()
 
         for bucket_idx in range(num_buckets):
             _flush_dict_bucket(bucket_idx)
-
-    return extracted_total, pairs_aligned, n_msas
-
-
-def _load_shard_done_marker(
-    done_path: Path,
-    shard_stem: str,
-    shard_out_dir: Path,
-) -> tuple[int, int, int] | None:
-    """Validate an existing Stage-1 shard done marker and return ``(msas, aligned, extracted)``."""
-    if not done_path.is_file():
-        return None
-    try:
-        data = json.loads(done_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict) or data.get("shard") != shard_stem:
-        return None
-    try:
-        msas = int(data["msas"])
-        aligned = int(data["aligned"])
-        extracted = int(data["extracted"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    if msas < 0 or aligned < 0 or extracted < 0:
-        return None
-    if extracted > 0 and (
-        not shard_out_dir.is_dir()
-        or not any(
-            p.is_file() and not p.name.startswith(".") for p in shard_out_dir.glob("b*.parquet")
-        )
-    ):
-        return None
-    return msas, aligned, extracted
-
-
-def _extract_shards_to_pair_buckets(
-    input_dir: Path | str,
-    pair_stage_dir: Path,
-    *,
-    source: str,
-    max_proposals: int,
-    max_retained: int,
-    seed: int,
-    align_backend: str,
-    workers: int,
-    num_buckets: int,
-    flush_rows: int,
-    allowed_seq_ids: set[str] | None,
-    disallowed_flag_mask: int,
-    min_depth: int,
-    endpoint_url: str | None = None,
-    prefetch: int = 1,
-    s3_cache_dir: Path | None = None,
-    s5cmd_bin: str = "s5cmd",
-) -> tuple[int, int, int]:
-    """Extract Layer 1 shards with per-shard Stage-1 checkpointing and worker-pool reuse."""
-    is_s3, discovered = _discover_layer1_shards(
-        input_dir, endpoint_url=endpoint_url, s5cmd_bin=s5cmd_bin
-    )
-    shards_root = pair_stage_dir / "shards"
-    done_root = pair_stage_dir / "done"
-    shards_root.mkdir(parents=True, exist_ok=True)
-    done_root.mkdir(parents=True, exist_ok=True)
-
-    stage_cfg_path = pair_stage_dir / "stage_config.json"
-    expected_cfg = {
-        "num_buckets": num_buckets,
-        "seed": seed,
-        "source": source,
-        "max_proposals": max_proposals,
-    }
-    has_existing_markers = any(
-        p.is_file() and not p.name.startswith(".") and p.suffix == ".json"
-        for p in done_root.iterdir()
-    )
-    if has_existing_markers and stage_cfg_path.is_file():
-        saved_cfg = json.loads(stage_cfg_path.read_text(encoding="utf-8"))
-        for cfg_key, expected_val in expected_cfg.items():
-            if saved_cfg.get(cfg_key) != expected_val:
-                raise ValueError(
-                    f"Resume work dir {pair_stage_dir.parent} Stage-1 config mismatch on "
-                    f"{cfg_key!r}: checkpoint has {saved_cfg.get(cfg_key)!r}, "
-                    f"current run has {expected_val!r}"
-                )
-    if not stage_cfg_path.is_file() or not has_existing_markers:
-        _atomic_write_text(stage_cfg_path, json.dumps(expected_cfg, indent=2) + "\n")
-
-    discovered_stems = {Path(name).stem for name, _ in discovered}
-    for done_entry in done_root.iterdir():
-        if done_entry.name.startswith("."):
-            done_entry.unlink(missing_ok=True)
-            continue
-        if done_entry.suffix == ".json" and done_entry.stem not in discovered_stems:
-            raise ValueError(
-                f"Resume work dir {pair_stage_dir.parent} contains checkpoint marker "
-                f"{done_entry.name!r} not present in input {input_dir!r}"
-            )
-
-    completed_stems: set[str] = set()
-    pending: list[tuple[str, str | Path]] = []
-    extracted_total = 0
-    pairs_aligned = 0
-    n_msas = 0
-
-    for shard_name, loc in discovered:
-        shard_stem = Path(shard_name).stem
-        done_path = done_root / f"{shard_stem}.json"
-        shard_out_dir = shards_root / shard_stem
-        saved = _load_shard_done_marker(done_path, shard_stem, shard_out_dir)
-        if saved is not None:
-            saved_msas, saved_aligned, saved_extracted = saved
-            n_msas += saved_msas
-            pairs_aligned += saved_aligned
-            extracted_total += saved_extracted
-            completed_stems.add(shard_stem)
-            continue
-
-        done_path.unlink(missing_ok=True)
-        if shard_out_dir.exists():
-            shutil.rmtree(shard_out_dir)
-        pending.append((shard_name, loc))
-
-    for child in list(shards_root.iterdir()):
-        if child.name not in completed_stems:
-            if child.is_dir():
-                shutil.rmtree(child, ignore_errors=True)
-            else:
-                child.unlink(missing_ok=True)
-
-    _log(
-        f"Stage 1 shards: {len(discovered)} total, {len(completed_stems)} completed (resumed), "
-        f"{len(pending)} pending."
-    )
-    if not pending:
-        return extracted_total, pairs_aligned, n_msas
-
-    shard_stream: Iterator[tuple[str, Path]]
-    if is_s3:
-        if s3_cache_dir is None:
-            raise ValueError("s3_cache_dir must be provided when streaming from S3")
-        shard_stream = iter_prefetched_s3_files(
-            [str(loc) for _, loc in pending],
-            s3_cache_dir,
-            endpoint_url=endpoint_url,
-            prefetch=prefetch,
-            s5cmd_bin=s5cmd_bin,
-        )
-    else:
-        shard_stream = ((name, Path(loc)) for name, loc in pending)
-
-    pool = mp.get_context("spawn").Pool(processes=workers) if workers > 1 else None
-    done_count = len(completed_stems)
-    try:
-        with closing_iterator(shard_stream):
-            for shard_name, local_shard_path in shard_stream:
-                shard_stem = Path(shard_name).stem
-                shard_out_dir = shards_root / shard_stem
-                if shard_out_dir.exists():
-                    shutil.rmtree(shard_out_dir)
-
-                shard_msas_iter = _iter_single_parquet_msas(
-                    local_shard_path,
-                    allowed_seq_ids=allowed_seq_ids,
-                    disallowed_flag_mask=disallowed_flag_mask,
-                    min_depth=min_depth,
-                )
-                shard_extracted, shard_aligned, shard_msas = _extract_msas_to_pair_buckets(
-                    shard_msas_iter,
-                    shard_out_dir,
-                    source=source,
-                    max_proposals=max_proposals,
-                    max_retained=max_retained,
-                    seed=seed,
-                    align_backend=align_backend,
-                    workers=workers,
-                    num_buckets=num_buckets,
-                    flush_rows=flush_rows,
-                    pool=pool,
-                )
-                marker = {
-                    "shard": shard_stem,
-                    "msas": shard_msas,
-                    "aligned": shard_aligned,
-                    "extracted": shard_extracted,
-                }
-                _atomic_write_text(
-                    done_root / f"{shard_stem}.json",
-                    json.dumps(marker) + "\n",
-                )
-                n_msas += shard_msas
-                pairs_aligned += shard_aligned
-                extracted_total += shard_extracted
-                done_count += 1
-                _log(
-                    f"Shard {shard_stem} done ({done_count}/{len(discovered)}): "
-                    f"{shard_msas:,} MSAs, {shard_aligned:,} aligned, "
-                    f"{shard_extracted:,} filtered pairs."
-                )
-        if pool is not None:
-            pool.close()
-    except BaseException:
-        if pool is not None:
-            pool.terminate()
-        raise
-    finally:
-        if pool is not None:
-            pool.join()
 
     return extracted_total, pairs_aligned, n_msas
 
@@ -1966,8 +1633,6 @@ def _select_spilled_exclusions(
     if extracted_total <= 5_000_000 and extracted_total * 4 <= total_exclude_rows:
         candidate_ids: list[str] = []
         for pq_path in sorted(pair_stage_dir.rglob("*.parquet")):
-            if not pq_path.is_file() or pq_path.name.startswith("."):
-                continue
             pf = pq.ParquetFile(pq_path)
             for batch in pf.iter_batches(batch_size=250_000, columns=["pair_id"]):
                 candidate_ids.extend(
@@ -1997,26 +1662,6 @@ def _select_spilled_exclusions(
     return _CompactPairIdSet.from_parquet_dirs(exclude_dirs), total_exclude_rows
 
 
-def _collect_pair_stage_bucket_groups(pair_stage_dir: Path) -> list[tuple[str, list[Path]]]:
-    """Group ``pair_stage`` bucket files by bucket name across flat and per-shard layouts."""
-    grouped: dict[str, list[Path]] = defaultdict(list)
-
-    for pq_path in sorted(pair_stage_dir.glob("b*.parquet")):
-        if pq_path.is_file() and not pq_path.name.startswith("."):
-            grouped[pq_path.name].append(pq_path)
-
-    shards_root = pair_stage_dir / "shards"
-    if shards_root.is_dir():
-        for shard_dir in sorted(shards_root.iterdir()):
-            if not shard_dir.is_dir() or shard_dir.name.startswith("."):
-                continue
-            for pq_path in sorted(shard_dir.glob("b*.parquet")):
-                if pq_path.is_file() and not pq_path.name.startswith("."):
-                    grouped[pq_path.name].append(pq_path)
-
-    return [(bucket_name, grouped[bucket_name]) for bucket_name in sorted(grouped)]
-
-
 def _dedup_and_repartition_to_c30(
     pair_stage_dir: Path,
     c30_stage_dir: Path,
@@ -2025,7 +1670,6 @@ def _dedup_and_repartition_to_c30(
     num_buckets: int,
     seed: int,
     flush_rows: int,
-    delete_inputs: bool = True,
 ) -> int:
     """Subtract exclusions, deduplicate ``pair_id``, and route to ``num_buckets`` c30 files."""
     c30_stage_dir.mkdir(parents=True, exist_ok=True)
@@ -2038,35 +1682,33 @@ def _dedup_and_repartition_to_c30(
         num_buckets=num_buckets,
         flush_rows=flush_rows,
     ) as c30_writers:
-        for _bucket_name, bucket_paths in _collect_pair_stage_bucket_groups(pair_stage_dir):
+        for pq_path in sorted(pair_stage_dir.glob("b_*.parquet")):
             seen_pids: set[str] = set()
-            for pq_path in bucket_paths:
-                pf = pq.ParquetFile(pq_path)
-                for batch in pf.iter_batches(batch_size=100_000):
-                    tbl = pa.Table.from_batches([batch], schema=PAIR_SCHEMA)
-                    if tbl.num_rows == 0:
+            pf = pq.ParquetFile(pq_path)
+            for batch in pf.iter_batches(batch_size=100_000):
+                tbl = pa.Table.from_batches([batch], schema=PAIR_SCHEMA)
+                if tbl.num_rows == 0:
+                    continue
+                pids = [str(x) for x in tbl.column("pair_id").to_pylist()]
+                c30s = [str(x) for x in tbl.column("c30_cluster_id").to_pylist()]
+                excl_mask = exclude_set.contains_mask(pids)
+
+                c30_groups: dict[int, list[int]] = defaultdict(list)
+                for row_idx, (pid, c30_id, is_excl) in enumerate(
+                    zip(pids, c30s, excl_mask, strict=True)
+                ):
+                    if bool(is_excl) or pid in seen_pids:
                         continue
-                    pids = [str(x) for x in tbl.column("pair_id").to_pylist()]
-                    c30s = [str(x) for x in tbl.column("c30_cluster_id").to_pylist()]
-                    excl_mask = exclude_set.contains_mask(pids)
+                    seen_pids.add(pid)
+                    c_bucket, _ = shard_bucket(c30_id, num_buckets, seed=seed)
+                    c30_groups[c_bucket].append(row_idx)
+                    deduped_total += 1
 
-                    c30_groups: dict[int, list[int]] = defaultdict(list)
-                    for row_idx, (pid, c30_id, is_excl) in enumerate(
-                        zip(pids, c30s, excl_mask, strict=True)
-                    ):
-                        if bool(is_excl) or pid in seen_pids:
-                            continue
-                        seen_pids.add(pid)
-                        c_bucket, _ = shard_bucket(c30_id, num_buckets, seed=seed)
-                        c30_groups[c_bucket].append(row_idx)
-                        deduped_total += 1
-
-                    for c_bucket, row_indices in c30_groups.items():
-                        c30_writers.append_table(c_bucket, tbl.take(row_indices))
-                del pf
-                if delete_inputs:
-                    pq_path.unlink(missing_ok=True)
+                for c_bucket, row_indices in c30_groups.items():
+                    c30_writers.append_table(c_bucket, tbl.take(row_indices))
             seen_pids.clear()
+            del pf
+            pq_path.unlink(missing_ok=True)
     return deduped_total
 
 
@@ -2507,139 +2149,6 @@ def _shuffle_bin_stage_to_shards(
     }
 
 
-def _run_spilled_stages_from_pair_stage(
-    work_dir: Path,
-    pair_stage_dir: Path,
-    *,
-    extracted_total: int,
-    pairs_aligned: int,
-    n_msas: int,
-    t_start: float,
-    source: str,
-    holdout_dir: Path,
-    out_dir: Path,
-    exclude_pairs_dirs: Sequence[Path],
-    mmseqs_bin: Path,
-    max_proposals: int,
-    c30_cap: int,
-    pairs_per_shard: int,
-    workers: int,
-    seed: int,
-    screen_bit3: bool,
-    spill_buckets: int,
-    spill_flush_rows: int,
-    delete_pair_stage_on_read: bool,
-) -> dict[str, Any]:
-    """Run Stages 2-5 (dedup, c30 cap, endpoint screen, bin/shard shuffle) from ``pair_stage``."""
-    c30_stage_dir = work_dir / "c30_stage"
-    capped_dir = work_dir / "capped_stage"
-    bin_stage_dir = work_dir / "bin_stage"
-    shard_stage_dir = work_dir / "shard_stage"
-    for stale_dir in (
-        c30_stage_dir,
-        capped_dir,
-        bin_stage_dir,
-        shard_stage_dir,
-        work_dir / "ep_stage",
-        work_dir / "screen",
-    ):
-        shutil.rmtree(stale_dir, ignore_errors=True)
-
-    exclude_set, exclude_dir_rows = _select_spilled_exclusions(
-        exclude_pairs_dirs,
-        pair_stage_dir,
-        extracted_total=extracted_total,
-    )
-    deduped_total = _dedup_and_repartition_to_c30(
-        pair_stage_dir,
-        c30_stage_dir,
-        exclude_set=exclude_set,
-        num_buckets=spill_buckets,
-        seed=seed,
-        flush_rows=spill_flush_rows,
-        delete_inputs=delete_pair_stage_on_read,
-    )
-    excluded_matches = len(exclude_set)
-    del exclude_set
-    shutil.rmtree(pair_stage_dir, ignore_errors=True)
-
-    capped_total = _cap_c30_buckets(
-        c30_stage_dir,
-        capped_dir,
-        c30_cap=c30_cap,
-        seed=seed,
-    )
-    shutil.rmtree(c30_stage_dir, ignore_errors=True)
-    _log(
-        f"After dedup ({deduped_total:,}), priority subtraction, "
-        f"and c30 cap: {capped_total:,} pairs."
-    )
-
-    num_ep_buckets = min(32, spill_buckets)
-    hit_ep_ids, partial_screen_stats = _screen_spilled_endpoints(
-        capped_dir,
-        work_dir,
-        holdout_dir,
-        capped_total=capped_total,
-        mmseqs_bin=mmseqs_bin,
-        threads=workers,
-        screen_bit3=screen_bit3,
-        num_ep_buckets=num_ep_buckets,
-        flush_rows=spill_flush_rows,
-    )
-
-    bin_counts, kept_total = _filter_and_route_to_bins(
-        capped_dir,
-        bin_stage_dir,
-        hit_ep_ids=hit_ep_ids,
-        flush_rows=spill_flush_rows,
-    )
-    shutil.rmtree(capped_dir, ignore_errors=True)
-    screen_stats = {
-        "pairs_in": capped_total,
-        "pairs_out": kept_total,
-        "pairs_dropped": capped_total - kept_total,
-        **partial_screen_stats,
-    }
-    _log(
-        f"After endpoint holdout screening (screen_bit3={screen_bit3}): "
-        f"{kept_total:,} pairs kept ({screen_stats['pairs_dropped']:,} dropped)."
-    )
-
-    write_summary = _shuffle_bin_stage_to_shards(
-        bin_stage_dir,
-        shard_stage_dir,
-        out_dir,
-        bin_counts=bin_counts,
-        pairs_per_shard=pairs_per_shard,
-        seed=seed,
-        flush_rows=spill_flush_rows,
-    )
-    shutil.rmtree(bin_stage_dir, ignore_errors=True)
-    shutil.rmtree(shard_stage_dir, ignore_errors=True)
-
-    wall_s = round(time.perf_counter() - t_start, 2)
-    canonical_source = _resolve_canonical_source(source)
-    return {
-        "source_preset": source,
-        "canonical_source": canonical_source,
-        "msas_processed": n_msas,
-        "pairs_aligned": pairs_aligned,
-        "pairs_passed_filters": extracted_total,
-        "pairs_written": write_summary["total_rows"],
-        "extracted_raw_pairs": extracted_total,
-        "deduped_pairs": deduped_total,
-        "max_proposals": max_proposals,
-        "c30_cap": c30_cap,
-        "exclude_dir_rows_scanned": exclude_dir_rows,
-        "excluded_ids_loaded": excluded_matches,
-        "screen_bit3": screen_bit3,
-        "screen_stats": screen_stats,
-        "write_summary": write_summary,
-        "wall_seconds": wall_s,
-    }
-
-
 def _run_spilled_pipeline(
     msa_iter: Iterable[tuple[str, str, str]],
     *,
@@ -2672,6 +2181,11 @@ def _run_spilled_pipeline(
     with _sigterm_as_system_exit():
         try:
             pair_stage_dir = work_dir / "pair_stage"
+            c30_stage_dir = work_dir / "c30_stage"
+            capped_dir = work_dir / "capped_stage"
+            bin_stage_dir = work_dir / "bin_stage"
+            shard_stage_dir = work_dir / "shard_stage"
+
             extracted_total, pairs_aligned, n_msas = _extract_msas_to_pair_buckets(
                 msa_iter,
                 pair_stage_dir,
@@ -2688,164 +2202,99 @@ def _run_spilled_pipeline(
                 f"Extracted {extracted_total:,} filtered pairs from {pairs_aligned:,} "
                 f"aligned candidates across {n_msas:,} MSAs."
             )
-            return _run_spilled_stages_from_pair_stage(
-                work_dir,
+
+            exclude_set, exclude_dir_rows = _select_spilled_exclusions(
+                exclude_pairs_dirs,
                 pair_stage_dir,
                 extracted_total=extracted_total,
-                pairs_aligned=pairs_aligned,
-                n_msas=n_msas,
-                t_start=t_start,
-                source=source,
-                holdout_dir=holdout_dir,
-                out_dir=out_dir,
-                exclude_pairs_dirs=exclude_pairs_dirs,
-                mmseqs_bin=mmseqs_bin,
-                max_proposals=max_proposals,
-                c30_cap=c30_cap,
-                pairs_per_shard=pairs_per_shard,
-                workers=workers,
+            )
+            deduped_total = _dedup_and_repartition_to_c30(
+                pair_stage_dir,
+                c30_stage_dir,
+                exclude_set=exclude_set,
+                num_buckets=spill_buckets,
                 seed=seed,
+                flush_rows=spill_flush_rows,
+            )
+            excluded_matches = len(exclude_set)
+            del exclude_set
+            shutil.rmtree(pair_stage_dir, ignore_errors=True)
+
+            capped_total = _cap_c30_buckets(
+                c30_stage_dir,
+                capped_dir,
+                c30_cap=c30_cap,
+                seed=seed,
+            )
+            shutil.rmtree(c30_stage_dir, ignore_errors=True)
+            _log(
+                f"After dedup ({deduped_total:,}), priority subtraction, "
+                f"and c30 cap: {capped_total:,} pairs."
+            )
+
+            num_ep_buckets = min(32, spill_buckets)
+            hit_ep_ids, partial_screen_stats = _screen_spilled_endpoints(
+                capped_dir,
+                work_dir,
+                holdout_dir,
+                capped_total=capped_total,
+                mmseqs_bin=mmseqs_bin,
+                threads=workers,
                 screen_bit3=screen_bit3,
-                spill_buckets=spill_buckets,
-                spill_flush_rows=spill_flush_rows,
-                delete_pair_stage_on_read=True,
+                num_ep_buckets=num_ep_buckets,
+                flush_rows=spill_flush_rows,
+            )
+
+            bin_counts, kept_total = _filter_and_route_to_bins(
+                capped_dir,
+                bin_stage_dir,
+                hit_ep_ids=hit_ep_ids,
+                flush_rows=spill_flush_rows,
+            )
+            shutil.rmtree(capped_dir, ignore_errors=True)
+            screen_stats = {
+                "pairs_in": capped_total,
+                "pairs_out": kept_total,
+                "pairs_dropped": capped_total - kept_total,
+                **partial_screen_stats,
+            }
+            _log(
+                f"After endpoint holdout screening (screen_bit3={screen_bit3}): "
+                f"{kept_total:,} pairs kept ({screen_stats['pairs_dropped']:,} dropped)."
+            )
+
+            write_summary = _shuffle_bin_stage_to_shards(
+                bin_stage_dir,
+                shard_stage_dir,
+                out_dir,
+                bin_counts=bin_counts,
+                pairs_per_shard=pairs_per_shard,
+                seed=seed,
+                flush_rows=spill_flush_rows,
             )
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 
-
-def _run_spilled_pipeline_from_shards(
-    input_dir: Path | str,
-    *,
-    source: str,
-    holdout_dir: Path,
-    out_dir: Path,
-    exclude_pairs_dirs: Sequence[Path],
-    mmseqs_bin: Path,
-    align_backend: str,
-    max_proposals: int,
-    c30_cap: int,
-    pairs_per_shard: int,
-    workers: int,
-    seed: int,
-    screen_bit3: bool,
-    allowed_seq_ids: set[str] | None = None,
-    disallowed_flag_mask: int = 0xFFFF,
-    min_depth: int = 2,
-    spill_buckets: int = 64,
-    spill_flush_rows: int = 100_000,
-    tmp_parent: Path | None = None,
-    resume_work_dir: Path | None = None,
-    endpoint_url: str | None = None,
-    prefetch: int = 1,
-    s5cmd_bin: str = "s5cmd",
-) -> dict[str, Any]:
-    """Execute the spilled pipeline over Layer 1 Parquet shards (local or S3, resumable)."""
-    if spill_buckets < 1:
-        raise ValueError(f"spill_buckets must be >= 1, got {spill_buckets}")
-    if spill_flush_rows < 1:
-        raise ValueError(f"spill_flush_rows must be >= 1, got {spill_flush_rows}")
-    if prefetch < 0:
-        raise ValueError(f"prefetch must be >= 0, got {prefetch}")
-
-    t_start = time.perf_counter()
-    if tmp_parent is not None:
-        tmp_parent.mkdir(parents=True, exist_ok=True)
-
-    if resume_work_dir is not None:
-        resume_work_dir.mkdir(parents=True, exist_ok=True)
-        work_dir = resume_work_dir
-        cleanup_work_dir = False
-    else:
-        work_dir = Path(tempfile.mkdtemp(prefix="evo_pairs_work_", dir=tmp_parent))
-        cleanup_work_dir = True
-
-    s3_cache_parent: Path | None = None
-    s3_cache_dir: Path | None = None
-    if is_s3_uri(input_dir):
-        cache_base = tmp_parent if tmp_parent is not None else work_dir
-        s3_cache_parent = Path(tempfile.mkdtemp(prefix="evo_s3_l1_cache_", dir=cache_base))
-        s3_cache_dir = s3_cache_parent / "shards"
-
-    with _sigterm_as_system_exit():
-        try:
-            pair_stage_dir = work_dir / "pair_stage"
-            if resume_work_dir is not None:
-                extracted_total, pairs_aligned, n_msas = _extract_shards_to_pair_buckets(
-                    input_dir,
-                    pair_stage_dir,
-                    source=source,
-                    max_proposals=max_proposals,
-                    max_retained=max_proposals,
-                    seed=seed,
-                    align_backend=align_backend,
-                    workers=workers,
-                    num_buckets=spill_buckets,
-                    flush_rows=spill_flush_rows,
-                    allowed_seq_ids=allowed_seq_ids,
-                    disallowed_flag_mask=disallowed_flag_mask,
-                    min_depth=min_depth,
-                    endpoint_url=endpoint_url,
-                    prefetch=prefetch,
-                    s3_cache_dir=s3_cache_dir,
-                    s5cmd_bin=s5cmd_bin,
-                )
-            else:
-                msa_iter = iter_layer1_parquet_msas(
-                    input_dir,
-                    allowed_seq_ids=allowed_seq_ids,
-                    disallowed_flag_mask=disallowed_flag_mask,
-                    min_depth=min_depth,
-                    endpoint_url=endpoint_url,
-                    prefetch=prefetch,
-                    cache_dir=s3_cache_dir,
-                    s5cmd_bin=s5cmd_bin,
-                )
-                with closing_iterator(msa_iter):
-                    extracted_total, pairs_aligned, n_msas = _extract_msas_to_pair_buckets(
-                        msa_iter,
-                        pair_stage_dir,
-                        source=source,
-                        max_proposals=max_proposals,
-                        max_retained=max_proposals,
-                        seed=seed,
-                        align_backend=align_backend,
-                        workers=workers,
-                        num_buckets=spill_buckets,
-                        flush_rows=spill_flush_rows,
-                    )
-
-            _log(
-                f"Extracted {extracted_total:,} filtered pairs from {pairs_aligned:,} "
-                f"aligned candidates across {n_msas:,} MSAs."
-            )
-            return _run_spilled_stages_from_pair_stage(
-                work_dir,
-                pair_stage_dir,
-                extracted_total=extracted_total,
-                pairs_aligned=pairs_aligned,
-                n_msas=n_msas,
-                t_start=t_start,
-                source=source,
-                holdout_dir=holdout_dir,
-                out_dir=out_dir,
-                exclude_pairs_dirs=exclude_pairs_dirs,
-                mmseqs_bin=mmseqs_bin,
-                max_proposals=max_proposals,
-                c30_cap=c30_cap,
-                pairs_per_shard=pairs_per_shard,
-                workers=workers,
-                seed=seed,
-                screen_bit3=screen_bit3,
-                spill_buckets=spill_buckets,
-                spill_flush_rows=spill_flush_rows,
-                delete_pair_stage_on_read=(resume_work_dir is None),
-            )
-        finally:
-            if s3_cache_parent is not None:
-                shutil.rmtree(s3_cache_parent, ignore_errors=True)
-            if cleanup_work_dir:
-                shutil.rmtree(work_dir, ignore_errors=True)
+    wall_s = round(time.perf_counter() - t_start, 2)
+    canonical_source = _resolve_canonical_source(source)
+    return {
+        "source_preset": source,
+        "canonical_source": canonical_source,
+        "msas_processed": n_msas,
+        "pairs_aligned": pairs_aligned,
+        "pairs_passed_filters": extracted_total,
+        "pairs_written": write_summary["total_rows"],
+        "extracted_raw_pairs": extracted_total,
+        "deduped_pairs": deduped_total,
+        "max_proposals": max_proposals,
+        "c30_cap": c30_cap,
+        "exclude_dir_rows_scanned": exclude_dir_rows,
+        "excluded_ids_loaded": excluded_matches,
+        "screen_bit3": screen_bit3,
+        "screen_stats": screen_stats,
+        "write_summary": write_summary,
+        "wall_seconds": wall_s,
+    }
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -2864,7 +2313,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
         required=True,
     )
-    parser.add_argument("--input-dir", type=str, required=True)
+    parser.add_argument("--input-dir", type=Path, required=True)
     parser.add_argument("--input-format", choices=("parquet", "a3m-dir"), required=True)
     parser.add_argument("--holdout-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
@@ -2886,9 +2335,6 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pairs-per-shard", type=int, default=250_000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--tmp-dir", type=Path, default=None)
-    parser.add_argument("--s3-endpoint", type=str, default=None)
-    parser.add_argument("--s3-prefetch", type=int, default=1)
-    parser.add_argument("--resume-work-dir", type=Path, default=None)
     return parser
 
 
@@ -2900,8 +2346,6 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError(f"--workers must be >= 1, got {args.workers}")
     if args.pairs_per_shard < 1:
         raise ValueError(f"--pairs-per-shard must be >= 1, got {args.pairs_per_shard}")
-    if args.s3_prefetch < 0:
-        raise ValueError(f"--s3-prefetch must be >= 0, got {args.s3_prefetch}")
 
     budget = SOURCE_PRESETS[args.source]
     max_proposals = budget.max_proposals if args.max_proposals is None else args.max_proposals
@@ -2911,24 +2355,8 @@ def main(argv: list[str] | None = None) -> None:
     if c30_cap < 1:
         raise ValueError(f"--c30-cap must be >= 1, got {c30_cap}")
 
-    input_is_s3 = is_s3_uri(args.input_dir)
-    if input_is_s3:
-        if args.input_format != "parquet":
-            raise ValueError(
-                f"S3 --input-dir is only supported with --input-format parquet, "
-                f"got {args.input_format!r}"
-            )
-    else:
-        input_path = Path(args.input_dir)
-        if not input_path.is_dir():
-            raise FileNotFoundError(f"input-dir not found: {input_path}")
-
-    if args.resume_work_dir is not None and args.input_format != "parquet":
-        raise ValueError(
-            f"--resume-work-dir is only supported with --input-format parquet, "
-            f"got {args.input_format!r}"
-        )
-
+    if not args.input_dir.is_dir():
+        raise FileNotFoundError(f"input-dir not found: {args.input_dir}")
     if not args.mmseqs_bin.is_file():
         raise FileNotFoundError(f"mmseqs binary not found: {args.mmseqs_bin}")
 
@@ -2953,59 +2381,43 @@ def main(argv: list[str] | None = None) -> None:
     # Validate --exclude-pairs-dir upfront before long alignment work begins.
     _collect_parquet_files(args.exclude_pairs_dir)
 
+    if args.input_format == "parquet":
+        disallowed_mask = (
+            (BIT_TRROSETTA | BIT_STRUCTURE | BIT_UNIREF_EVAL) if is_eval_split else 0xFFFF
+        )
+        msa_iter: Iterable[tuple[str, str, str]] = iter_layer1_parquet_msas(
+            args.input_dir,
+            allowed_seq_ids=allowed_seq_ids,
+            disallowed_flag_mask=disallowed_mask,
+            min_depth=2,
+        )
+    else:
+        msa_iter = iter_a3m_dir_msas(
+            args.input_dir,
+            allowed_family_ids=allowed_seq_ids,
+        )
+
     _log(
         f"Starting Layer 2 pair extraction: source={args.source}, format={args.input_format}, "
         f"workers={args.workers}, max_proposals={max_proposals}, c30_cap={c30_cap}"
     )
 
-    if args.input_format == "parquet":
-        disallowed_mask = (
-            (BIT_TRROSETTA | BIT_STRUCTURE | BIT_UNIREF_EVAL) if is_eval_split else 0xFFFF
-        )
-        summary = _run_spilled_pipeline_from_shards(
-            args.input_dir if input_is_s3 else Path(args.input_dir),
-            source=args.source,
-            holdout_dir=args.holdout_dir,
-            out_dir=args.out_dir,
-            exclude_pairs_dirs=args.exclude_pairs_dir,
-            mmseqs_bin=args.mmseqs_bin,
-            align_backend=args.align_backend,
-            max_proposals=max_proposals,
-            c30_cap=c30_cap,
-            pairs_per_shard=args.pairs_per_shard,
-            workers=args.workers,
-            seed=args.seed,
-            screen_bit3=screen_bit3,
-            allowed_seq_ids=allowed_seq_ids,
-            disallowed_flag_mask=disallowed_mask,
-            min_depth=2,
-            tmp_parent=args.tmp_dir,
-            resume_work_dir=args.resume_work_dir,
-            endpoint_url=args.s3_endpoint,
-            prefetch=args.s3_prefetch,
-        )
-    else:
-        msa_iter = iter_a3m_dir_msas(
-            Path(args.input_dir),
-            allowed_family_ids=allowed_seq_ids,
-        )
-        summary = _run_spilled_pipeline(
-            msa_iter,
-            source=args.source,
-            holdout_dir=args.holdout_dir,
-            out_dir=args.out_dir,
-            exclude_pairs_dirs=args.exclude_pairs_dir,
-            mmseqs_bin=args.mmseqs_bin,
-            align_backend=args.align_backend,
-            max_proposals=max_proposals,
-            c30_cap=c30_cap,
-            pairs_per_shard=args.pairs_per_shard,
-            workers=args.workers,
-            seed=args.seed,
-            screen_bit3=screen_bit3,
-            tmp_parent=args.tmp_dir,
-        )
-
+    summary = _run_spilled_pipeline(
+        msa_iter,
+        source=args.source,
+        holdout_dir=args.holdout_dir,
+        out_dir=args.out_dir,
+        exclude_pairs_dirs=args.exclude_pairs_dir,
+        mmseqs_bin=args.mmseqs_bin,
+        align_backend=args.align_backend,
+        max_proposals=max_proposals,
+        c30_cap=c30_cap,
+        pairs_per_shard=args.pairs_per_shard,
+        workers=args.workers,
+        seed=args.seed,
+        screen_bit3=screen_bit3,
+        tmp_parent=args.tmp_dir,
+    )
     summary["input_dir"] = str(args.input_dir)
     summary["input_format"] = args.input_format
 
