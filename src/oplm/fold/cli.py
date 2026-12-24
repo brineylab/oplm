@@ -42,6 +42,8 @@ def _load_folder(model: Path, lm: str | None, device: str) -> tuple[OplmForFoldi
         device = "cuda" if torch.cuda.is_available() else "cpu"
     dev = torch.device(device)
     folder = OplmForFolding.from_pretrained(model, lm_name_or_path=lm).to(dev).eval()
+    if not folder.config.use_lm:
+        return folder, dev
     if folder.lm is None:
         raise typer.BadParameter(
             "no language model: pass --lm or save the checkpoint with lm_name_or_path"

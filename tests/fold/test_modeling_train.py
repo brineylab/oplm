@@ -275,3 +275,143 @@ def test_gradient_checkpointing_matches_plain_loss_and_gradients(batch: FoldBatc
     assert set(grads_ckpt) == set(grads_plain)
     for name in grads_plain:
         torch.testing.assert_close(grads_ckpt[name], grads_plain[name], rtol=1e-4, atol=1e-4)
+
+
+def test_stage1_zero_confidence_weight_skips_rollout(
+    batch: FoldBatch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = _model()
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("confidence rollout should be skipped when loss_confidence == 0")
+
+    monkeypatch.setattr(model.structure_head, "sample", _boom)
+    out = model(
+        batch.features,
+        targets=batch.targets,
+        train=TrainSettings(diffusion_samples=2, weights=LossWeights(confidence=0.0)),
+    )
+    assert torch.isfinite(out.loss) and out.metrics["confidence"] == 0.0
+
+
+def test_confidence_disabled_skips_rollout_and_freeze_trunk_guards(
+    batch: FoldBatch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = _model(confidence_enabled=False)
+    assert model.confidence_head is None
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("confidence rollout should be skipped when confidence_enabled=False")
+
+    monkeypatch.setattr(model.structure_head, "sample", _boom)
+    out = model(batch.features, targets=batch.targets, train=TrainSettings(diffusion_samples=2))
+    assert torch.isfinite(out.loss) and out.metrics["confidence"] == 0.0
+    out.loss.backward()
+
+    with pytest.raises(ValueError, match="freeze_trunk"):
+        model(
+            batch.features,
+            targets=batch.targets,
+            train=TrainSettings(diffusion_samples=2, freeze_trunk=True),
+        )
+
+
+def test_edr_noise_sorting_uses_single_pass_for_low_sigma_microbatches(
+    batch: FoldBatch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = _model(
+        edr_enabled=True,
+        edr_sigma_threshold=16.0,
+        edr_eval_passes=3,
+        train_noise_log_mean=0.0,
+        train_noise_log_std=2.0,
+    )
+    orig_denoise = model.structure_head.denoise
+    seen: list[tuple[torch.Tensor, int | None]] = []
+
+    def spy_denoise(
+        x_noisy: torch.Tensor, t_hat: torch.Tensor, inp: Any, *, edr_passes: int | None = None
+    ) -> torch.Tensor:
+        seen.append((t_hat.detach().clone(), edr_passes))
+        return orig_denoise(x_noisy, t_hat, inp, edr_passes=edr_passes)
+
+    monkeypatch.setattr(model.structure_head, "denoise", spy_denoise)
+    torch.manual_seed(42)
+    out = model(
+        batch.features,
+        targets=batch.targets,
+        train=TrainSettings(
+            diffusion_samples=4,
+            diffusion_microbatch=2,
+            weights=LossWeights(confidence=0.0),
+        ),
+        num_loops=1,
+    )
+    assert torch.isfinite(out.loss)
+    assert len(seen) == 2
+    B = batch.features.token_mask.shape[0]
+    chunk0 = seen[0][0].view(B, 2)
+    chunk1 = seen[1][0].view(B, 2)
+    for b in range(B):
+        assert chunk0[b, 0] <= chunk0[b, 1] <= chunk1[b, 0] <= chunk1[b, 1]
+    for t_chunk, passes in seen:
+        expected = 1 if bool((t_chunk < 16.0).all()) else 3
+        assert passes == expected
+
+
+def test_no_lm_forward_train_and_eval(parsed: Callable[[str], MolecularComplex]) -> None:
+    cfg = tiny_fold_config(
+        **_TINY,
+        use_lm=False,
+        trunk_block_type="pairformer",
+        edr_enabled=True,
+        edr_sigma_threshold=16.0,
+        edr_eval_passes=2,
+    )
+    model = OplmForFolding(cfg)
+    assert model.language_model is None and model.lm_encoder is None
+    assert model.s_init_proj is not None
+    ex = featurize_complex(parsed("1crn"))
+    model.train()
+    train_out = model(
+        ex.features,
+        targets=ex.targets,
+        train=TrainSettings(diffusion_samples=2, confidence_rollout_steps=2),
+    )
+    assert torch.isfinite(train_out.loss)
+    train_out.loss.backward()
+    missing = [n for n, p in model.named_parameters() if p.grad is None]
+    assert not missing, missing
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters())
+
+    model.eval()
+    eval_out = model(ex.features, num_samples=1, num_steps=2, num_loops=1)
+    assert torch.isfinite(eval_out.coords).all()
+
+
+def test_no_lm_pairformer_decoupled_atom_width_residual_recurrence(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    cfg = tiny_fold_config(
+        **_TINY,
+        use_lm=False,
+        trunk_block_type="pairformer",
+        recurrence_type="residual",
+        input_atom_width=32,
+        input_atom_heads=2,
+        diffusion_atom_width=64,
+        diffusion_atom_heads=2,
+    )
+    model = OplmForFolding(cfg)
+    ex = featurize_complex(parsed("1crn"))
+    out = model(
+        ex.features,
+        targets=ex.targets,
+        train=TrainSettings(diffusion_samples=2, weights=LossWeights(confidence=0.0)),
+    )
+    assert torch.isfinite(out.loss)
+    out.loss.backward()
+    model.eval()
+    with torch.no_grad():
+        eval_out = model(ex.features, num_samples=1, num_steps=2, num_loops=1)
+    assert torch.isfinite(eval_out.coords).all()

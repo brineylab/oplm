@@ -27,14 +27,15 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
-from oplm.fold.atoms import AtomDecoder, AtomEncoder
+from oplm.fold.atoms import AtomDecoder, AtomEncoder, build_3d_rope
 from oplm.fold.attention import (
     pair_bias_block_mask,
     pair_biased_attention,
     resolve_attention_backend,
     sliding_window_block_mask,
 )
-from oplm.fold.trunk import GatedMLP, Transition, cuda_bf16_autocast, fp32_autocast_off, map_rows
+from oplm.fold.ffn import Transition, make_fold_ffn, make_fold_norm, map_rows
+from oplm.fold.trunk import cuda_bf16_autocast, fp32_autocast_off
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -79,12 +80,21 @@ class FourierEmbedding(nn.Module):
 class AdaptiveLayerNorm(nn.Module):
     """``sigmoid(gate(LN_w(s))) · LN(a) + shift(LN_w(s))``; children are checkpoint-named."""
 
-    def __init__(self, width: int, cond_width: int, *, eps: float = 1e-5) -> None:
+    def __init__(
+        self,
+        width: int,
+        cond_width: int,
+        *,
+        norm_type: str = "layernorm",
+        eps: float = 1e-5,
+    ) -> None:
         super().__init__()
         self.eps = eps
-        self.cond_norm = nn.LayerNorm(cond_width, eps=eps, bias=False)
+        self.cond_norm = make_fold_norm(cond_width, norm_type=norm_type, eps=eps, bias=False)
         self.gate_proj = nn.Linear(cond_width, width, bias=True)
+        self.gate_proj._is_adaln = True  # ty: ignore[unresolved-attribute]  # read by optim
         self.shift_proj = nn.Linear(cond_width, width, bias=False)
+        self.shift_proj._is_adaln = True  # ty: ignore[unresolved-attribute]  # read by optim
 
     def forward(self, a: Tensor, s: Tensor) -> Tensor:
         a_norm = F.layer_norm(a, (a.shape[-1],), eps=self.eps)
@@ -97,6 +107,7 @@ def _output_gate(width: int) -> nn.Linear:
     gate = nn.Linear(width, width, bias=True)
     gate._init_zero = True  # ty: ignore[unresolved-attribute]  # read by _init_weights
     gate._init_bias = -2.0  # ty: ignore[unresolved-attribute]  # read by _init_weights
+    gate._is_sigmoid_gate = True  # ty: ignore[unresolved-attribute]  # read by optim
     nn.init.zeros_(gate.weight)
     nn.init.constant_(gate.bias, -2.0)
     return gate
@@ -112,6 +123,7 @@ class PairBiasAttention(nn.Module):
         self.k_proj = nn.Linear(width, width, bias=False)
         self.v_proj = nn.Linear(width, width, bias=False)
         self.gate_proj = nn.Linear(width, width, bias=False)
+        self.gate_proj._is_sigmoid_gate = True  # ty: ignore[unresolved-attribute]  # read by optim
         self.o_proj = nn.Linear(width, width, bias=False)
 
     def forward(
@@ -136,15 +148,19 @@ class DiffusionBlock(nn.Module):
     def __init__(self, config: FoldConfig) -> None:
         super().__init__()
         w, p, eps = config.token_width, config.pair_width, config.layer_norm_eps
-        self.input_layernorm = AdaptiveLayerNorm(w, w, eps=eps)
+        self.input_layernorm = AdaptiveLayerNorm(w, w, norm_type=config.norm_type, eps=eps)
         self.self_attn = PairBiasAttention(
             w, config.diffusion_heads, backend=config.attention_backend
         )
-        self.pair_norm = nn.LayerNorm(p, eps=eps)
+        self.pair_norm = make_fold_norm(p, norm_type=config.norm_type, eps=eps)
         self.pair_bias_proj = nn.Linear(p, config.diffusion_heads, bias=False)
         self.attn_gate = _output_gate(w)
-        self.post_attention_layernorm = AdaptiveLayerNorm(w, w, eps=eps)
-        self.mlp = GatedMLP(w, config.diffusion_transition_multiplier * w)
+        self.post_attention_layernorm = AdaptiveLayerNorm(w, w, norm_type=config.norm_type, eps=eps)
+        self.mlp = make_fold_ffn(
+            w,
+            config.diffusion_transition_multiplier * w,
+            ffn_type=config.diffusion_ffn_type,
+        )
         self.mlp_gate = _output_gate(w)
 
     def project_pair_bias(self, z: Tensor) -> Tensor:
@@ -253,20 +269,30 @@ class DiffusionConditioning(nn.Module):
 
     def __init__(self, config: FoldConfig) -> None:
         super().__init__()
-        p, w, s_in = config.pair_width, config.token_width, config.single_inputs_width
-        mult, eps = config.diffusion_transition_multiplier, config.layer_norm_eps
+        self.is_pairformer = config.trunk_block_type == "pairformer"
+        p, w = config.pair_width, config.token_width
+        s_in = (
+            config.single_width + config.single_inputs_width
+            if self.is_pairformer
+            else config.single_inputs_width
+        )
+        mult, eps, nt = (
+            config.diffusion_transition_multiplier,
+            config.layer_norm_eps,
+            config.norm_type,
+        )
         self.sigma_data = config.sigma_data
         self.fourier = FourierEmbedding(config.fourier_dim)
-        self.pair_input_norm = nn.LayerNorm(2 * p, eps=eps)
+        self.pair_input_norm = make_fold_norm(2 * p, norm_type=nt, eps=eps)
         self.pair_proj = nn.Linear(2 * p, p, bias=False)
         self.row_chunk_size = config.inference_chunk_size
-        self.pair_transition_0 = Transition(p, mult, eps=eps)
-        self.pair_transition_1 = Transition(p, mult, eps=eps)
-        self.single_input_norm = nn.LayerNorm(s_in, eps=eps)
+        self.pair_transition_0 = Transition(p, mult, norm_type=nt, eps=eps)
+        self.pair_transition_1 = Transition(p, mult, norm_type=nt, eps=eps)
+        self.single_input_norm = make_fold_norm(s_in, norm_type=nt, eps=eps)
         self.single_proj = nn.Linear(s_in, w, bias=False)
-        self.single_transition_0 = Transition(w, mult, eps=eps)
-        self.single_transition_1 = Transition(w, mult, eps=eps)
-        self.noise_norm = nn.LayerNorm(config.fourier_dim, eps=eps)
+        self.single_transition_0 = Transition(w, mult, norm_type=nt, eps=eps)
+        self.single_transition_1 = Transition(w, mult, norm_type=nt, eps=eps)
+        self.noise_norm = make_fold_norm(config.fourier_dim, norm_type=nt, eps=eps)
         self.noise_proj = nn.Linear(config.fourier_dim, w, bias=False)
         self.gradient_checkpointing = False
 
@@ -294,9 +320,15 @@ class DiffusionConditioning(nn.Module):
             return checkpoint(_pair_impl, z_trunk, use_reentrant=False)
         return _pair_impl(z_trunk)
 
-    def single(self, s_inputs: Tensor, t_hat: Tensor) -> Tensor:
-        """``proj(LN(s_inputs)) + noise_proj(LN(fourier(0.25 log(t/σ_d))))``, two transitions."""
-        s = self.single_proj(self.single_input_norm(s_inputs.float()))
+    def single(self, s_inputs: Tensor, t_hat: Tensor, *, s_trunk: Tensor | None = None) -> Tensor:
+        """``proj(LN(s_cat)) + noise_proj(LN(fourier(0.25 log(t/σ_d))))``, two transitions."""
+        if self.is_pairformer:
+            if s_trunk is None:
+                raise ValueError("Pairformer DiffusionConditioning requires s_trunk.")
+            s_cat = torch.cat([s_trunk.float(), s_inputs.float()], dim=-1)
+        else:
+            s_cat = s_inputs.float()
+        s = self.single_proj(self.single_input_norm(s_cat))
         c_noise = 0.25 * torch.log((t_hat.float() / self.sigma_data).clamp(min=1e-20))
         n = self.noise_proj(self.noise_norm(self.fourier(c_noise)))
         s = s + n[:, None, :]
@@ -318,6 +350,7 @@ class DenoiserInputs:
     atom_mask: Tensor  # (B·S, A) bool
     atom_to_token: Tensor
     token_mask: Tensor  # (B·S, L) bool
+    s_trunk: Tensor | None = None  # (B·S, L, single_width) for pairformer trunks
     token_block_mask: BlockMask | None = None
     atom_block_mask: BlockMask | None = None
 
@@ -396,27 +429,51 @@ def weighted_rigid_align(x: Tensor, x_gt: Tensor, weights: Tensor) -> Tensor:
 class StructureHead(nn.Module):
     """Checkpoint ``structure_head``: the EDM denoiser and the Karras sampler."""
 
+    edr_norm: nn.Module | None
+    edr_proj: nn.Linear | None
+
     def __init__(self, config: FoldConfig) -> None:
         super().__init__()
         self.config = config
         self.sigma_data = config.sigma_data
-        eps = config.layer_norm_eps
+        eps, nt = config.layer_norm_eps, config.norm_type
+        diff_atom_w = config.resolved_diffusion_atom_width
         self.conditioning = DiffusionConditioning(config)
-        self.coords_linear = nn.Linear(3, config.atom_width, bias=False)
+        self.coords_linear = nn.Linear(3, diff_atom_w, bias=False)
         self.atom_encoder = AtomEncoder(
             config,
             out_width=config.token_width,
             num_blocks=config.diffusion_atom_blocks,
             heads=config.diffusion_atom_heads,
+            atom_width=diff_atom_w,
+            atom_attn_dtype=config.atom_attn_dtype,
+            ffn_hidden=config.atom_ffn_hidden_size,
+            ffn_type=config.diffusion_ffn_type,
+            norm_type=nt,
         )
         self.single_to_token = nn.Linear(config.token_width, config.token_width, bias=False)
         self.single_to_token._init_zero = True  # ty: ignore[unresolved-attribute]  # read by _init_weights
         nn.init.zeros_(self.single_to_token.weight)
-        self.single_step_norm = nn.LayerNorm(config.token_width, eps=eps)
+        self.single_step_norm = make_fold_norm(config.token_width, norm_type=nt, eps=eps)
+        if config.edr_enabled:
+            self.edr_norm = make_fold_norm(config.token_width, norm_type=nt, eps=eps, bias=False)
+            self.edr_proj = nn.Linear(config.token_width, config.token_width, bias=False)
+            self.edr_proj._init_zero = True  # ty: ignore[unresolved-attribute]  # read by _init_weights
+            nn.init.zeros_(self.edr_proj.weight)
+        else:
+            self.edr_norm = None
+            self.edr_proj = None
         self.token_transformer = DiffusionTransformer(config)
-        self.token_norm = nn.LayerNorm(config.token_width, eps=eps)
+        self.token_norm = make_fold_norm(config.token_width, norm_type=nt, eps=eps)
         self.atom_decoder = AtomDecoder(
-            config, num_blocks=config.diffusion_atom_blocks, heads=config.diffusion_atom_heads
+            config,
+            num_blocks=config.diffusion_atom_blocks,
+            heads=config.diffusion_atom_heads,
+            atom_width=diff_atom_w,
+            atom_attn_dtype=config.atom_attn_dtype,
+            ffn_hidden=config.atom_ffn_hidden_size,
+            ffn_type=config.diffusion_ffn_type,
+            norm_type=nt,
         )
 
     def prepare(
@@ -431,29 +488,54 @@ class StructureHead(nn.Module):
         atom_to_token: Tensor,
         token_mask: Tensor,
         num_samples: int,
+        s_trunk: Tensor | None = None,
+        ref_pos: Tensor | None = None,
+        ref_space_uid: Tensor | None = None,
     ) -> DenoiserInputs:
         """Condition the pair, embed the atoms, then :meth:`expand` to ``num_samples`` rows."""
         if num_samples < 1:
             raise ValueError(f"num_samples must be >= 1; got {num_samples!r}")
+        cfg = self.config
+        if cfg.trunk_block_type == "pairformer" and s_trunk is None:
+            raise ValueError("Pairformer StructureHead requires s_trunk.")
+        in_head_dim = cfg.resolved_input_atom_width // cfg.resolved_input_atom_heads
+        diff_head_dim = cfg.resolved_diffusion_atom_width // cfg.diffusion_atom_heads
+        if diff_head_dim != in_head_dim:
+            if ref_pos is None or ref_space_uid is None:
+                raise ValueError(
+                    "ref_pos and ref_space_uid are required when diffusion atom head_dim "
+                    f"({diff_head_dim}) differs from input atom head_dim ({in_head_dim})."
+                )
+            diff_rope = build_3d_rope(
+                ref_pos,
+                ref_space_uid,
+                head_dim=diff_head_dim,
+                spatial_pairs_per_axis=cfg.spatial_rope_pairs_per_axis,
+                uid_pairs=cfg.uid_rope_pairs,
+                spatial_base=cfg.spatial_rope_base,
+                uid_base=cfg.uid_rope_base,
+                atom_attn_dtype=cfg.atom_attn_dtype,
+            )
+        else:
+            diff_rope = rope
         with fp32_autocast_off(s_inputs.device):
             z_cond = self.conditioning.pair(z_trunk, relpos)
             pair_biases = self.token_transformer.project_pair_biases(z_cond)
             del z_cond
             c = self.atom_encoder.embed(atom_features)
-            flex = resolve_attention_backend(pair_biases, self.config.attention_backend) == "flex"
+            flex = resolve_attention_backend(pair_biases, cfg.attention_backend) == "flex"
             base = DenoiserInputs(
                 s_inputs=s_inputs,
                 pair_biases=pair_biases,
                 c=c,
-                rope=rope,
+                rope=diff_rope,
                 atom_mask=atom_mask,
                 atom_to_token=atom_to_token,
                 token_mask=token_mask,
+                s_trunk=s_trunk if cfg.trunk_block_type == "pairformer" else None,
                 token_block_mask=pair_bias_block_mask(token_mask) if flex else None,
                 atom_block_mask=(
-                    sliding_window_block_mask(atom_mask, self.config.atom_window // 2)
-                    if flex
-                    else None
+                    sliding_window_block_mask(atom_mask, cfg.atom_window // 2) if flex else None
                 ),
             )
         return self.expand(base, num_samples)
@@ -485,6 +567,7 @@ class StructureHead(nn.Module):
                 atom_mask=atom_mask_s,
                 atom_to_token=rep(inp.atom_to_token),
                 token_mask=token_mask_s,
+                s_trunk=None if inp.s_trunk is None else rep(inp.s_trunk),
                 token_block_mask=pair_bias_block_mask(token_mask_s) if flex else None,
                 atom_block_mask=(
                     sliding_window_block_mask(atom_mask_s, self.config.atom_window // 2)
@@ -493,7 +576,14 @@ class StructureHead(nn.Module):
                 ),
             )
 
-    def denoise(self, x_noisy: Tensor, t_hat: Tensor, inp: DenoiserInputs) -> Tensor:
+    def denoise(
+        self,
+        x_noisy: Tensor,
+        t_hat: Tensor,
+        inp: DenoiserInputs,
+        *,
+        edr_passes: int | None = None,
+    ) -> Tensor:
         """EDM-preconditioned denoiser: ``c_skip · x + c_out · F(c_in · x, c_noise)`` (fp32)."""
         with fp32_autocast_off(x_noisy.device):
             sigma = self.sigma_data
@@ -501,7 +591,7 @@ class StructureHead(nn.Module):
             if t.numel() == 1:
                 t = t.expand(x_noisy.shape[0])
             x_noisy = x_noisy.float()
-            s = self.conditioning.single(inp.s_inputs, t)
+            s = self.conditioning.single(inp.s_inputs, t, s_trunk=inp.s_trunk)
             r_noisy = x_noisy / torch.sqrt(t * t + sigma * sigma)[:, None, None]
             q = inp.c + self.coords_linear(r_noisy.to(inp.c.dtype))
             n_tokens = inp.token_mask.shape[1]
@@ -514,10 +604,47 @@ class StructureHead(nn.Module):
                 n_tokens,
                 block_mask=inp.atom_block_mask,
             )
-            a = a + self.single_to_token(self.single_step_norm(s))
-            a = self.token_transformer(
-                a, s, None, inp.token_mask, inp.token_block_mask, pair_biases=inp.pair_biases
-            )
+            initial = a + self.single_to_token(self.single_step_norm(s))
+            if not self.config.edr_enabled:
+                a = self.token_transformer(
+                    initial,
+                    s,
+                    None,
+                    inp.token_mask,
+                    inp.token_block_mask,
+                    pair_biases=inp.pair_biases,
+                )
+            else:
+                assert self.edr_norm is not None and self.edr_proj is not None
+                passes = self.config.edr_eval_passes if edr_passes is None else edr_passes
+                if passes < 1:
+                    raise ValueError(f"edr_passes must be >= 1; got {passes!r}")
+                previous = torch.zeros_like(initial)
+                if passes > 1:
+                    high = (t >= self.config.edr_sigma_threshold)[:, None, None]
+                    if bool(high.any()):
+                        with torch.no_grad():
+                            for _ in range(passes - 1):
+                                recycled = initial + self.edr_proj(self.edr_norm(previous))
+                                out_p = self.token_transformer(
+                                    recycled,
+                                    s,
+                                    None,
+                                    inp.token_mask,
+                                    inp.token_block_mask,
+                                    pair_biases=inp.pair_biases,
+                                )
+                                previous = torch.where(high, out_p, torch.zeros_like(out_p))
+                # Unconditional final pass keeps edr_norm/edr_proj connected under DDP even when
+                # all samples have t < threshold (previous == 0 yields exact zero gradients).
+                a = self.token_transformer(
+                    initial + self.edr_proj(self.edr_norm(previous)),
+                    s,
+                    None,
+                    inp.token_mask,
+                    inp.token_block_mask,
+                    pair_biases=inp.pair_biases,
+                )
             a = self.token_norm(a)
             r_update = self.atom_decoder(
                 a,
@@ -555,6 +682,7 @@ class StructureHead(nn.Module):
         sigma_cap: float | None = None,
         noise_scale: float | None = None,
         step_scale: float | None = None,
+        edr_passes: int | None = None,
         generator: torch.Generator | None = None,
     ) -> Tensor:
         """Upstream ``DiffusionStructureHead.sample``: churned Euler steps with per-step alignment.
@@ -583,7 +711,15 @@ class StructureHead(nn.Module):
                 t_hat = sigma_tm * (1.0 + gamma)
                 eps_std = lam * max(t_hat**2 - sigma_tm**2, 0.0) ** 0.5
                 x_noisy = x + eps_std * torch.randn(x.shape, device=device, generator=generator)
-                x_denoised = self.denoise(x_noisy, torch.full((n,), t_hat, device=device), inp)
+                if edr_passes is None:
+                    x_denoised = self.denoise(x_noisy, torch.full((n,), t_hat, device=device), inp)
+                else:
+                    x_denoised = self.denoise(
+                        x_noisy,
+                        torch.full((n,), t_hat, device=device),
+                        inp,
+                        edr_passes=edr_passes,
+                    )
                 x_noisy = weighted_rigid_align(x_noisy, x_denoised, atom_mask)
                 x = x_noisy + eta * (sigma_t - t_hat) * (x_noisy - x_denoised) / t_hat
             return x

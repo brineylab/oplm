@@ -89,6 +89,8 @@ def parse_chain_arg(text: str, default_id: str) -> ChainSpec:
 
 def rank_samples(output: FoldOutput, num_chains: int) -> Tensor:
     """Sample indices from best to worst: by ipTM for complexes, pTM otherwise."""
+    if output.confidence is None:
+        return torch.arange(output.coords.shape[0], dtype=torch.long)
     score = output.confidence.iptm if num_chains > 1 else output.confidence.ptm
     return torch.argsort(score.detach().cpu(), descending=True)
 
@@ -144,6 +146,20 @@ def fold(
     atom_to_token = f.atom_to_token[0].cpu()[real]
     conf = output.confidence
     name_chars = f.ref_atom_name_chars[0].cpu()[real].tolist()
+    if conf is None:
+        n_real = int(real.sum())
+        n_tok = int(tok.sum())
+        plddt_per_atom = torch.zeros(n_real, dtype=torch.float32)
+        plddt = torch.zeros(n_tok, dtype=torch.float32)
+        pae = torch.zeros((n_tok, n_tok), dtype=torch.float32)
+        ptm = 0.0
+        iptm = 0.0
+    else:
+        plddt_per_atom = conf.plddt_per_atom[best].detach().cpu()[real]
+        plddt = conf.plddt[best].detach().cpu()[tok]
+        pae = conf.pae[best].detach().cpu()[tok][:, tok]
+        ptm = float(conf.ptm[best])
+        iptm = float(conf.iptm[best])
     return FoldResult(
         chain_ids=list(f.chain_ids),
         sequences=[c.sequence for c in chains for _ in range(c.copies)],
@@ -153,11 +169,11 @@ def fold(
         atom_chain_index=f.asym_id[0].cpu()[atom_to_token],
         atom_residue_index=f.residue_index[0].cpu()[atom_to_token],
         residue_names=[_RES_NAMES[int(r)] for r in f.res_type[0].cpu()[tok].tolist()],
-        plddt_per_atom=conf.plddt_per_atom[best].detach().cpu()[real],
-        plddt=conf.plddt[best].detach().cpu()[tok],
-        pae=conf.pae[best].detach().cpu()[tok][:, tok],
-        ptm=float(conf.ptm[best]),
-        iptm=float(conf.iptm[best]),
+        plddt_per_atom=plddt_per_atom,
+        plddt=plddt,
+        pae=pae,
+        ptm=ptm,
+        iptm=iptm,
         best_sample=best,
         features=f,
         output=output,

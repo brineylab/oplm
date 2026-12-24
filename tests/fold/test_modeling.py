@@ -495,3 +495,24 @@ def test_forward_return_pair_logits_false_drops_pair_outputs_and_matches_scores(
     torch.testing.assert_close(slim.confidence.pae, full.confidence.pae)
     torch.testing.assert_close(slim.confidence.ptm, full.confidence.ptm)
     torch.testing.assert_close(slim.confidence.iptm, full.confidence.iptm)
+
+
+def test_distogram_head_tagged_and_no_lm_omits_lm_modules() -> None:
+    model = OplmForFolding(_tiny_cfg(use_lm=False))
+    assert model.language_model is None and model.lm_encoder is None
+    assert getattr(model.distogram_head, "_is_output_head", False) is True
+    with pytest.raises(ValueError, match="use_lm"):
+        model.attach_lm(tiny_lm())
+
+
+def test_confidence_disabled_returns_none_confidence() -> None:
+    torch.manual_seed(0)
+    model = OplmForFolding(_tiny_cfg(confidence_enabled=False, use_lm=False)).eval()
+    assert model.confidence_head is None
+    with pytest.raises(ValueError, match="confidence"):
+        model.set_freeze_trunk(True)
+    f = _features()
+    with torch.no_grad():
+        out = model(f, num_samples=2, generator=torch.Generator().manual_seed(3))
+    assert out.confidence is None
+    assert out.coords.shape == (2, f.num_atoms, 3) and torch.isfinite(out.coords).all()

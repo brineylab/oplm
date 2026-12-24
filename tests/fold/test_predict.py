@@ -125,3 +125,38 @@ def test_prefer_expandable_segments_defaults_but_never_overrides(
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
     prefer_expandable_segments()
     assert os.environ["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:128"
+
+
+def test_fold_no_lm_and_no_confidence() -> None:
+    torch.manual_seed(0)
+    cfg = tiny_fold_config(
+        use_lm=False,
+        confidence_enabled=False,
+        distogram_bins=8,
+        inference_num_steps=2,
+        inference_num_loops=1,
+    )
+    model = OplmForFolding(cfg).eval()
+    result = fold(model, [ChainSpec("MKV", "A"), ChainSpec("GG", "B")], num_samples=2, seed=0)
+    assert result.best_sample == 0
+    assert result.ptm == 0.0 and result.iptm == 0.0
+    assert torch.equal(result.plddt, torch.zeros(5))
+    assert torch.equal(result.plddt_per_atom, torch.zeros(32))
+    assert torch.equal(result.pae, torch.zeros(5, 5))
+    assert result.output.confidence is None
+    assert torch.isfinite(result.coords).all()
+
+
+def test_cli_load_folder_no_lm_does_not_require_lm_flag(tmp_path: Path) -> None:
+    from oplm.fold.cli import _load_folder
+
+    cfg = tiny_fold_config(
+        use_lm=False,
+        confidence_enabled=False,
+        distogram_bins=8,
+        inference_num_steps=2,
+        inference_num_loops=1,
+    )
+    OplmForFolding(cfg).save_pretrained(tmp_path)
+    folder, dev = _load_folder(tmp_path, lm=None, device="cpu")
+    assert folder.lm is None and not folder.config.use_lm and dev == torch.device("cpu")
