@@ -362,6 +362,35 @@ def test_row_to_complex_rejects_mismatched_lengths() -> None:
         row_to_complex(row2)
 
 
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("token_mol_type", np.zeros(2, dtype=np.int8)),
+        ("token_asym_id", np.zeros(4, dtype=np.int32)),
+        ("token_entity_id", np.zeros(2, dtype=np.int32)),
+        ("token_sym_id", np.zeros(2, dtype=np.int32)),
+        ("token_residue_index", np.zeros(2, dtype=np.int32)),
+        ("token_center_atom", np.zeros(2, dtype=np.int32)),
+        ("token_rep_atom", np.zeros(2, dtype=np.int32)),
+        ("token_atom_start", np.zeros(2, dtype=np.int32)),
+        ("token_atom_count", np.zeros(2, dtype=np.int32)),
+        ("token_frame_valid", np.ones(2, dtype=np.bool_)),
+        ("token_lm_pos", np.zeros(2, dtype=np.int32)),
+        ("atom_plddt", np.ones(12, dtype=np.float32)),
+        ("atom_element", np.ones(14, dtype=np.uint8)),
+        ("atom_charge", np.zeros(12, dtype=np.int8)),
+        ("atom_ref_space_uid", np.zeros(12, dtype=np.int32)),
+    ],
+)
+def test_row_to_complex_rejects_mismatched_secondary_1d_lengths(
+    key: str, value: np.ndarray
+) -> None:
+    row = complex_to_row(two_chain_protein_complex())
+    row[key] = value
+    with pytest.raises(ValueError, match=key):
+        row_to_complex(row)
+
+
 def test_dna_token_round_trip() -> None:
     c = mixed_all_atom_complex()
     c.token_res_type[3] = DNA_RES_TYPES["DT"]

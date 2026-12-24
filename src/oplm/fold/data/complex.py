@@ -406,6 +406,21 @@ def row_to_complex(row: Mapping[str, Any]) -> MolecularComplex:
     token_atom_count = np.asarray(row["token_atom_count"], dtype=np.int32)
     token_frame_valid = np.asarray(row["token_frame_valid"], dtype=np.bool_)
     token_lm_pos = np.asarray(row["token_lm_pos"], dtype=np.int32)
+    for name, arr in (
+        ("token_mol_type", token_mol_type),
+        ("token_asym_id", token_asym_id),
+        ("token_entity_id", token_entity_id),
+        ("token_sym_id", token_sym_id),
+        ("token_residue_index", token_residue_index),
+        ("token_center_atom", token_center_atom),
+        ("token_rep_atom", token_rep_atom),
+        ("token_atom_start", token_atom_start),
+        ("token_atom_count", token_atom_count),
+        ("token_frame_valid", token_frame_valid),
+        ("token_lm_pos", token_lm_pos),
+    ):
+        if arr.shape != (n_tok,):
+            raise ValueError(f"{entry_id}: {name} shape {arr.shape}, expected ({n_tok},)")
     frame_flat = np.asarray(row["token_frame_atoms"], dtype=np.int32)
     if frame_flat.shape != (n_tok * 3,) and frame_flat.shape != (n_tok, 3):
         raise ValueError(
@@ -441,6 +456,14 @@ def row_to_complex(row: Mapping[str, Any]) -> MolecularComplex:
     atom_element = np.asarray(row["atom_element"], dtype=np.uint8)
     atom_charge = np.asarray(row["atom_charge"], dtype=np.int8)
     atom_ref_space_uid = np.asarray(row["atom_ref_space_uid"], dtype=np.int32)
+    for name, arr in (
+        ("atom_plddt", atom_plddt),
+        ("atom_element", atom_element),
+        ("atom_charge", atom_charge),
+        ("atom_ref_space_uid", atom_ref_space_uid),
+    ):
+        if arr.shape != (n_atoms,):
+            raise ValueError(f"{entry_id}: {name} shape {arr.shape}, expected ({n_atoms},)")
 
     token_bonds_src = np.asarray(row["token_bonds_src"], dtype=np.int32)
     token_bonds_dst = np.asarray(row["token_bonds_dst"], dtype=np.int32)
