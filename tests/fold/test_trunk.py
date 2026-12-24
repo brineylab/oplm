@@ -357,14 +357,62 @@ def test_pair_only_block_supports_asymmetric_hidden_ffn_and_norm(
     assert z.grad is not None and torch.isfinite(z.grad).all()
 
 
-def test_pair_only_block_line_dropout_drops_rows_on_out_and_cols_on_in() -> None:
+def test_line_dropout_drops_rows_on_trimul_and_start_and_cols_on_end() -> None:
+    """Spec §5.4: line dropout uses axis='row' on TriMul/TriAttn-start, 'col' on TriAttn-end."""
     torch.manual_seed(0)
-    block = PairOnlyBlock(_W, dropout=0.5, dropout_mode="line", trimul_backend="reference").train()
-    delta = torch.ones(2, 5, 7, _W)
-    out_row = block.dropout_out(delta)
-    out_col = block.dropout_in(delta)
-    assert torch.equal(out_row[:, :, :1].expand_as(out_row), out_row)
-    assert torch.equal(out_col[:, :1, :].expand_as(out_col), out_col)
+
+    class _Ones(torch.nn.Module):
+        def forward(self, z: torch.Tensor, _mask: torch.Tensor | None = None) -> torch.Tensor:
+            return torch.ones_like(z)
+
+    class _Zero(torch.nn.Module):
+        def forward(self, z: torch.Tensor, _mask: torch.Tensor | None = None) -> torch.Tensor:
+            return torch.zeros_like(z)
+
+    def _check_axis(block: torch.nn.Module, active: str, expected: str) -> None:
+        names = ("tri_mul_out", "tri_mul_in")
+        if isinstance(block, PairformerBlock):
+            names = (*names, "tri_attn_start", "tri_attn_end")
+        for name in names:
+            setattr(block, name, _Ones() if name == active else _Zero())
+        z = torch.zeros(2, 5, 5, _W)
+        if isinstance(block, PairformerBlock):
+            out, _ = block(z, torch.zeros(2, 5, 24))
+        else:
+            out = block(z)
+        ref = out[:, :, :1] if expected == "row" else out[:, :1, :]
+        assert torch.equal(ref.expand_as(out), out)
+        assert not torch.equal(out, torch.full_like(out, out[0, 0, 0, 0].item()))
+
+    pair_only = PairOnlyBlock(
+        _W, dropout=0.5, dropout_mode="line", trimul_backend="reference"
+    ).train()
+    pair_only.pair_transition = _Zero()
+    assert pair_only.dropout.axis == "row"
+    for name in ("tri_mul_out", "tri_mul_in"):
+        _check_axis(pair_only, name, "row")
+
+    pf = PairformerBlock(
+        _W,
+        single_width=24,
+        single_heads=4,
+        tri_attn_heads=2,
+        tri_attn_head_dim=8,
+        dropout=0.5,
+        dropout_mode="line",
+        attention_backend="dense",
+        trimul_backend="reference",
+    ).train()
+    pf.pair_transition = _Zero()
+    assert pf.dropout_row.axis == "row"
+    assert pf.dropout_col.axis == "col"
+    for name, axis in (
+        ("tri_mul_out", "row"),
+        ("tri_mul_in", "row"),
+        ("tri_attn_start", "row"),
+        ("tri_attn_end", "col"),
+    ):
+        _check_axis(pf, name, axis)
 
 
 def test_pairformer_block_tags_and_masked_forward_backward() -> None:

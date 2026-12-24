@@ -80,7 +80,7 @@ def unloaded(p: Tensor) -> bool:
 
 
 def _make_pair_dropouts(dropout: float, dropout_mode: str) -> tuple[nn.Module, nn.Module]:
-    """Return ``(dropout_out, dropout_in)``; line mode drops rows on out and columns on in."""
+    """Return ``(dropout_row, dropout_col)``; line mode drops whole rows or whole columns."""
     if dropout_mode == "line":
         return (
             make_pair_dropout(dropout, "line", axis="row"),
@@ -135,12 +135,11 @@ class PairOnlyBlock(nn.Module):
             eps=eps,
             row_chunk_size=row_chunk_size,
         )
-        self.dropout_out, self.dropout_in = _make_pair_dropouts(dropout, dropout_mode)
-        self.dropout = self.dropout_out
+        self.dropout = make_pair_dropout(dropout, dropout_mode, axis="row")
 
     def forward(self, z: Tensor, pair_mask: Tensor | None = None) -> Tensor:
-        z = z + self.dropout_out(self.tri_mul_out(z, pair_mask))
-        z = z + self.dropout_in(self.tri_mul_in(z, pair_mask))
+        z = z + self.dropout(self.tri_mul_out(z, pair_mask))
+        z = z + self.dropout(self.tri_mul_in(z, pair_mask))
         return z + self.pair_transition(z)
 
 
@@ -281,7 +280,7 @@ class PairformerBlock(nn.Module):
             eps=eps,
             row_chunk_size=row_chunk_size,
         )
-        self.dropout_out, self.dropout_in = _make_pair_dropouts(dropout, dropout_mode)
+        self.dropout_row, self.dropout_col = _make_pair_dropouts(dropout, dropout_mode)
         self.single_attn = SingleAttentionWithPairBias(
             single_width,
             pair_width,
@@ -306,10 +305,10 @@ class PairformerBlock(nn.Module):
         pair_mask: Tensor | None = None,
         token_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
-        z = z + self.dropout_out(self.tri_mul_out(z, pair_mask))
-        z = z + self.dropout_in(self.tri_mul_in(z, pair_mask))
-        z = z + self.dropout_out(self.tri_attn_start(z, pair_mask))
-        z = z + self.dropout_in(self.tri_attn_end(z, pair_mask))
+        z = z + self.dropout_row(self.tri_mul_out(z, pair_mask))
+        z = z + self.dropout_row(self.tri_mul_in(z, pair_mask))
+        z = z + self.dropout_row(self.tri_attn_start(z, pair_mask))
+        z = z + self.dropout_col(self.tri_attn_end(z, pair_mask))
         z = z + self.pair_transition(z)
         s = s + self.single_attn(s, z, token_mask)
         s = s + self.single_transition(s)
