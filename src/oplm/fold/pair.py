@@ -18,6 +18,7 @@ __all__ = [
     "outer_sum",
     "pair_mask",
     "relpos_features",
+    "token_bond_rows",
 ]
 
 
@@ -116,3 +117,34 @@ class RelativePositionEncoding(nn.Module):
             row_slice=row_slice,
         )
         return self.embed(feats.to(self.embed.weight.dtype))
+
+
+def token_bond_rows(
+    src: Tensor, dst: Tensor, bond_mask: Tensor, n_tokens: int, row_slice: slice
+) -> Tensor:
+    """Block-local symmetrized token-bond indicator ``(B, I, n_tokens, 1)`` in float32.
+
+    Marks ``(u, v)`` when ``u`` falls in ``row_slice`` and ``(v, u)`` when ``v`` falls in
+    ``row_slice`` for every valid edge (``bond_mask == True``), binary ``0.0`` / ``1.0`` even
+    when duplicate or bidirectional edges appear. Never allocates a ``(B, n_tokens, n_tokens)``
+    matrix; uses one sink row to avoid host-device syncs.
+    """
+    batch, num_edges = src.shape
+    start, stop, step = row_slice.indices(n_tokens)
+    if step != 1:
+        raise ValueError(f"token_bond_rows requires slice step == 1; got {row_slice!r}")
+    row_count = max(0, stop - start)
+    if batch == 0 or num_edges == 0 or row_count == 0 or n_tokens == 0:
+        return torch.zeros((batch, row_count, n_tokens, 1), device=src.device, dtype=torch.float32)
+    src_l = src.long()
+    dst_l = dst.long()
+    valid = bond_mask.bool()
+    fwd_ok = valid & (src_l >= start) & (src_l < stop) & (dst_l >= 0) & (dst_l < n_tokens)
+    rev_ok = valid & (dst_l >= start) & (dst_l < stop) & (src_l >= 0) & (src_l < n_tokens)
+    sink = row_count * n_tokens
+    fwd_idx = torch.where(fwd_ok, (src_l - start) * n_tokens + dst_l, sink)
+    rev_idx = torch.where(rev_ok, (dst_l - start) * n_tokens + src_l, sink)
+    buf = torch.zeros((batch, (row_count + 1) * n_tokens), device=src.device, dtype=torch.float32)
+    buf.scatter_(1, fwd_idx, 1.0)
+    buf.scatter_(1, rev_idx, 1.0)
+    return buf[:, :sink].view(batch, row_count, n_tokens, 1)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 from torch.nn import functional as F
 
@@ -271,3 +272,152 @@ def test_inputs_embedder_row_chunking_matches_whole_without_grad() -> None:
     assert a.z_init is not None and b.z_init is not None
     torch.testing.assert_close(b.z_init, a.z_init)
     torch.testing.assert_close(b.relpos_fn(slice(None)), a.relpos_fn(slice(None)))
+
+
+def test_atom_attn_fp32_dtype_and_muon_tags(monkeypatch: pytest.MonkeyPatch) -> None:
+    import oplm.fold.atoms as atoms_mod
+
+    g = torch.Generator().manual_seed(0)
+    pos = torch.randn(1, 6, 3, generator=g)
+    uid = torch.arange(6)[None]
+    cos32, sin32 = build_3d_rope(
+        pos,
+        uid,
+        head_dim=16,
+        spatial_pairs_per_axis=2,
+        uid_pairs=2,
+        spatial_base=20.0,
+        uid_base=10000.0,
+        atom_attn_dtype="fp32",
+    )
+    assert cos32.dtype == torch.float32 and sin32.dtype == torch.float32
+    with pytest.raises(ValueError, match="atom_attn_dtype"):
+        build_3d_rope(
+            pos,
+            uid,
+            head_dim=16,
+            spatial_pairs_per_axis=2,
+            uid_pairs=2,
+            spatial_base=20.0,
+            uid_base=10000.0,
+            atom_attn_dtype="fp16",
+        )
+
+    attn = AtomAttention(32, 2, 4, backend="dense", atom_attn_dtype="fp32")
+    assert attn.heads == 2 and getattr(attn.gate_proj, "_is_sigmoid_gate", False) is True
+    seen_dtypes: list[tuple[torch.dtype, torch.dtype, torch.dtype, bool]] = []
+    real_swa = atoms_mod.sliding_window_attention
+
+    def spy_swa(q, k, v, *args, **kwargs):
+        seen_dtypes.append((q.dtype, k.dtype, v.dtype, torch.is_autocast_enabled("cpu")))
+        return real_swa(q, k, v, *args, **kwargs)
+
+    monkeypatch.setattr(atoms_mod, "sliding_window_attention", spy_swa)
+    x = torch.randn(1, 6, 32, generator=g)
+    valid = torch.ones(1, 6, dtype=torch.bool)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out = attn(x, cos32, sin32, valid)
+    assert seen_dtypes == [(torch.float32, torch.float32, torch.float32, False)]
+    assert torch.isfinite(out).all()
+
+
+def test_atom_block_ffn_customization_and_muon_tags() -> None:
+    from oplm.fold.ffn import SquaredReLUMLP
+    from oplm.model.norm import OplmRMSNorm
+
+    block = AtomBlock(32, 2, 4, ffn_hidden=96, ffn_type="relu2", backend="dense")
+    assert getattr(block.adaln_linear, "_is_adaln", False) is True
+    assert isinstance(block.mlp, SquaredReLUMLP)
+    assert block.mlp.up_proj.weight.shape == (96, 32)
+
+    cfg = FoldConfig(
+        pair_width=32,
+        token_width=64,
+        inputs_token_width=96,
+        atom_width=32,
+        input_atom_width=64,
+        input_atom_heads=2,
+        atom_ffn_hidden_size=160,
+        atom_attn_dtype="fp32",
+        atom_encoder_blocks=1,
+        diffusion_atom_blocks=1,
+        diffusion_atom_heads=2,
+        uid_rope_pairs=2,
+        norm_type="rmsnorm",
+        attention_backend="dense",
+    )
+    enc = AtomEncoder(
+        cfg,
+        out_width=cfg.resolved_inputs_token_width,
+        num_blocks=1,
+        heads=cfg.resolved_input_atom_heads,
+        atom_width=cfg.resolved_input_atom_width,
+        atom_attn_dtype=cfg.atom_attn_dtype,
+        ffn_hidden=cfg.atom_ffn_hidden_size,
+        norm_type=cfg.norm_type,
+    )
+    dec = AtomDecoder(
+        cfg,
+        num_blocks=1,
+        heads=2,
+        atom_width=48,
+        atom_attn_dtype="fp32",
+        ffn_hidden=80,
+        norm_type="rmsnorm",
+    )
+    assert isinstance(enc.atom_norm, OplmRMSNorm) and isinstance(dec.norm, OplmRMSNorm)
+    assert enc.atom_linear.weight.shape == (64, cfg.atom_feature_dim)
+    assert enc.atom_to_token_linear.weight.shape == (96, 64)
+    assert enc.layers[0].mlp.gate_up_proj.weight.shape == (320, 64)
+    assert dec.token_to_atom_linear.weight.shape == (48, 64)
+    assert dec.output_linear.weight.shape == (3, 48)
+    assert getattr(dec.output_linear, "_is_output_head", False) is True
+
+
+def test_inputs_embedder_decoupled_widths_and_token_bonds_proj() -> None:
+    from dataclasses import replace
+
+    torch.manual_seed(0)
+    cfg = FoldConfig(
+        pair_width=32,
+        token_width=64,
+        inputs_token_width=96,
+        atom_width=32,
+        input_atom_width=64,
+        input_atom_heads=2,
+        atom_ffn_hidden_size=160,
+        atom_attn_dtype="fp32",
+        atom_encoder_blocks=1,
+        diffusion_atom_blocks=1,
+        diffusion_atom_heads=2,
+        uid_rope_pairs=2,
+        attention_backend="dense",
+        inference_chunk_size=None,
+    )
+    emb = InputsEmbedder(cfg).eval()
+    chunk_emb = InputsEmbedder(FoldConfig(**{**cfg.to_dict(), "inference_chunk_size": 2})).eval()
+    chunk_emb.load_state_dict(emb.state_dict())
+    assert "token_bonds_proj.weight" in emb.state_dict()
+    assert emb.token_bonds_proj.weight.shape == (32, 1) and emb.token_bonds_proj.bias is None
+
+    base = featurize([ChainSpec("MKVL", "A")], pad_tokens_to=6)
+    bonded = replace(
+        base,
+        token_bonds_src=torch.tensor([[0]]),
+        token_bonds_dst=torch.tensor([[2]]),
+        token_bonds_mask=torch.tensor([[True]]),
+    )
+    with torch.no_grad():
+        no_bond = emb(base)
+        with_bond = emb(bonded)
+        chunked_bond = chunk_emb(bonded)
+    assert no_bond.s_inputs.shape == (1, 6, 96 + 33)
+    assert no_bond.rope[0].dtype == torch.float32
+    assert no_bond.z_init is not None and with_bond.z_init is not None
+    assert chunked_bond.z_init is not None
+    diff = with_bond.z_init - no_bond.z_init
+    bond_vec = emb.token_bonds_proj.weight[:, 0]
+    torch.testing.assert_close(diff[0, 0, 2], bond_vec)
+    torch.testing.assert_close(diff[0, 2, 0], bond_vec)
+    assert diff[0, 0, 1].abs().sum() == 0 and diff[0, 1, 3].abs().sum() == 0
+    torch.testing.assert_close(chunked_bond.z_init, with_bond.z_init)

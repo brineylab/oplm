@@ -331,9 +331,23 @@ def pair_stack_kwargs(config: FoldConfig) -> dict[str, Any]:
     }
 
 
-def make_pair_block(config: FoldConfig, *, force_pair_only: bool = False) -> nn.Module:
+def _resolve_block_type(
+    config: FoldConfig, *, force_pair_only: bool = False, block_type: str | None = None
+) -> str:
+    if force_pair_only:
+        return "pair_only"
+    resolved = config.trunk_block_type if block_type is None else block_type
+    if resolved not in ("pair_only", "pairformer"):
+        raise ValueError(f"block_type must be 'pair_only' or 'pairformer'; got {resolved!r}.")
+    return resolved
+
+
+def make_pair_block(
+    config: FoldConfig, *, force_pair_only: bool = False, block_type: str | None = None
+) -> nn.Module:
     """Build one :class:`PairOnlyBlock` or :class:`PairformerBlock` from ``config``."""
-    if not force_pair_only and config.trunk_block_type == "pairformer":
+    resolved = _resolve_block_type(config, force_pair_only=force_pair_only, block_type=block_type)
+    if resolved == "pairformer":
         return PairformerBlock(
             config.pair_width,
             config.single_width,
@@ -361,7 +375,12 @@ class PairStack(nn.Module):
 
     @overload
     def __init__(
-        self, num_blocks: int, width_or_config: FoldConfig, *, force_pair_only: bool = False
+        self,
+        num_blocks: int,
+        width_or_config: FoldConfig,
+        *,
+        force_pair_only: bool = False,
+        block_type: str | None = None,
     ) -> None: ...
 
     @overload
@@ -373,6 +392,7 @@ class PairStack(nn.Module):
         width_or_config: int | FoldConfig,
         *,
         force_pair_only: bool = False,
+        block_type: str | None = None,
         **block_kwargs: Any,
     ) -> None:
         super().__init__()
@@ -382,18 +402,25 @@ class PairStack(nn.Module):
                     "Unexpected keyword arguments when constructing PairStack from FoldConfig: "
                     f"{sorted(block_kwargs)}"
                 )
-            self.is_pairformer = (
-                not force_pair_only and width_or_config.trunk_block_type == "pairformer"
+            resolved = _resolve_block_type(
+                width_or_config, force_pair_only=force_pair_only, block_type=block_type
             )
+            self.is_pairformer = resolved == "pairformer"
             self.layers = nn.ModuleList(
                 [
-                    make_pair_block(width_or_config, force_pair_only=force_pair_only)
+                    make_pair_block(
+                        width_or_config,
+                        force_pair_only=force_pair_only,
+                        block_type=resolved,
+                    )
                     for _ in range(num_blocks)
                 ]
             )
         else:
-            if force_pair_only:
-                raise TypeError("force_pair_only is only valid when passing a FoldConfig.")
+            if force_pair_only or block_type is not None:
+                raise TypeError(
+                    "force_pair_only and block_type are only valid when passing a FoldConfig."
+                )
             self.is_pairformer = False
             self.layers = nn.ModuleList(
                 [PairOnlyBlock(width_or_config, **block_kwargs) for _ in range(num_blocks)]
@@ -402,10 +429,15 @@ class PairStack(nn.Module):
 
     @classmethod
     def from_config(
-        cls, num_blocks: int, config: FoldConfig, *, force_pair_only: bool = False
+        cls,
+        num_blocks: int,
+        config: FoldConfig,
+        *,
+        force_pair_only: bool = False,
+        block_type: str | None = None,
     ) -> PairStack:
         """Construct a :class:`PairStack` from a :class:`FoldConfig`."""
-        return cls(num_blocks, config, force_pair_only=force_pair_only)
+        return cls(num_blocks, config, force_pair_only=force_pair_only, block_type=block_type)
 
     def forward(
         self,

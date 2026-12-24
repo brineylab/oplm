@@ -130,7 +130,9 @@ class OplmFoldPreTrainedModel(PreTrainedModel):
         elif isinstance(module, (Recurrence, ResidualRecurrence)):
             module.reset_parameters()
         elif isinstance(module, LanguageModelShim):
-            nn.init.zeros_(module.layer_weights)
+            layer_weights = getattr(module, "layer_weights", None)
+            if layer_weights is not None:
+                nn.init.zeros_(layer_weights)
         elif isinstance(module, ConfidenceHead):
             nn.init.zeros_(module.plddt_weight)
             nn.init.zeros_(module.resolved_weight)

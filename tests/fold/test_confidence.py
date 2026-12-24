@@ -112,7 +112,13 @@ def test_forward_rejects_coords_that_are_not_whole_samples_of_the_batch() -> Non
 
 
 def test_forward_matches_transcribed_upstream_confidence_head() -> None:
-    cfg = _cfg()
+    cfg = tiny_fold_config(
+        plddt_bins=10,
+        pae_bins=8,
+        pde_bins=8,
+        confidence_dist_bins=5,
+        confidence_single_residual=False,
+    )
     torch.manual_seed(0)
     head = ConfidenceHead(cfg).eval()
     with torch.no_grad():
@@ -462,3 +468,135 @@ def test_return_pair_logits_false_matches_scores_and_releases_sole_owner_z(
         torch.testing.assert_close(
             getattr(slim_out, name), getattr(full_out, name), rtol=1e-5, atol=1e-5
         )
+
+
+@pytest.mark.parametrize("grad", [False, True])
+def test_confidence_single_residual_true_is_default_and_drops_double_add(grad: bool) -> None:
+    cfg = _cfg()
+    assert cfg.confidence_single_residual is True
+    torch.manual_seed(0)
+    head = ConfidenceHead(cfg).train(grad)
+    with torch.no_grad():
+        head.plddt_weight.normal_()
+        head.resolved_weight.normal_()
+    f = featurize([ChainSpec("MKV", "A"), ChainSpec("GG", "B")])
+    g = torch.Generator().manual_seed(0)
+    L, A = f.num_tokens, f.num_atoms
+    s_inputs = torch.randn(1, L, cfg.single_inputs_width, generator=g)
+    z = torch.randn(1, L, L, cfg.pair_width, generator=g)
+    relpos = torch.randn(1, L, L, cfg.pair_width, generator=g)
+    coords = torch.randn(1, A, 3, generator=g) * 5
+    with torch.set_grad_enabled(grad):
+        out = head(
+            s_inputs=s_inputs,
+            z=z,
+            relpos=relpos,
+            coords=coords,
+            distogram_atom_idx=f.distogram_atom_idx,
+            token_mask=f.token_mask,
+            atom_to_token=f.atom_to_token,
+            atom_mask=f.atom_mask,
+            asym_id=f.asym_id,
+        )
+        base = head.input_embedder(s_inputs, z, relpos)
+        rep = torch.gather(coords, 1, f.distogram_atom_idx[..., None].expand(-1, -1, 3))
+        d = torch.cdist(rep, rep, compute_mode="donot_use_mm_for_euclid_dist")
+        bins = (d.unsqueeze(-1) > head.boundaries).sum(-1).long()
+        pair = base + head.dist_bin_pairwise_embed(bins)
+        pair_mask = f.token_mask[:, :, None].float() * f.token_mask[:, None, :].float()
+        scored = head.folding_trunk(pair, pair_mask).float()  # single residual only
+        expected_pae = head.pae_head(head.pae_layernorm(scored))
+    torch.testing.assert_close(out.pae_logits, expected_pae)
+
+
+@pytest.mark.parametrize("grad", [False, True])
+def test_confidence_pairformer_independent_of_trunk_block_type(grad: bool) -> None:
+    from oplm.fold.trunk import PairformerBlock, PairOnlyBlock
+    from oplm.model.norm import OplmRMSNorm
+
+    cfg = tiny_fold_config(
+        trunk_block_type="pair_only",
+        confidence_block_type="pairformer",
+        confidence_single_residual=True,
+        single_width=48,
+        single_heads=4,
+        tri_attn_heads=2,
+        tri_attn_head_dim=16,
+        plddt_bins=10,
+        pae_bins=8,
+        pde_bins=8,
+        confidence_dist_bins=5,
+        norm_type="rmsnorm",
+    )
+    torch.manual_seed(0)
+    head = ConfidenceHead(cfg).train(grad)
+    assert isinstance(head.folding_trunk.layers[0], PairformerBlock)
+    assert head.row_attention_pooling is None
+    assert head.s_init_proj is not None
+    assert head.s_init_proj.weight.shape == (48, cfg.single_inputs_width)
+    assert head.plddt_weight.shape == (24, 48, 10)
+    assert head.resolved_weight.shape == (24, 48, 2)
+    assert isinstance(head.plddt_layernorm, OplmRMSNorm)
+    assert isinstance(head.pae_layernorm, OplmRMSNorm)
+    assert isinstance(head.pde_layernorm, OplmRMSNorm)
+    assert isinstance(head.resolved_layernorm, OplmRMSNorm)
+    assert isinstance(head.input_embedder.single_inputs_norm, OplmRMSNorm)
+    assert isinstance(head.input_embedder.pair_norm, OplmRMSNorm)
+    assert getattr(head.pae_head, "_is_output_head", False) is True
+    assert getattr(head.pde_head, "_is_output_head", False) is True
+
+    with torch.no_grad():
+        head.plddt_weight.normal_()
+        head.resolved_weight.normal_()
+    f = featurize([ChainSpec("MKV", "A"), ChainSpec("GG", "B")])
+    L, A = f.num_tokens, f.num_atoms
+    s_inputs = torch.randn(1, L, cfg.single_inputs_width, requires_grad=grad)
+    z = torch.randn(1, L, L, cfg.pair_width)
+    relpos = torch.randn(1, L, L, cfg.pair_width)
+    coords = torch.randn(1, A, 3) * 5
+    with torch.set_grad_enabled(grad):
+        out = head(
+            s_inputs=s_inputs,
+            z=z,
+            relpos=relpos,
+            coords=coords,
+            distogram_atom_idx=f.distogram_atom_idx,
+            token_mask=f.token_mask,
+            atom_to_token=f.atom_to_token,
+            atom_mask=f.atom_mask,
+            asym_id=f.asym_id,
+        )
+    assert out.plddt_logits.shape == (1, A, 10)
+    assert out.pae_logits is not None and out.pae_logits.shape == (1, L, L, 8)
+    assert torch.isfinite(out.plddt_per_atom).all() and torch.isfinite(out.pae).all()
+    if grad:
+        (out.plddt_logits.sum() + out.pae_logits.sum()).backward()
+        assert head.s_init_proj.weight.grad is not None
+        assert head.folding_trunk.layers[0].single_attn.q_proj.weight.grad is not None
+
+    # Reverse independence: pairformer trunk with pair_only confidence head.
+    rev_cfg = tiny_fold_config(
+        trunk_block_type="pairformer",
+        confidence_block_type="pair_only",
+        single_width=48,
+        single_heads=4,
+    )
+    rev_head = ConfidenceHead(rev_cfg)
+    assert isinstance(rev_head.folding_trunk.layers[0], PairOnlyBlock)
+    assert rev_head.row_attention_pooling is not None and rev_head.s_init_proj is None
+
+
+def test_confidence_supports_24_atoms_per_token_slot_23() -> None:
+    cfg = _cfg()
+    torch.manual_seed(0)
+    head = ConfidenceHead(cfg).eval()
+    pattern = torch.linspace(-1.0, 1.0, cfg.inputs_token_width)
+    with torch.no_grad():
+        head.plddt_weight.zero_()
+        head.plddt_weight[23, :, 7] = pattern  # slot 23 distinct from slot 22
+        head.plddt_layernorm.weight.fill_(1.0)
+    single = pattern[None, None, :].clone()
+    a2t = torch.zeros(1, 24, dtype=torch.long)
+    plddt_logits, _ = head._atom_readouts(single, a2t)
+    assert plddt_logits[0, 23, 7] > 0
+    assert plddt_logits[0, 22, 7] == 0
