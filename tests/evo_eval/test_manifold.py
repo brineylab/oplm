@@ -228,6 +228,38 @@ def test_parse_hmmer_tblout_manifest_denominators_pfam_version_and_wt_scores(
     assert parsed_obs["by_mode"]["mode1a_sub_only"]["60"]["hmmer_hit_rate"] == pytest.approx(1.0)
 
 
+def test_parse_hmmer_tblout_hmmsearch_column_order(tmp_path: Path) -> None:
+    # hmmsearch --tblout puts protein sequence ID in col 0 and HMM name/acc in cols 2-3.
+    tblout_path = tmp_path / "hmmsearch.tblout"
+    tblout_path.write_text(
+        "\n".join(
+            [
+                "# target name  accession  query name  accession  E-value  score  bias  desc",
+                "enz_1 - Pkinase PF00069.28 1.0e-80 200.0 0.1 -",
+                "enz_1|mode=mode1a_sub_only|target_id_pct=60|sample=0 - "
+                "WrongDom PF99999.1 1e-90 220.0 0.0 -",
+                "enz_1|mode=mode1a_sub_only|target_id_pct=60|sample=0 - "
+                "Pkinase PF00069.28 1e-50 160.0 0.0 -",
+                "enz_1|mode=mode1a_sub_only|target_id_pct=60|sample=1 - "
+                "Pkinase PF00069.27 1e-35 120.0 0.0 -",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    parsed = parse_hmmer_tblout(
+        tblout_path,
+        expected_counts={("mode1a_sub_only", 60): 4},
+        target_pfams={"enz_1": "PF00069"},
+        evalue_threshold=1e-5,
+    )
+    cell = parsed["by_mode"]["mode1a_sub_only"]["60"]
+    assert cell["n_hits"] == 2
+    assert cell["hmmer_hit_rate"] == pytest.approx(0.5)
+    assert cell["hmmer_bitscore_ratio_hits"] == pytest.approx(0.7)
+    assert cell["hmmer_bitscore_ratio_all"] == pytest.approx(0.35)
+
+
 def test_parse_clean_ec_predictions_both_formats_and_missing_denominator(tmp_path: Path) -> None:
     target_ecs = {"enz_1": "1.2.3.4"}
     expected = {("mode1a_sub_only", 70): 4}
@@ -276,6 +308,49 @@ def test_parse_clean_ec_predictions_both_formats_and_missing_denominator(tmp_pat
     assert cell_hdr["clean_ec4_top1_retention"] == pytest.approx(0.25)
     assert cell_hdr["clean_ec3_top1_retention"] == pytest.approx(0.50)
     assert cell_hdr["clean_ec4_any_retention"] == pytest.approx(0.50)
+
+    # 3. Unsorted distances in both headerless single-row and headered multi-row inputs:
+    # sample=0 (headerless) has EC:1.2.3.5/0.30 before EC:1.2.3.4/0.12 -> 1.2.3.4 must be top-1.
+    clean_unsorted_raw = tmp_path / "clean_unsorted_raw.csv"
+    clean_unsorted_raw.write_text(
+        "enz_1|mode=mode1a_sub_only|target_id_pct=70|sample=0,"
+        "EC:1.2.3.5/0.30,EC:1.2.3.4/0.12,EC:1.2.3.4/0.20\n",
+        encoding="utf-8",
+    )
+    res_ur = parse_clean_ec_predictions(
+        clean_unsorted_raw,
+        target_ecs=target_ecs,
+        expected_counts={("mode1a_sub_only", 70): 1},
+    )
+    cell_ur = res_ur["by_mode"]["mode1a_sub_only"]["70"]
+    assert cell_ur["clean_ec4_top1_retention"] == pytest.approx(1.0)
+    assert cell_ur["clean_ec3_top1_retention"] == pytest.approx(1.0)
+    assert cell_ur["clean_ec4_any_retention"] == pytest.approx(1.0)
+
+    # Headered multi-row with inline /distance AND separate distance column:
+    clean_unsorted_hdr = tmp_path / "clean_unsorted_hdr.csv"
+    clean_unsorted_hdr.write_text(
+        "\n".join(
+            [
+                "seq_id,ec_number,distance",
+                "enz_1|mode=mode1a_sub_only|target_id_pct=70|sample=0,EC:1.2.3.5/0.30,",
+                "enz_1|mode=mode1a_sub_only|target_id_pct=70|sample=0,EC:1.2.3.4/0.12,",
+                "enz_1|mode=mode1a_sub_only|target_id_pct=70|sample=1,1.2.3.5,0.25",
+                "enz_1|mode=mode1a_sub_only|target_id_pct=70|sample=1,1.2.3.4,0.10",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res_uh = parse_clean_ec_predictions(
+        clean_unsorted_hdr,
+        target_ecs=target_ecs,
+        expected_counts={("mode1a_sub_only", 70): 2},
+    )
+    cell_uh = res_uh["by_mode"]["mode1a_sub_only"]["70"]
+    assert cell_uh["clean_ec4_top1_retention"] == pytest.approx(1.0)
+    assert cell_uh["clean_ec3_top1_retention"] == pytest.approx(1.0)
+    assert cell_uh["clean_ec4_any_retention"] == pytest.approx(1.0)
 
 
 def test_parse_fold_stability_metrics_json_and_csv(tmp_path: Path) -> None:
@@ -361,6 +436,24 @@ def test_parse_fold_stability_metrics_json_and_csv(tmp_path: Path) -> None:
     )
     res_csv = parse_fold_stability_metrics(fold_csv, expected_counts=expected)
     assert res_csv["by_mode"]["mode1a_sub_and_indel"]["60"] == cell_j
+
+    # Duplicate seq_id rows deduplicate (last-wins) instead of double-counting.
+    fold_dup_csv = tmp_path / "fold_dup.csv"
+    fold_dup_csv.write_text(
+        "\n".join(
+            [
+                "seq_id,plddt,tm_score,foldx_ddg",
+                "enz_1|mode=mode1a_sub_and_indel|target_id_pct=60|sample=0,50.0,0.40,3.0",
+                "enz_1|mode=mode1a_sub_and_indel|target_id_pct=60|sample=0,80.0,0.80,-1.0",
+                "enz_1|mode=mode1a_sub_and_indel|target_id_pct=60|sample=1,85.0,0.60,0.5",
+                "enz_1|mode=mode1a_sub_and_indel|target_id_pct=60|sample=2,60.0,0.90,2.0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res_dup = parse_fold_stability_metrics(fold_dup_csv, expected_counts=expected)
+    assert res_dup["by_mode"]["mode1a_sub_and_indel"]["60"] == cell_j
 
     # 4. CLI `parse-oracles` combining manifest with mixed enzyme + non-enzyme targets.
     manifest_path = tmp_path / "manifold_manifest.json"
@@ -478,6 +571,35 @@ def test_manifold_sweep_cli_and_validation(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="out of bounds"):
         ManifoldTarget(target_id="bad", sequence="ACDE", locked_positions=(4,))
 
+    with pytest.raises(ValueError, match="whitespace"):
+        ManifoldTarget(target_id="bad id", sequence="ACDE")
+
+    # Duplicate target_ids and duplicate modes raise ValueError.
+    model = _make_tiny_evo_model()
+    tok = get_tokenizer()
+    with pytest.raises(ValueError, match="Duplicate target_id"):
+        run_identity_manifold_sweep(
+            model,
+            tok,
+            [
+                ManifoldTarget(target_id="dup", sequence="MKTAYIAKQR"),
+                ManifoldTarget(target_id="dup", sequence="EVQLVESGGG"),
+            ],
+            target_identities=(0.80,),
+            samples_per_target=1,
+            device=torch.device("cpu"),
+        )
+    with pytest.raises(ValueError, match="Duplicate mode"):
+        run_identity_manifold_sweep(
+            model,
+            tok,
+            [ManifoldTarget(target_id="t1", sequence="MKTAYIAKQR")],
+            target_identities=(0.80,),
+            modes=("mode1a_sub_only", "mode1a_sub_only"),
+            samples_per_target=1,
+            device=torch.device("cpu"),
+        )
+
     # Exceeding expected_counts raises ValueError instead of reporting >1.0 hit rate.
     tbl_over = tmp_path / "over.tblout"
     tbl_over.write_text(
@@ -496,8 +618,6 @@ def test_manifold_sweep_cli_and_validation(tmp_path: Path) -> None:
         parse_hmmer_tblout(tbl_over, expected_counts={("mode1a_sub_only", 60): 1})
 
     # Duplicate integer pct collision raises ValueError.
-    model = _make_tiny_evo_model()
-    tok = get_tokenizer()
     with pytest.raises(ValueError, match="Duplicate"):
         run_identity_manifold_sweep(
             model,

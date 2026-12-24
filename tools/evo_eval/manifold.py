@@ -54,6 +54,7 @@ _PFAM_ACC_RE = re.compile(r"^(PF\d+)(?:\.\d+)?$", re.IGNORECASE)
 
 _CLEAN_ID_COLS: tuple[str, ...] = ("seq_id", "query_id", "id", "name")
 _CLEAN_EC_COLS: tuple[str, ...] = ("ec_number", "predicted_ec", "ec", "prediction")
+_CLEAN_DIST_COLS: tuple[str, ...] = ("distance", "dist")
 _FOLD_ID_COLS: tuple[str, ...] = ("seq_id", "id", "name", "query_id")
 _MISSING_TOKENS: frozenset[str] = frozenset({"", "na", "n/a", "nan", "none", "null", "-"})
 
@@ -111,8 +112,11 @@ class ManifoldTarget:
     category: str = "general"
 
     def __post_init__(self) -> None:
-        if not self.target_id:
-            raise ValueError("ManifoldTarget.target_id must not be empty.")
+        if not self.target_id or any(ch.isspace() for ch in self.target_id):
+            raise ValueError(
+                "ManifoldTarget.target_id must be non-empty and contain no whitespace; "
+                f"got {self.target_id!r}."
+            )
         if not self.sequence:
             raise ValueError(f"Target {self.target_id!r} must have a non-empty sequence.")
         seq_len = len(self.sequence)
@@ -265,9 +269,18 @@ def run_identity_manifold_sweep(
         raise ValueError("modes must not be empty.")
     if isinstance(samples_per_target, bool) or samples_per_target < 1:
         raise ValueError(f"samples_per_target must be >= 1; got {samples_per_target}.")
+    seen_target_ids: set[str] = set()
+    for target in targets:
+        if target.target_id in seen_target_ids:
+            raise ValueError(f"Duplicate target_id {target.target_id!r} in targets.")
+        seen_target_ids.add(target.target_id)
+    seen_modes: set[str] = set()
     for mode in modes:
         if mode not in _VALID_MODES:
             raise ValueError(f"Unknown manifold mode {mode!r}; expected {sorted(_VALID_MODES)}.")
+        if mode in seen_modes:
+            raise ValueError(f"Duplicate mode {mode!r} in modes.")
+        seen_modes.add(mode)
 
     resolved_ids = _resolve_pcts(target_identities)
     min_target_len = min(len(t.sequence) for t in targets)
@@ -567,6 +580,38 @@ def _resolve_denominator_source(
     return "mixed"
 
 
+def _resolve_hmmer_row_roles(
+    fields: Sequence[str],
+    known_targets: set[str],
+) -> tuple[str, str, str, tuple[str, str, int, int] | None]:
+    """Return ``(seq_id, hmm_name, hmm_acc, parsed_header)`` for hmmsearch or hmmscan rows."""
+    col0, col1, col2, col3 = fields[0], fields[1], fields[2], fields[3]
+    col0_hdr = _parse_manifold_header(col0)
+    col2_hdr = _parse_manifold_header(col2)
+    if col0_hdr is not None and col2_hdr is None:
+        return col0, col2, col3, col0_hdr
+    if col2_hdr is not None and col0_hdr is None:
+        return col2, col0, col1, col2_hdr
+
+    col0_is_target = col0.lstrip(">") in known_targets
+    col2_is_target = col2.lstrip(">") in known_targets
+    if col0_is_target and not col2_is_target:
+        return col0, col2, col3, col0_hdr
+    if col2_is_target and not col0_is_target:
+        return col2, col0, col1, col2_hdr
+
+    col1_is_pfam = bool(_PFAM_ACC_RE.match(col1))
+    col3_is_pfam = bool(_PFAM_ACC_RE.match(col3))
+    if col3_is_pfam and not col1_is_pfam:
+        return col0, col2, col3, col0_hdr
+    if col1_is_pfam and not col3_is_pfam:
+        return col2, col0, col1, col2_hdr
+
+    if col1 == "-" and col3 != "-":
+        return col0, col2, col3, col0_hdr
+    return col2, col0, col1, col2_hdr
+
+
 def parse_hmmer_tblout(
     tblout_path: Path,
     *,
@@ -576,6 +621,10 @@ def parse_hmmer_tblout(
     evalue_threshold: float = 1e-5,
 ) -> dict[str, Any]:
     """Parse a HMMER3 ``--tblout`` file into per-``(mode, target_id_pct)`` retention metrics.
+
+    Supports both ``hmmsearch --tblout`` (protein sequence in column 0, HMM name/accession
+    in columns 2–3) and ``hmmscan --tblout`` (HMM name/accession in columns 0–1, protein
+    sequence in column 2) via per-row column-order detection.
 
     When ``wt_scores`` is omitted (``None``), wild-type bitscores are auto-extracted
     from plain ``target_id`` rows in ``tblout_path``. When ``target_pfams`` specifies
@@ -588,6 +637,12 @@ def parse_hmmer_tblout(
     """
     if not math.isfinite(evalue_threshold) or evalue_threshold < 0.0:
         raise ValueError(f"evalue_threshold must be finite and >= 0; got {evalue_threshold}.")
+
+    known_targets: set[str] = set()
+    if target_pfams is not None:
+        known_targets.update(str(k) for k in target_pfams)
+    if wt_scores is not None:
+        known_targets.update(str(k) for k in wt_scores)
 
     best_wt: dict[str, tuple[float, float]] = {}
     best_variants: dict[tuple[str, int], dict[str, tuple[str, float, float]]] = {}
@@ -604,7 +659,6 @@ def parse_hmmer_tblout(
                 f"Malformed HMMER tblout row at {tblout_path}:{line_no}: "
                 f"expected >= 6 columns, got {len(fields)}."
             )
-        target_name, target_acc, query_name = fields[0], fields[1], fields[2]
         try:
             evalue = float(fields[4])
             bitscore = float(fields[5])
@@ -617,7 +671,9 @@ def parse_hmmer_tblout(
         if evalue > evalue_threshold:
             continue
 
-        parsed_hdr = _parse_manifold_header(query_name)
+        query_name, target_name, target_acc, parsed_hdr = _resolve_hmmer_row_roles(
+            fields, known_targets
+        )
         if parsed_hdr is None:
             wt_id = query_name.strip().lstrip(">")
             exp_pfam = target_pfams.get(wt_id) if target_pfams is not None else None
@@ -725,32 +781,38 @@ def _ec3(ec: str) -> str:
     return ".".join(parts[:3]) if len(parts) >= 3 else ec
 
 
-def _parse_clean_tokens(tokens: Sequence[str]) -> list[str]:
-    parsed: list[tuple[float | None, str]] = []
-    all_have_dist = True
-    for raw_tok in tokens:
-        tok = raw_tok.strip()
-        if not tok:
-            continue
-        dist: float | None = None
-        if "/" in tok:
-            _, dist_str = tok.rsplit("/", 1)
-            try:
-                cand = float(dist_str.strip())
-                if math.isfinite(cand):
-                    dist = cand
-            except ValueError:
-                dist = None
-        if dist is None:
-            all_have_dist = False
-        ec_val = _normalize_ec(tok)
-        if ec_val:
-            parsed.append((dist, ec_val))
-    if not parsed:
+def _parse_clean_token_entry(raw_tok: str) -> tuple[float | None, str] | None:
+    tok = raw_tok.strip()
+    if not tok:
+        return None
+    dist: float | None = None
+    if "/" in tok:
+        _, dist_str = tok.rsplit("/", 1)
+        try:
+            cand = float(dist_str.strip())
+            if math.isfinite(cand):
+                dist = cand
+        except ValueError:
+            dist = None
+    ec_val = _normalize_ec(tok)
+    if not ec_val:
+        return None
+    return dist, ec_val
+
+
+def _finalize_clean_predictions(entries: Sequence[tuple[float | None, str]]) -> list[str]:
+    if not entries:
         return []
-    if all_have_dist:
-        parsed.sort(key=lambda item: float(item[0]) if item[0] is not None else float("inf"))
-    return [ec_val for _, ec_val in parsed]
+    ordered = list(entries)
+    if all(dist is not None for dist, _ in ordered):
+        ordered.sort(key=lambda item: float(item[0]) if item[0] is not None else float("inf"))
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for _, ec_val in ordered:
+        if ec_val not in seen:
+            seen.add(ec_val)
+            deduped.append(ec_val)
+    return deduped
 
 
 def parse_clean_ec_predictions(
@@ -769,11 +831,12 @@ def parse_clean_ec_predictions(
     with csv_path.open(encoding="utf-8", newline="") as handle:
         rows = [row for row in csv.reader(handle) if any(cell.strip() for cell in row)]
 
-    preds_by_query: dict[str, list[str]] = {}
+    raw_entries_by_query: dict[str, list[tuple[float | None, str]]] = {}
     if rows:
         first_norm = [cell.strip().lower() for cell in rows[0]]
         id_idx = next((first_norm.index(c) for c in _CLEAN_ID_COLS if c in first_norm), None)
         ec_idx = next((first_norm.index(c) for c in _CLEAN_EC_COLS if c in first_norm), None)
+        dist_idx = next((first_norm.index(c) for c in _CLEAN_DIST_COLS if c in first_norm), None)
         is_headered = id_idx is not None and ec_idx is not None
         if is_headered:
             assert id_idx is not None and ec_idx is not None
@@ -783,17 +846,36 @@ def parse_clean_ec_predictions(
                 seq_id = row[id_idx].strip()
                 if not seq_id:
                     continue
+                row_dist: float | None = None
+                if dist_idx is not None and dist_idx < len(row):
+                    row_dist = _parse_optional_float(
+                        row[dist_idx], field_name="distance", source=csv_path
+                    )
                 raw_ec_field = row[ec_idx].strip()
                 tokens = [t for seg in raw_ec_field.split(";") for t in seg.split(",")]
-                row_ecs = _parse_clean_tokens(tokens)
-                bucket = preds_by_query.setdefault(seq_id, [])
-                bucket.extend(row_ecs)
+                bucket = raw_entries_by_query.setdefault(seq_id, [])
+                for tok in tokens:
+                    parsed_tok = _parse_clean_token_entry(tok)
+                    if parsed_tok is None:
+                        continue
+                    tok_dist, ec_val = parsed_tok
+                    bucket.append((tok_dist if tok_dist is not None else row_dist, ec_val))
         else:
             for row in rows:
                 seq_id = row[0].strip()
                 if not seq_id:
                     continue
-                preds_by_query[seq_id] = _parse_clean_tokens(row[1:])
+                parsed_row: list[tuple[float | None, str]] = []
+                for tok in row[1:]:
+                    parsed_tok = _parse_clean_token_entry(tok)
+                    if parsed_tok is not None:
+                        parsed_row.append(parsed_tok)
+                raw_entries_by_query[seq_id] = parsed_row
+
+    preds_by_query = {
+        seq_id: _finalize_clean_predictions(entries)
+        for seq_id, entries in raw_entries_by_query.items()
+    }
 
     cell_records: dict[tuple[str, int], list[tuple[str, list[str]]]] = {}
     n_skipped_no_target_ec = 0
@@ -1041,12 +1123,16 @@ def parse_fold_stability_metrics(
     ``expected_counts`` is provided).
     """
     records = _load_fold_records(json_or_csv_path)
-    cell_records: dict[tuple[str, int], list[dict[str, float | None]]] = {}
+    dedup_records: dict[str, tuple[tuple[str, str, int, int], dict[str, float | None]]] = {}
     for seq_id, metrics in records:
         parsed_hdr = _parse_manifold_header(seq_id)
         if parsed_hdr is None:
             continue
-        _target_id, mode, pct, _sample_idx = parsed_hdr
+        norm_id = seq_id.strip().lstrip(">").split(None, 1)[0]
+        dedup_records[norm_id] = (parsed_hdr, metrics)
+
+    cell_records: dict[tuple[str, int], list[dict[str, float | None]]] = {}
+    for (_target_id, mode, pct, _sample_idx), metrics in dedup_records.values():
         cell_records.setdefault((mode, pct), []).append(metrics)
 
     all_cells = sorted(
