@@ -254,9 +254,23 @@ def test_bregman_loss_recovers_constant_rates_and_stays_finite_at_t_min() -> Non
         "loss_deep",
         "ins_del_ratio",
         "rate_calibration_ratio",
+        "rate_cal_sub",
+        "rate_cal_del",
+        "rate_cal_ins",
+        "rate_cal_short",
+        "rate_cal_medium",
+        "rate_cal_deep",
+        "sub_aa_entropy",
+        "ins_aa_entropy",
         "bregman_shifted",
     ):
         assert key in breakdown.metrics and math.isfinite(breakdown.metrics[key])
+    assert 0.90 <= breakdown.metrics["rate_cal_sub"] <= 1.10
+    assert 0.90 <= breakdown.metrics["rate_cal_del"] <= 1.10
+    assert 0.90 <= breakdown.metrics["rate_cal_ins"] <= 1.10
+    assert 0.85 <= breakdown.metrics["rate_cal_short"] <= 1.15
+    assert 0.85 <= breakdown.metrics["rate_cal_medium"] <= 1.15
+    assert 0.85 <= breakdown.metrics["rate_cal_deep"] <= 1.15
 
     # Verify exact finiteness & bounded grad norm at t_rem == 0.005
     # and on 0-edit samples with a real model (including bf16 rate inputs -> fp32 loss)
@@ -754,3 +768,110 @@ def test_bregman_loss_and_evo_step_single_host_transfer(monkeypatch: pytest.Monk
         assert item_calls == 0
         assert tolist_calls == 1
         assert step_res.metrics["evo/loss"] == pytest.approx(breakdown.metrics["loss"], abs=1e-7)
+
+
+def test_bregman_loss_analytical_calibration_and_aa_entropies() -> None:
+    """Verify exact per-op/per-bin calibration ratios and masked AA entropies."""
+    tok = get_tokenizer()
+    # Two sequences: short (distance_t=0.10, L=4, 1 sub + 1 del, no ins) and
+    # deep (distance_t=1.20, L=4, 0 sub + 0 del, 2 ins); no medium seqs.
+    s_short = BridgeSample(
+        seq_u="LAGV",
+        t_rem=0.5,
+        distance_t=0.10,
+        sub_budget=0.25,
+        has_sub_budget=True,
+        indel_budget=0.25,
+        has_indel_budget=True,
+        locked_mask=[0] * 6,
+        slot_locked=[0] * 5,
+        sub_edits=[(1, EVO_AA_TO_INDEX["W"])],
+        del_indices=[2],
+        ins_edits=[],
+    )
+    s_deep = BridgeSample(
+        seq_u="SERT",
+        t_rem=1.0,
+        distance_t=1.20,
+        sub_budget=0.0,
+        has_sub_budget=False,
+        indel_budget=0.5,
+        has_indel_budget=True,
+        locked_mask=[0] * 6,
+        slot_locked=[0] * 5,
+        sub_edits=[],
+        del_indices=[],
+        ins_edits=[(0, 2, EVO_AA_TO_INDEX["A"])],
+    )
+    batch = collate_evo_batch([s_short, s_deep], tok, max_len=32, pack=False)
+    b, width = batch["input_ids"].shape
+
+    # Constant synthetic rates: sub=0.5, del=0.25, ins=0.20
+    # s_short (t=0.5, 4 res, 5 slots): int_sub=1.0, int_del=0.5, int_ins=0.5 -> pred=2.0, obs=2
+    # s_deep  (t=1.0, 4 res, 5 slots): int_sub=2.0, int_del=1.0, int_ins=1.0 -> pred=4.0, obs=2
+    # Total: pred_sub=3.0 (obs=1) -> 3.0; pred_del=1.5 (obs=1) -> 1.5; pred_ins=1.5 (obs=2) -> 0.75
+    # Short bin: 2.0 / 2 = 1.0; Deep bin: 4.0 / 2 = 2.0; Medium bin omitted.
+    sub_logits = torch.zeros((b, width, 20), dtype=torch.float32)
+    # Mask current residue channel 0 to -inf on every position -> exact uniform over 19 AAs.
+    sub_logits[:, :, 0] = float("-inf")
+    sub_lp = torch.log_softmax(sub_logits, dim=-1)
+    ins_lp = torch.full((b, width, 20), -math.log(20.0), dtype=torch.float32)
+
+    rates = EvoRateOutputs(
+        sub_rate=torch.full((b, width), 0.5, dtype=torch.float32),
+        sub_log_probs=sub_lp,
+        del_rate=torch.full((b, width), 0.25, dtype=torch.float32),
+        ins_rate=torch.full((b, width), 0.20, dtype=torch.float32),
+        ins_log_probs=ins_lp,
+    )
+    res = compute_evo_bregman_loss(rates, batch)
+
+    assert res.metrics["rate_cal_sub"] == pytest.approx(3.0, abs=1e-6)
+    assert res.metrics["rate_cal_del"] == pytest.approx(1.5, abs=1e-6)
+    assert res.metrics["rate_cal_ins"] == pytest.approx(0.75, abs=1e-6)
+    assert res.metrics["rate_cal_short"] == pytest.approx(1.0, abs=1e-6)
+    assert "rate_cal_medium" not in res.metrics
+    assert res.metrics["rate_cal_deep"] == pytest.approx(2.0, abs=1e-6)
+    assert res.metrics["rate_calibration_ratio"] == pytest.approx(6.0 / 4.0, abs=1e-6)
+    assert res.metrics["sub_aa_entropy"] == pytest.approx(math.log(19.0), abs=1e-5)
+    assert res.metrics["ins_aa_entropy"] == pytest.approx(math.log(20.0), abs=1e-5)
+
+    # Zero-event sample omits all rate_cal_* keys while still reporting exact finite entropies.
+    zero_only = BridgeSample(
+        seq_u="LAGV",
+        t_rem=0.5,
+        distance_t=0.45,
+        sub_budget=0.0,
+        has_sub_budget=False,
+        indel_budget=0.0,
+        has_indel_budget=False,
+        locked_mask=[0] * 6,
+        slot_locked=[0] * 5,
+        sub_edits=[],
+        del_indices=[],
+        ins_edits=[],
+    )
+    b_zero = collate_evo_batch([zero_only], tok, max_len=16, pack=False)
+    bz, wz = b_zero["input_ids"].shape
+    z_sub_logits = torch.zeros((bz, wz, 20), dtype=torch.float32)
+    z_sub_logits[:, :, 0] = float("-inf")
+    z_rates = EvoRateOutputs(
+        sub_rate=torch.full((bz, wz), 0.5, dtype=torch.float32),
+        sub_log_probs=torch.log_softmax(z_sub_logits, dim=-1),
+        del_rate=torch.full((bz, wz), 0.1, dtype=torch.float32),
+        ins_rate=torch.full((bz, wz), 0.1, dtype=torch.float32),
+        ins_log_probs=torch.full((bz, wz, 20), -math.log(20.0), dtype=torch.float32),
+    )
+    z_res = compute_evo_bregman_loss(z_rates, b_zero)
+    for omitted in (
+        "rate_calibration_ratio",
+        "rate_cal_sub",
+        "rate_cal_del",
+        "rate_cal_ins",
+        "rate_cal_short",
+        "rate_cal_medium",
+        "rate_cal_deep",
+    ):
+        assert omitted not in z_res.metrics
+    assert z_res.metrics["sub_aa_entropy"] == pytest.approx(math.log(19.0), abs=1e-5)
+    assert z_res.metrics["ins_aa_entropy"] == pytest.approx(math.log(20.0), abs=1e-5)

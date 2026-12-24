@@ -216,6 +216,7 @@ def test_evo_run_config_validation_and_roundtrip(tmp_path: Path) -> None:
     assert defaults.p_lock == 0.50
     assert defaults.t_min == 0.005
     assert defaults.eps_u == 0.02
+    assert defaults.diag_every == 100
 
     invalid_cases: list[dict[str, Any]] = [
         {"anchor_mode": "unknown"},
@@ -242,6 +243,9 @@ def test_evo_run_config_validation_and_roundtrip(tmp_path: Path) -> None:
         {"eps_u": 0.0},
         {"eps_u": 1.0},
         {"eps_u": -0.1},
+        {"diag_every": -1},
+        {"diag_every": True},
+        {"diag_every": 1.5},
     ]
     for kwargs in invalid_cases:
         with pytest.raises(ValueError):

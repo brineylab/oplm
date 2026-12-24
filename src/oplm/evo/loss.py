@@ -140,9 +140,13 @@ def compute_evo_bregman_loss(
         shift_sub_seq = sub_rate.new_zeros((num_seqs,)).index_add(
             0, sub_seqs, torch.full_like(term_sub, -1.0)
         )
+        obs_sub_seq = sub_rate.new_zeros((num_seqs,)).index_add(
+            0, sub_seqs, torch.ones_like(term_sub)
+        )
     else:
         pos_sub_seq = sub_rate.new_zeros((num_seqs,))
         shift_sub_seq = sub_rate.new_zeros((num_seqs,))
+        obs_sub_seq = sub_rate.new_zeros((num_seqs,))
 
     if del_idx.numel() > 0:
         del_seqs = flat_seq_idx[del_idx]
@@ -151,9 +155,13 @@ def compute_evo_bregman_loss(
         shift_del_seq = del_rate.new_zeros((num_seqs,)).index_add(
             0, del_seqs, torch.full_like(term_del, -1.0)
         )
+        obs_del_seq = del_rate.new_zeros((num_seqs,)).index_add(
+            0, del_seqs, torch.ones_like(term_del)
+        )
     else:
         pos_del_seq = del_rate.new_zeros((num_seqs,))
         shift_del_seq = del_rate.new_zeros((num_seqs,))
+        obs_del_seq = del_rate.new_zeros((num_seqs,))
 
     if ins_idx.numel() > 0:
         ins_seqs = flat_seq_idx[ins_idx]
@@ -165,10 +173,12 @@ def compute_evo_bregman_loss(
         pos_ins_seq = ins_rate.new_zeros((num_seqs,)).index_add(0, ins_seqs, term_ins)
         shift_ins = ins_counts * (torch.log(ins_counts.clamp(min=1.0)) - 1.0)
         shift_ins_seq = ins_rate.new_zeros((num_seqs,)).index_add(0, ins_seqs, shift_ins)
+        obs_ins_seq = ins_rate.new_zeros((num_seqs,)).index_add(0, ins_seqs, ins_counts)
         obs_ins_count_t = ins_counts.sum().detach()
     else:
         pos_ins_seq = ins_rate.new_zeros((num_seqs,))
         shift_ins_seq = ins_rate.new_zeros((num_seqs,))
+        obs_ins_seq = ins_rate.new_zeros((num_seqs,))
         obs_ins_count_t = ins_rate.new_zeros(())
 
     inv_len = 1.0 / seq_lengths
@@ -187,7 +197,26 @@ def compute_evo_bregman_loss(
     shift_seq = (shift_sub_seq + shift_del_seq + shift_ins_seq).detach() * inv_len
     total_del_rate_t = torch.where(res_pos, flat_del_rate, 0.0).sum().detach()
     total_ins_rate_t = torch.where(slot_pos, flat_ins_rate, 0.0).sum().detach()
-    pred_events_t = (int_sub_seq.sum() + int_del_seq.sum() + int_ins_seq.sum()).detach()
+
+    pred_sub_t = int_sub_seq.sum().detach()
+    pred_del_t = int_del_seq.sum().detach()
+    pred_ins_t = int_ins_seq.sum().detach()
+    pred_events_seq = (int_sub_seq + int_del_seq + int_ins_seq).detach()
+    obs_events_seq = (obs_sub_seq + obs_del_seq + obs_ins_seq).detach()
+
+    flat_sub_lp_det = sub_log_probs.detach().reshape(-1, sub_log_probs.shape[-1])
+    sub_lp_finite = torch.isfinite(flat_sub_lp_det)
+    sub_lp_safe = torch.where(sub_lp_finite, flat_sub_lp_det, 0.0)
+    sub_ent_pos = torch.where(sub_lp_finite, sub_lp_safe.exp() * (-sub_lp_safe), 0.0).sum(dim=-1)
+    sub_ent_sum_t = torch.where(res_pos, sub_ent_pos, 0.0).sum()
+    res_pos_count_t = res_pos.to(dtype=torch.float32).sum()
+
+    flat_ins_lp_det = ins_log_probs.detach().reshape(-1, ins_log_probs.shape[-1])
+    ins_lp_finite = torch.isfinite(flat_ins_lp_det)
+    ins_lp_safe = torch.where(ins_lp_finite, flat_ins_lp_det, 0.0)
+    ins_ent_pos = torch.where(ins_lp_finite, ins_lp_safe.exp() * (-ins_lp_safe), 0.0).sum(dim=-1)
+    ins_ent_sum_t = torch.where(slot_pos, ins_ent_pos, 0.0).sum()
+    slot_pos_count_t = slot_pos.to(dtype=torch.float32).sum()
 
     # Pack all detached diagnostic scalars (plus loss) into one host transfer per micro-batch.
     scalars: list[torch.Tensor] = [
@@ -198,8 +227,14 @@ def compute_evo_bregman_loss(
         (loss_seq_det + shift_seq).mean(),
         total_del_rate_t,
         total_ins_rate_t,
-        pred_events_t,
+        pred_sub_t,
+        pred_del_t,
+        pred_ins_t,
         obs_ins_count_t,
+        sub_ent_sum_t,
+        res_pos_count_t,
+        ins_ent_sum_t,
+        slot_pos_count_t,
     ]
     has_dist = seq_distance_t is not None and seq_distance_t.numel() == num_seqs
     if has_dist:
@@ -211,10 +246,16 @@ def compute_evo_bregman_loss(
             (
                 torch.where(short_mask, loss_seq_det, 0.0).sum(),
                 short_mask.to(dtype=torch.float32).sum(),
+                torch.where(short_mask, pred_events_seq, 0.0).sum(),
+                torch.where(short_mask, obs_events_seq, 0.0).sum(),
                 torch.where(medium_mask, loss_seq_det, 0.0).sum(),
                 medium_mask.to(dtype=torch.float32).sum(),
+                torch.where(medium_mask, pred_events_seq, 0.0).sum(),
+                torch.where(medium_mask, obs_events_seq, 0.0).sum(),
                 torch.where(deep_mask, loss_seq_det, 0.0).sum(),
                 deep_mask.to(dtype=torch.float32).sum(),
+                torch.where(deep_mask, pred_events_seq, 0.0).sum(),
+                torch.where(deep_mask, obs_events_seq, 0.0).sum(),
             )
         )
 
@@ -227,9 +268,15 @@ def compute_evo_bregman_loss(
         bregman_shifted_val,
         total_del_rate,
         total_ins_rate,
-        pred_events,
+        pred_sub,
+        pred_del,
+        pred_ins,
         obs_ins_count,
-    ) = values[:9]
+        sub_ent_sum,
+        res_pos_count,
+        ins_ent_sum,
+        slot_pos_count,
+    ) = values[:15]
 
     metrics: dict[str, float] = {
         "loss": loss_val,
@@ -238,20 +285,55 @@ def compute_evo_bregman_loss(
         "loss_ins": loss_ins_val,
     }
     if has_dist:
-        short_sum, short_count, medium_sum, medium_count, deep_sum, deep_count = values[9:]
+        (
+            short_sum,
+            short_count,
+            short_pred_events,
+            short_obs_events,
+            medium_sum,
+            medium_count,
+            medium_pred_events,
+            medium_obs_events,
+            deep_sum,
+            deep_count,
+            deep_pred_events,
+            deep_obs_events,
+        ) = values[15:]
         if short_count > 0.0:
             metrics["loss_short"] = short_sum / short_count
         if medium_count > 0.0:
             metrics["loss_medium"] = medium_sum / medium_count
         if deep_count > 0.0:
             metrics["loss_deep"] = deep_sum / deep_count
+        if short_obs_events > 0.0:
+            metrics["rate_cal_short"] = short_pred_events / short_obs_events
+        if medium_obs_events > 0.0:
+            metrics["rate_cal_medium"] = medium_pred_events / medium_obs_events
+        if deep_obs_events > 0.0:
+            metrics["rate_cal_deep"] = deep_pred_events / deep_obs_events
 
     if total_del_rate > 0.0:
         metrics["ins_del_ratio"] = total_ins_rate / total_del_rate
 
-    obs_events = float(sub_idx.numel() + del_idx.numel() + int(obs_ins_count))
+    obs_sub = float(sub_idx.numel())
+    obs_del = float(del_idx.numel())
+    obs_ins = float(obs_ins_count)
+    if obs_sub > 0.0:
+        metrics["rate_cal_sub"] = pred_sub / obs_sub
+    if obs_del > 0.0:
+        metrics["rate_cal_del"] = pred_del / obs_del
+    if obs_ins > 0.0:
+        metrics["rate_cal_ins"] = pred_ins / obs_ins
+
+    pred_events = pred_sub + pred_del + pred_ins
+    obs_events = obs_sub + obs_del + obs_ins
     if obs_events > 0.0:
         metrics["rate_calibration_ratio"] = pred_events / obs_events
+
+    if res_pos_count > 0.0:
+        metrics["sub_aa_entropy"] = sub_ent_sum / res_pos_count
+    if slot_pos_count > 0.0:
+        metrics["ins_aa_entropy"] = ins_ent_sum / slot_pos_count
 
     metrics["bregman_shifted"] = bregman_shifted_val
 

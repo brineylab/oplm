@@ -23,10 +23,10 @@ callbacks (`on_eval_end`); there are no eval output files.
 | `sequence` | implemented | `loss`, `accuracy`, `perplexity` | Masked-LM metrics over held-out parquet (same schema as training data). |
 | `structure` | implemented | `precision_at_L` | Unsupervised contact prediction from the categorical Jacobian over PDB/CIF structures. Also `precision_at_L_2`, `precision_at_L_5`. |
 | `antibody_cdr3` | implemented | `{loss,accuracy,perplexity}_{heavy,light,all}` | Per-position masked-LM metrics over antibody CDR3 residues, by chain type. |
-| `proteingym` | implemented | `spearman`, `auroc`, `top_k_precision` | ProteinGym DMS variant-effect prediction by per-position log-likelihood ratio (`masked_marginals`, `wt_marginals`, or `ctmc`). |
+| `proteingym` | implemented | `spearman`, `spearman_single`, `spearman_multi`, `auroc`, `top_k_precision` | ProteinGym DMS variant-effect prediction by per-position log-likelihood ratio (`masked_marginals`, `wt_marginals`, or `ctmc`), with single- and multi-mutant Spearman stratification. |
 | `proteingym_clinical` | implemented | `auroc` | ProteinGym clinical pathogenicity (Pathogenic vs Benign) by per-position log-likelihood ratio (`masked_marginals`, `wt_marginals`, or `ctmc`). |
 | `proteingym_indels` | implemented | `spearman`, `auroc`, `top_k_precision` | ProteinGym DMS or clinical indel variant-effect prediction via bidirectional CTMC rate ratio (`score_variants_ctmc`). |
-| `evo_bridge` | implemented | `loss`, `ins_del_ratio`, `rate_calibration_ratio`, `mode1a_budget_mae`, `ck_consistency_jsd`, `ck_rate_error` | Held-out Layer 2 pair bridge loss (with `short`/`medium`/`deep` and `sub`/`del`/`ins` breakdowns) and Chapman–Kolmogorov rollout consistency. |
+| `evo_bridge` | implemented | `loss`, `loss_mode1a`, `loss_mode1b`, `ins_del_ratio`, `rate_calibration_ratio`, `rate_cal_*`, `sub_aa_entropy`, `ins_aa_entropy`, `mode1a_budget_mae`, `ck_*`, `rollout_*` (+ optional `mini_tree_*`) | Held-out Layer 2 pair bridge loss (distance-bin, operation, and Mode 1a/1b breakdowns), calibration/entropy diagnostics, Chapman–Kolmogorov consistency, Mode 1b/1a rollout probes, and opt-in mini-tree evaluation. |
 | `tape`, `proteinglue`, `everest` | stub | | Registered so configs parse; they raise `NotImplementedError` when run. |
 
 ### sequence
@@ -145,10 +145,13 @@ more tolerated. The `scoring` key picks the cost:
 
 `proteingym` reads DMS CSVs (`mutant`, `DMS_score`, `mutated_sequence`, optional
 `DMS_score_bin`; the wild-type is rebuilt from `mutated_sequence`). Metrics:
-`spearman` (rank correlation of LLR with `DMS_score`), `auroc` (against
-`DMS_score_bin`, when present) and `top_k_precision` (overlap of the top
-`top_k_fraction` of variants by `DMS_score` and by model score). Ranking metrics are
-in `src/oplm/eval/metrics/ranking.py`.
+`spearman` (rank correlation of LLR with `DMS_score`), `spearman_single`
+(restricted to single-substitution rows without `:`), `spearman_multi` (restricted
+to `:`-joined multi-mutant rows), `auroc` (against `DMS_score_bin`, when present)
+and `top_k_precision` (overlap of the top `top_k_fraction` of variants by
+`DMS_score` and by model score). `spearman_single` and `spearman_multi` are
+omitted from the returned dict when no scorable assay produces that split. Ranking
+metrics are in `src/oplm/eval/metrics/ranking.py`.
 
 `proteingym_clinical` reads one-protein CSVs (`protein_sequence`, `mutant`,
 `DMS_bin_score` of `Pathogenic` or `Benign`). A high LLR is Benign-like, so the
@@ -172,11 +175,29 @@ scores predict pathogenicity. Per-task keys are in [config.md](config.md),
 
 `evo_bridge` (`src/oplm/eval/tasks/evo_bridge.py`) evaluates held-out Layer 2 evolutionary
 pair shards (`short`, `medium`, `deep`) on deterministic per-pair seeds (requiring
-`model.evo_enabled=true`). It logs `loss` alongside `loss_{short,medium,deep}`,
-`loss_{sub,del,ins}`, `ins_del_ratio`, `rate_calibration_ratio`, `mode1a_budget_mae`, and
-Chapman–Kolmogorov rollout consistency (`ck_consistency_jsd`, `ck_rate_error` comparing
-direct `t = 0.6` predictions against `2 × 0.3` rollouts). Per-task keys are in
-[config.md](config.md), *evo_bridge*.
+`model.evo_enabled=true`). It reports:
+
+- **Bridge loss & calibration:** `loss`, `loss_{short,medium,deep}`, `loss_{sub,del,ins}`,
+  `loss_mode1a`, `loss_mode1b`, `ins_del_ratio`, `rate_calibration_ratio`, per-operation
+  calibration (`rate_cal_{sub,del,ins}`), per-distance-bin calibration
+  (`rate_cal_{short,medium,deep}`), mean AA distribution entropies in nats
+  (`sub_aa_entropy`, `ins_aa_entropy`), and `mode1a_budget_mae`.
+- **Chapman–Kolmogorov consistency:** `ck_consistency_jsd` and `ck_rate_error` comparing
+  direct `t = 0.6` predictions against `2 × 0.3` rollouts over `ck_num_sequences` unique
+  sequences.
+- **Lightweight rollout probes** (`rollout_num_sequences`, set `0` to disable): autonomous
+  Mode 1b rollouts at `t = 0.3` and `t = 0.6` (`rollout_len_ratio_t03`,
+  `rollout_len_ratio_t06`, `rollout_seq_id_t03`, `rollout_seq_id_t06`,
+  `rollout_blosum62_t03`, `rollout_aa_jsd_t03`) plus controllable Mode 1a rollouts
+  (`target_t=0.5`, `sub_budget=0.15`, `indel_budget=0.0`, deterministic interior locked
+  span: `rollout_mode1a_id_mae`, `rollout_lock_preserved`).
+- **Opt-in mini-tree probes** (enabled automatically when `trees_dir` is configured):
+  `mini_tree_jsd` (mean column-wise site conservation JSD across up to `tree_max_families`
+  held-out families pruned to `≤ tree_max_leaves` leaves) and
+  `mini_tree_site_rate_spearman` (mean Spearman correlation between predicted `t = 0.3`
+  Mode 1b `sub_rate` and empirical per-column natural MSA entropy).
+
+Per-task keys are in [config.md](config.md), *evo_bridge*.
 
 ## Scheduling during training
 

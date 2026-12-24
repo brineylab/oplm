@@ -350,6 +350,18 @@ class Trainer:
             from oplm.training.diagnostics import WeightDiagnosticsCallback
 
             self.callbacks.append(WeightDiagnosticsCallback(every=cfg.train.weight_diag_every))
+        if cfg.evo is not None and cfg.evo.diag_every > 0:
+            if cfg.train.parallelism in {"fsdp", "hsdp"}:
+                logger.warning(
+                    "evo.diag_every=%d skipped under train.parallelism=%r "
+                    "(EvoDiagnosticsCallback requires replicated DDP or single-GPU parameters).",
+                    cfg.evo.diag_every,
+                    cfg.train.parallelism,
+                )
+            else:
+                from oplm.evo.diagnostics import EvoDiagnosticsCallback
+
+                self.callbacks.append(EvoDiagnosticsCallback(every=cfg.evo.diag_every))
 
         # Seed everything
         set_seed(cfg.train.seed)
