@@ -58,6 +58,7 @@ _TABULAR_SUFFIXES: frozenset[str] = _CSV_SUFFIXES | _TSV_SUFFIXES | _PARQUET_SUF
 
 _MISSING_TOKENS: frozenset[str] = frozenset({"", "-", "na", "n/a", "nan", "none", "null"})
 _WT_MARKERS: frozenset[str] = frozenset({"wt", "wildtype", "wild-type"})
+_RELATIVE_SCORE_COLS: frozenset[str] = frozenset({"ddg", "ddg_ml", "ddg_folding", "ddg_score"})
 _LOG_20 = math.log(20.0)
 _MULTI_MUT_SEP = ":"
 
@@ -157,6 +158,9 @@ class BenchmarkAssay:
         wt_score: Wild-type experimental score (used for epistasis baseline).
         score_column: Source score column name selected by loader precedence.
         negated: Whether source scores were negated to satisfy higher-is-better.
+        wt_score_known: Whether ``wt_score`` is a known baseline (finite WT row
+            or relative ``ddG*`` scale where WT is ``0.0``). When ``False``,
+            shift-sensitive ``epistasis_sign_auroc`` is suppressed as ``None``.
     """
 
     assay_id: str
@@ -166,6 +170,7 @@ class BenchmarkAssay:
     wt_score: float = 0.0
     score_column: str = ""
     negated: bool = False
+    wt_score_known: bool = True
 
 
 def _resolve_device(model: Any, device: torch.device | None) -> torch.device:
@@ -410,8 +415,14 @@ def _classify_tsuboyama_mut_type(
 ) -> tuple[str | None, str | None]:
     parts = [part.strip() for part in mut_type.split(_MULTI_MUT_SEP) if part.strip()]
     if parts:
-        is_ins = [part.lower().startswith("ins") for part in parts]
-        is_del = [part.lower().startswith("del") for part in parts]
+        lowered = [part.lower() for part in parts]
+        is_delins = [tok.startswith("delins") for tok in lowered]
+        is_ins = [tok.startswith("ins") for tok in lowered]
+        is_del = [
+            tok.startswith("del") and not di for tok, di in zip(lowered, is_delins, strict=True)
+        ]
+        if any(is_delins):
+            return "delins", None
         if all(is_ins):
             return "ins", None
         if all(is_del):
@@ -423,7 +434,10 @@ def _classify_tsuboyama_mut_type(
             muts, canonical = parsed
             vtype = "sub_single" if len(muts) == 1 else "sub_multi"
             return vtype, canonical
-        if all(part[0:1].isalpha() and part[-1:].isalpha() for part in parts):
+        if all(
+            part[0:1].isalpha() and part[-1:].isalpha() and any(ch.isdigit() for ch in part)
+            for part in parts
+        ):
             # Malformed or WT-mismatched substitution code should fail loudly.
             muts, canonical = _parse_sub_code(mut_type, wildtype, assay_id=assay_id)
             vtype = "sub_single" if len(muts) == 1 else "sub_multi"
@@ -431,8 +445,10 @@ def _classify_tsuboyama_mut_type(
     return _classify_from_edits(wildtype, mutant)
 
 
-def _finalize_wt_score(wt_scores: Sequence[float]) -> float:
-    return float(np.mean(wt_scores)) if wt_scores else 0.0
+def _finalize_wt_score(wt_scores: Sequence[float], *, score_column: str) -> tuple[float, bool]:
+    if wt_scores:
+        return float(np.mean(wt_scores)), True
+    return 0.0, score_column.lower() in _RELATIVE_SCORE_COLS
 
 
 def _store_wt_seq(
@@ -547,15 +563,19 @@ def load_indelome_assays(
             if assay_id in seen_ids:
                 raise ValueError(f"Duplicate assay_id {assay_id!r} across input files.")
             seen_ids.add(assay_id)
+            wt_score, wt_score_known = _finalize_wt_score(
+                wt_scores[assay_id], score_column=score_col
+            )
             assays.append(
                 BenchmarkAssay(
                     assay_id=assay_id,
                     benchmark="indelome",
                     wildtype=wt_by_assay[assay_id],
                     variants=tuple(variants_by_assay[assay_id]),
-                    wt_score=_finalize_wt_score(wt_scores[assay_id]),
+                    wt_score=wt_score,
                     score_column=score_col,
                     negated=negated,
+                    wt_score_known=wt_score_known,
                 )
             )
 
@@ -665,15 +685,19 @@ def load_domainome_assays(
             if assay_id in seen_ids:
                 raise ValueError(f"Duplicate assay_id {assay_id!r} across input files.")
             seen_ids.add(assay_id)
+            wt_score, wt_score_known = _finalize_wt_score(
+                wt_scores[assay_id], score_column=score_col
+            )
             assays.append(
                 BenchmarkAssay(
                     assay_id=assay_id,
                     benchmark="domainome",
                     wildtype=wt_by_assay[assay_id],
                     variants=tuple(variants_by_assay[assay_id]),
-                    wt_score=_finalize_wt_score(wt_scores[assay_id]),
+                    wt_score=wt_score,
                     score_column=score_col,
                     negated=negated,
+                    wt_score_known=wt_score_known,
                 )
             )
 
@@ -741,24 +765,28 @@ def load_tsuboyama_megascale_assays(
 
         for row in rows:
             assay_id = (_clean_text(row[id_col]) if id_col is not None else "") or file_path.stem
-            mut_seq = _clean_seq(row[mut_col])
-            raw_type = _clean_text(row[type_col])
-            raw_score = _parse_float_or_none(row[score_col])
-            if not mut_seq or not raw_type or raw_type.lower() in _MISSING_TOKENS:
-                continue
-            if raw_score is None:
-                continue
-
             if wt_col is not None:
                 explicit_wt = _clean_seq(row[wt_col])
                 if explicit_wt:
                     _store_wt_seq(wt_by_assay, assay_id, explicit_wt, source=file_path)
 
-            score = -raw_score if negated else raw_score
+            mut_seq = _clean_seq(row[mut_col])
+            raw_type = _clean_text(row[type_col])
+            if not mut_seq or not raw_type or raw_type.lower() in _MISSING_TOKENS:
+                continue
+
+            raw_score = _parse_float_or_none(row[score_col])
             if raw_type.lower() == "wt":
                 _store_wt_seq(wt_by_assay, assay_id, mut_seq, source=file_path)
-                wt_scores[assay_id].append(score)
+                if raw_score is not None:
+                    score = -raw_score if negated else raw_score
+                    wt_scores[assay_id].append(score)
                 continue
+
+            if raw_score is None:
+                continue
+
+            score = -raw_score if negated else raw_score
 
             key = (raw_type, mut_seq)
             grouped_scores[assay_id][key].append(score)
@@ -810,15 +838,19 @@ def load_tsuboyama_megascale_assays(
                     )
                 )
 
+            wt_score, wt_score_known = _finalize_wt_score(
+                wt_scores[assay_id], score_column=score_col
+            )
             assays.append(
                 BenchmarkAssay(
                     assay_id=assay_id,
                     benchmark="tsuboyama",
                     wildtype=wt_seq,
                     variants=tuple(variants),
-                    wt_score=_finalize_wt_score(wt_scores[assay_id]),
+                    wt_score=wt_score,
                     score_column=score_col,
                     negated=negated,
+                    wt_score_known=wt_score_known,
                 )
             )
 
@@ -1005,6 +1037,8 @@ def compute_epistasis_metrics(
             f"scores/valid_mask must have shape ({n_variants},); got "
             f"{scores_arr.shape} and {mask_arr.shape}."
         )
+    if not math.isfinite(assay.wt_score):
+        return None
 
     singles: dict[tuple[str, int, str], tuple[float, float]] = {}
     for idx, var in enumerate(assay.variants):
@@ -1047,11 +1081,12 @@ def compute_epistasis_metrics(
     e_obs = np.asarray(e_obs_list, dtype=np.float64)
     e_pred = np.asarray(e_pred_list, dtype=np.float64)
 
-    nonzero = e_obs != 0.0
     sign_auroc: float | None = None
-    if int(nonzero.sum()) >= 2:
-        sign_labels = (e_obs[nonzero] > 0.0).astype(np.float64)
-        sign_auroc = _safe_auroc(sign_labels, e_pred[nonzero])
+    if assay.wt_score_known:
+        nonzero = e_obs != 0.0
+        if int(nonzero.sum()) >= 2:
+            sign_labels = (e_obs[nonzero] > 0.0).astype(np.float64)
+            sign_auroc = _safe_auroc(sign_labels, e_pred[nonzero])
 
     return {
         "n_epistasis_pairs": len(e_obs_list),
@@ -1114,6 +1149,26 @@ def _opt_float(value: float | int | None) -> float | None:
     return float(value) if value is not None else None
 
 
+def _apply_ctmc_len_norm(
+    base_scores: np.ndarray,
+    base_valid: np.ndarray,
+    assay: BenchmarkAssay,
+) -> tuple[np.ndarray, np.ndarray]:
+    scores = base_scores.copy()
+    valid_mask = base_valid.copy()
+    wt_len = len(assay.wildtype)
+    for idx, var in enumerate(assay.variants):
+        if not valid_mask[idx]:
+            continue
+        val = float(scores[idx]) + (len(var.mutated_sequence) - wt_len) * _LOG_20
+        if math.isfinite(val):
+            scores[idx] = val
+        else:
+            scores[idx] = np.nan
+            valid_mask[idx] = False
+    return scores, valid_mask
+
+
 def evaluate_vep_benchmark(
     assays: Sequence[BenchmarkAssay],
     model: OplmForMaskedLM,
@@ -1143,6 +1198,9 @@ def evaluate_vep_benchmark(
     score_cols = sorted({a.score_column for a in assays if a.score_column})
     neg_flags = {bool(a.negated) for a in assays}
 
+    raw_ctmc_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    cache_raw_ctmc = "ctmc" in scorers and "ctmc_len_norm" in scorers
+
     scorer_reports: dict[str, Any] = {}
     for scorer in scorers:
         overall_slices: list[dict[str, float | int | None]] = []
@@ -1156,16 +1214,37 @@ def evaluate_vep_benchmark(
         n_unscorable_indels = 0
         n_skipped_too_long = 0
 
-        for assay in assays:
-            scores, valid_mask = score_benchmark_assay(
-                assay,
-                model,
-                tokenizer,
-                resolved_device,
-                scorer=scorer,
-                t_vep=t_vep,
-                batch_size=resolved_batch,
-            )
+        for assay_idx, assay in enumerate(assays):
+            if scorer in _CTMC_SCORERS and assay_idx in raw_ctmc_cache:
+                base_scores, base_valid = raw_ctmc_cache[assay_idx]
+                if scorer == "ctmc_len_norm":
+                    scores, valid_mask = _apply_ctmc_len_norm(base_scores, base_valid, assay)
+                else:
+                    scores, valid_mask = base_scores.copy(), base_valid.copy()
+            elif scorer == "ctmc_len_norm" and cache_raw_ctmc:
+                base_scores, base_valid = score_benchmark_assay(
+                    assay,
+                    model,
+                    tokenizer,
+                    resolved_device,
+                    scorer="ctmc",
+                    t_vep=t_vep,
+                    batch_size=resolved_batch,
+                )
+                raw_ctmc_cache[assay_idx] = (base_scores, base_valid)
+                scores, valid_mask = _apply_ctmc_len_norm(base_scores, base_valid, assay)
+            else:
+                scores, valid_mask = score_benchmark_assay(
+                    assay,
+                    model,
+                    tokenizer,
+                    resolved_device,
+                    scorer=scorer,
+                    t_vep=t_vep,
+                    batch_size=resolved_batch,
+                )
+                if scorer == "ctmc" and cache_raw_ctmc:
+                    raw_ctmc_cache[assay_idx] = (scores, valid_mask)
             wt_too_long = len(assay.wildtype) > max_seq_len
             n_variants_total += len(assay.variants)
             valid_indices: list[int] = []

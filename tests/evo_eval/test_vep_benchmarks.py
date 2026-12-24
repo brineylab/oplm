@@ -554,3 +554,154 @@ def test_loader_and_scorer_error_handling(tmp_path: Path) -> None:
     ).eval()
     with pytest.raises(ValueError, match="evo_enabled"):
         score_benchmark_assay(assay, mlm_only, tokenizer, torch.device("cpu"), scorer="ctmc")
+
+
+def test_tsuboyama_wt_row_with_missing_score_and_mut_type_edge_cases(tmp_path: Path) -> None:
+    wt = "MKTAYIAKQR"
+
+    # Relative ddG_ML with WT score "-" preserves WT sequence and marks wt_score_known=True.
+    tsu_ddg = tmp_path / "tsu_wt_dash_ddg.csv"
+    tsu_ddg.write_text(
+        "\n".join(
+            [
+                "WT_name,mut_type,aa_seq,ddG_ML",
+                f"T1,wt,{wt},-",
+                "T1,K2R,MRTAYIAKQR,1.2",
+                "T1,delinsK2_T3,MGAYIAKQR,-0.5",
+                "T1,delinsK2:K5R,MGTARIARQR,-0.8",
+                "T1,scrambled,MKAAYIAKQR,-0.2",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    ddg_assays = load_tsuboyama_megascale_assays(tsu_ddg)
+    assert len(ddg_assays) == 1
+    assert ddg_assays[0].wildtype == wt
+    assert ddg_assays[0].wt_score == pytest.approx(0.0)
+    assert ddg_assays[0].wt_score_known is True
+    by_id = {v.mutant_id: v for v in ddg_assays[0].variants}
+    assert by_id["delinsK2_T3"].variant_type == "delins"
+    assert by_id["delinsK2:K5R"].variant_type == "delins"
+    assert by_id["scrambled"].variant_type == "sub_single"
+    assert by_id["scrambled"].mutation_code == "T3A"
+
+    # Absolute deltaG_ML with WT score "-" preserves WT sequence and marks wt_score_known=False.
+    tsu_dg = tmp_path / "tsu_wt_dash_dg.csv"
+    tsu_dg.write_text(
+        "\n".join(
+            [
+                "WT_name,mut_type,aa_seq,deltaG_ML",
+                f"T2,wt,{wt},-",
+                "T2,K2R,MRTAYIAKQR,4.5",
+                "T2,T3A,MKAAYIAKQR,4.2",
+                "T2,K2R:T3A,MRAAYIAKQR,2.9",
+                "T2,A4V,MKTVYIAKQR,4.4",
+                "T2,T3A:A4V,MKAVYIAKQR,2.1",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    dg_assays = load_tsuboyama_megascale_assays(tsu_dg)
+    assert len(dg_assays) == 1
+    assert dg_assays[0].wildtype == wt
+    assert dg_assays[0].wt_score == pytest.approx(0.0)
+    assert dg_assays[0].wt_score_known is False
+
+    # Malformed substitution code with digits still fails loudly.
+    bad_sub = tmp_path / "tsu_bad_sub.csv"
+    bad_sub.write_text(
+        "\n".join(
+            [
+                "WT_name,mut_type,aa_seq,ddG_ML",
+                f"T3,wt,{wt},0.0",
+                "T3,G2R,MRTAYIAKQR,1.0",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="expects wild-type"):
+        load_tsuboyama_megascale_assays(bad_sub)
+
+
+def test_epistasis_wt_score_known_and_nonfinite_guards(tmp_path: Path) -> None:
+    wt = "MKTAYIAKQR"
+
+    # Domainome scaled_fitness without WT row -> wt_score_known=False; ddG -> True.
+    dom_fit = tmp_path / "dom_fit.csv"
+    dom_fit.write_text(
+        f"dom_ID,wt_seq,mut_code,scaled_fitness\nD1,{wt},K2R,1.0\n",
+        encoding="utf-8",
+    )
+    assert load_domainome_assays(dom_fit)[0].wt_score_known is False
+
+    dom_ddg = tmp_path / "dom_ddg.csv"
+    dom_ddg.write_text(
+        f"dom_ID,wt_seq,mut_code,ddG\nD2,{wt},K2R,1.0\n",
+        encoding="utf-8",
+    )
+    assert load_domainome_assays(dom_ddg)[0].wt_score_known is True
+
+    # Unknown WT baseline keeps shift-invariant correlations, suppresses epistasis_sign_auroc.
+    variants = (
+        BenchmarkVariant("K2R", "MRTAYIAKQR", 0.5, "sub_single", mutation_code="K2R"),
+        BenchmarkVariant("T3A", "MKAAYIAKQR", 0.2, "sub_single", mutation_code="T3A"),
+        BenchmarkVariant("A4V", "MKTVYIAKQR", 0.4, "sub_single", mutation_code="A4V"),
+        BenchmarkVariant("K2R:T3A", "MRAAYIAKQR", 0.7, "sub_multi", mutation_code="K2R:T3A"),
+        BenchmarkVariant("A4V:K2R", "MRTVYIAKQR", -1.1, "sub_multi", mutation_code="A4V:K2R"),
+        BenchmarkVariant("T3A:A4V", "MKAVYIAKQR", -0.3, "sub_multi", mutation_code="T3A:A4V"),
+    )
+    oracle_scores = np.array([0.2, -0.1, 0.3, 1.1, -0.5, 0.3], dtype=np.float64)
+    valid_all = np.ones(len(variants), dtype=bool)
+
+    unknown_wt_assay = BenchmarkAssay(
+        "unk", "tsuboyama", wt, variants, wt_score=0.0, wt_score_known=False
+    )
+    epi_unk = compute_epistasis_metrics(unknown_wt_assay, oracle_scores, valid_all)
+    assert epi_unk is not None
+    assert epi_unk["epistasis_spearman"] == pytest.approx(1.0, abs=1e-9)
+    assert epi_unk["epistasis_pearson"] == pytest.approx(1.0, abs=1e-9)
+    assert epi_unk["epistasis_sign_auroc"] is None
+
+    nan_wt_assay = BenchmarkAssay("nan", "tsuboyama", wt, variants, wt_score=float("nan"))
+    assert compute_epistasis_metrics(nan_wt_assay, oracle_scores, valid_all) is None
+
+    inf_wt_assay = BenchmarkAssay("inf", "tsuboyama", wt, variants, wt_score=float("inf"))
+    assert compute_epistasis_metrics(inf_wt_assay, oracle_scores, valid_all) is None
+
+
+def test_evaluate_vep_benchmark_caches_ctmc_for_len_norm(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tools.evo_eval.vep_benchmarks as vep_mod
+
+    model = _ConstantRateEvoModel(sub_rate=0.4, del_rate=0.05, ins_rate=0.05)
+    tokenizer = get_tokenizer()
+    wt = "MKTAYIAKQR"
+    assay = BenchmarkAssay(
+        assay_id="cache_test",
+        benchmark="indelome",
+        wildtype=wt,
+        variants=(
+            BenchmarkVariant("del1", "MKAYIAKQR", -1.0, "del"),
+            BenchmarkVariant("ins1", "MKGTAYIAKQR", 1.0, "ins"),
+        ),
+    )
+
+    for order in (("ctmc", "ctmc_len_norm"), ("ctmc_len_norm", "ctmc")):
+        calls = 0
+
+        def _spy(*args: Any, **kwargs: Any) -> np.ndarray:
+            nonlocal calls
+            calls += 1
+            return np.array([math.log(20.0), -math.log(20.0)], dtype=np.float64)
+
+        monkeypatch.setattr(vep_mod, "score_variants_ctmc", _spy)
+        report = evaluate_vep_benchmark(
+            [assay],
+            model,  # type: ignore[arg-type]
+            tokenizer,
+            scorers=order,
+            device=torch.device("cpu"),
+        )
+        assert calls == 1
+        assert report["scorers"]["ctmc"]["overall"]["spearman"] == pytest.approx(-1.0, abs=1e-9)
+        # Exact length-entropy cancellation yields [0.0, 0.0] -> undefined spearman (None).
+        assert report["scorers"]["ctmc_len_norm"]["overall"]["spearman"] is None
