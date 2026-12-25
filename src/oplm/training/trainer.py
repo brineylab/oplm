@@ -1220,7 +1220,15 @@ class Trainer:
                 stepped = not self.accelerator.optimizer_step_was_skipped
                 after_step = getattr(self.task, "after_optimizer_step", None)
                 if callable(after_step):
-                    after_step(self._unwrapped_model, stepped=stepped)
+                    post_metrics = after_step(self._unwrapped_model, stepped=stepped)
+                    if isinstance(post_metrics, dict):
+                        for key, value in post_metrics.items():
+                            self._window_metric_sums[key] = self._window_metric_sums.get(
+                                key, 0.0
+                            ) + float(value)
+                            self._window_metric_counts[key] = (
+                                self._window_metric_counts.get(key, 0) + 1
+                            )
                 # EMA: once per real optimizer step (never on accumulation micro-steps --
                 # we are past the sync_gradients gate -- and never on a step the fp16
                 # scaler skipped). Runs after task.after_optimizer_step so EMA-averaged

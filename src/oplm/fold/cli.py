@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 app = typer.Typer(
     name="fold",
-    help="Structure prediction head: prediction and monomer evaluation.",
+    help="Structure prediction and evaluation.",
     no_args_is_help=True,
 )
 console = Console()
@@ -173,7 +173,15 @@ def eval_(
         int | None, typer.Option(help="Recurrence iterations (default: config)")
     ] = None,
     steps: Annotated[int | None, typer.Option(help="Sampler steps (default: config)")] = None,
-    samples: Annotated[int, typer.Option(help="Diffusion samples; the best by pTM is scored")] = 1,
+    samples: Annotated[
+        int,
+        typer.Option(
+            help=(
+                "Samples per target (the top-ranked sample by clash-penalized score is scored; "
+                "complex mode also records oracle metrics)."
+            )
+        ),
+    ] = 1,
     seed: Annotated[int, typer.Option(help="Seed for every target")] = 0,
     max_length: Annotated[
         int | None, typer.Option(help="Skip longer chains (default: lm_max_chain_length)")

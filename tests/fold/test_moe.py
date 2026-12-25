@@ -61,6 +61,13 @@ def test_default_expert_hidden_matches_active_flops() -> None:
     assert moe.expert_hidden == 16
     small = GeometricMoE(width=8, ffn_hidden=2, num_shared=2, num_routed=4, top_k=2)
     assert small.expert_hidden == 1
+    expected_pair = {64: 88, 128: 168, 256: 344, 512: 680}
+    for width, expected in expected_pair.items():
+        pair_moe = GeometricMoE(width, 4 * width)
+        assert pair_moe.expert_hidden % 8 == 0
+        assert pair_moe.expert_hidden == expected
+    assert GeometricMoE(384, 1536).expert_hidden == 512
+    assert GeometricMoE(768, 1536).expert_hidden == 512
 
 
 def test_modality_1d_and_2d_groups_bijection_symmetry_and_row_slice() -> None:
@@ -234,6 +241,57 @@ def test_forward_no_shared_and_empty_tokens() -> None:
     assert moe._pending_counts_global.sum().item() == 0.0
     y_empty.sum().backward()
     assert x_empty.grad is not None
+
+
+def test_pure_bfloat16_keeps_fp32_biases_and_runs_forward_backward() -> None:
+    torch.manual_seed(4)
+    moe = GeometricMoE(
+        width=16,
+        ffn_hidden=32,
+        num_routed=4,
+        top_k=2,
+        num_groups=2,
+        diversity_floor=3.0,
+        bias_lr_global=1e-3,
+        bias_lr_group=1e-4,
+        bias_leak=1.0,
+    ).to(torch.bfloat16)
+    assert moe.bias_global.dtype == torch.float32
+    assert moe.bias_group.dtype == torch.float32
+    assert moe._pending_counts_global.dtype == torch.float32
+    assert moe._pending_counts_group.dtype == torch.float32
+
+    x_bf16 = torch.randn(2, 5, 16, dtype=torch.bfloat16, requires_grad=True)
+    y_bf16 = moe(x_bf16, group_ids=torch.zeros((2, 5), dtype=torch.long))
+    assert y_bf16.dtype == torch.bfloat16 and torch.isfinite(y_bf16).all()
+    y_bf16.sum().backward()
+    assert x_bf16.grad is not None and torch.isfinite(x_bf16.grad).all()
+    for p_name, p in moe.named_parameters():
+        assert p.grad is not None, f"{p_name} had None grad"
+        assert torch.isfinite(p.grad).all(), f"{p_name} had non-finite grad"
+
+    moe.zero_grad()
+    x_empty = torch.randn(2, 0, 16, dtype=torch.bfloat16, requires_grad=True)
+    y_empty = moe(x_empty)
+    assert y_empty.shape == x_empty.shape and y_empty.dtype == torch.bfloat16
+    y_empty.sum().backward()
+    assert x_empty.grad is not None and torch.isfinite(x_empty.grad).all()
+    for p_name, p in moe.named_parameters():
+        assert p.grad is not None, f"{p_name} had None grad on empty input"
+        assert torch.isfinite(p.grad).all(), f"{p_name} had non-finite grad on empty input"
+
+    with torch.no_grad():
+        moe.bias_group[0].fill_(0.02)
+        moe._pending_counts_group.copy_(torch.tensor([[10.0, 0.0, 0.0, 0.0], [5.0, 5.0, 5.0, 5.0]]))
+        moe._pending_counts_global.copy_(moe._pending_counts_group.sum(dim=0))
+    metrics = sync_and_update_biases(moe, stepped=True)
+    assert moe.bias_global.dtype == torch.float32
+    assert moe.bias_group.dtype == torch.float32
+    assert float(moe.bias_global[0]) == pytest.approx(-1e-3, abs=1e-7)
+    assert torch.allclose(moe.bias_global[1:], torch.full((3,), 1e-3), atol=1e-7)
+    assert float(moe.bias_group[0, 0]) == pytest.approx(0.02 - 1e-4, abs=1e-7)
+    assert torch.allclose(moe.bias_group[0, 1:], torch.full((3,), 0.02 + 1e-4), atol=1e-7)
+    assert metrics["moe_max_bias_abs"] == pytest.approx(0.02 + 1e-4, abs=1e-7)
 
 
 def test_checkpoint_replay_guard_prevents_double_counting() -> None:
@@ -531,7 +589,17 @@ def test_fold_moe_trainer_updates_ema_biases_and_resumes(
         return cfg
 
     trainer = Trainer(make_cfg(tmp_path / "run", max_steps=2))
+    seen_post_keys: set[str] = set()
+    orig_log_step = trainer._log_step
+
+    def _capture_log_step(loss: float) -> None:
+        seen_post_keys.update(trainer._window_metric_sums)
+        orig_log_step(loss)
+
+    monkeypatch.setattr(trainer, "_log_step", _capture_log_step)
     trainer.train()
+    seen_post_keys.update(trainer._window_metric_sums)
+    assert {"moe_max_bias_abs", "moe_min_eff_experts", "moe_mean_eff_experts"} <= seen_post_keys
 
     ckpt = tmp_path / "run" / "checkpoint-2"
     live_sd = load_file(str(ckpt / "hf" / "model.safetensors"))

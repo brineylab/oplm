@@ -147,7 +147,9 @@ inputs_token_width + num_res_types`, `417` by default), and `inference_chunk_siz
     `diffusion_ffn_type` replaces the corresponding dense FFN with `GeometricMoE` (shared + top-`k`
     routed SwiGLU experts with aux-loss-free global and per-group load balancing). `FoldConfig`
     knobs: `moe_num_shared` (`1`), `moe_num_routed` (`8`), `moe_top_k` (`2`),
-    `moe_expert_hidden_size` (`null`, defaulting to `max(1, ffn_hidden // (num_shared + top_k))`),
+    `moe_expert_hidden_size` (`null`, defaulting to `max(1, ffn_hidden // (num_shared + top_k))`
+    rounded to the nearest multiple of 8, minimum 8, when `ffn_hidden >= 8` to preserve 16-byte BF16
+    alignment for CUDA `F.grouped_mm`),
     `moe_diversity_floor` (`4.0`), `moe_bias_lr_global` (`1e-3`), `moe_bias_lr_group` (`1e-4`),
     `moe_bias_leak` (`0.99`), and `moe_bias_clip` (`0.05`). Scope is strictly restricted:
     `lm_encoder`, `coda_blocks`, `DiffusionConditioning`, `AtomBlock.mlp`, and `ConfidenceHead`

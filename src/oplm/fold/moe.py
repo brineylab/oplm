@@ -16,8 +16,10 @@ from oplm.fold.ffn import GatedMLP
 from oplm.fold.trunk import fp32_autocast_off
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from contextlib import AbstractContextManager
     from types import TracebackType
+    from typing import Self
 
 __all__ = [
     "NUM_1D_MODALITY_GROUPS",
@@ -184,7 +186,8 @@ class GeometricMoE(nn.Module):
         if top_k > num_routed:
             raise ValueError(f"top_k must be <= num_routed ({num_routed}); got {top_k!r}")
         if expert_hidden is None:
-            resolved_exp_h = max(1, ffn_hidden // (num_shared + top_k))
+            raw_exp_h = max(1, ffn_hidden // (num_shared + top_k))
+            resolved_exp_h = max(8, ((raw_exp_h + 4) // 8) * 8) if ffn_hidden >= 8 else raw_exp_h
         else:
             resolved_exp_h = _check_int("expert_hidden", expert_hidden, min_value=1)
         num_groups = _check_int("num_groups", num_groups, min_value=1)
@@ -233,6 +236,19 @@ class GeometricMoE(nn.Module):
             torch.zeros(num_groups, num_routed, dtype=torch.float32),
             persistent=False,
         )
+
+    def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
+        super()._apply(fn, recurse=recurse)
+        for name in (
+            "bias_global",
+            "bias_group",
+            "_pending_counts_global",
+            "_pending_counts_group",
+        ):
+            buf = self._buffers.get(name)
+            if buf is not None and buf.dtype != torch.float32:
+                self._buffers[name] = buf.to(dtype=torch.float32)
+        return self
 
     def _dispatch_routed_grouped_mm(self, x_sorted: Tensor, offs: Tensor) -> Tensor:
         """Dispatch packed tokens through all experts via BF16 ``F.grouped_mm``."""
@@ -310,13 +326,14 @@ class GeometricMoE(nn.Module):
         x_flat = x.reshape(-1, self.width)
         num_tokens = x_flat.shape[0]
         if num_tokens == 0:
-            touch = self.router(x_flat.float()).sum() * 0.0
+            with fp32_autocast_off(x.device):
+                touch = F.linear(x_flat.float(), self.router.weight.float()).sum() * 0.0
             for expert in (*self.shared_experts, *self.experts):
                 touch = touch + expert(x_flat).float().sum() * 0.0
             return (x_flat.float() + touch).to(x.dtype).reshape(x.shape)
 
         with fp32_autocast_off(x.device):
-            affinities = torch.sigmoid(self.router(x_flat.float()))
+            affinities = torch.sigmoid(F.linear(x_flat.float(), self.router.weight.float()))
             if group_ids is None:
                 g_flat = torch.zeros(num_tokens, dtype=torch.long, device=x.device)
             else:
