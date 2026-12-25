@@ -16,8 +16,14 @@ import oplm.fold.eval  # noqa: F401  (registers fold_monomer)
 from oplm.config import EvalDatasetEntry, OplmConfig, ScheduleSpec
 from oplm.eval.registry import get_eval_task_class
 from oplm.fold.eval import tasks
+from oplm.fold.eval.complex_eval import COMPLEX_METRICS
 from oplm.fold.eval.monomer import METRICS, TargetScore
-from oplm.fold.eval.tasks import FoldMonomerTask, FoldMonomerTaskConfig
+from oplm.fold.eval.tasks import (
+    FoldComplexTask,
+    FoldComplexTaskConfig,
+    FoldMonomerTask,
+    FoldMonomerTaskConfig,
+)
 from oplm.training import TrainerCallback
 from tests.fold.data.conftest import STRUCTURES_PARQUET
 from tests.fold.helpers import tiny_fold_run_cfg, tiny_folder, tiny_lm
@@ -250,3 +256,71 @@ def test_trainer_in_loop_eval_uses_ema_model_and_preserves_modes(
     assert seen[0][1] is False
     assert trainer._ema.module.training is False
     assert trainer._unwrapped_model.training is True
+
+
+def test_fold_complex_registers_and_validates_config() -> None:
+    assert get_eval_task_class("fold_complex") is FoldComplexTask
+    assert FoldComplexTaskConfig.from_extra({}).num_samples == 1
+    assert FoldComplexTaskConfig.from_extra({"compute_dockq": False}).compute_dockq is False
+    with pytest.raises(ValueError, match="unknown fold_complex option"):
+        FoldComplexTaskConfig.from_extra({"target_set": "val"})
+    with pytest.raises(ValueError, match="num_samples"):
+        FoldComplexTaskConfig.from_extra({"num_samples": 0})
+    with pytest.raises(ValueError, match="compute_dockq"):
+        FoldComplexTaskConfig.from_extra({"compute_dockq": "yes"})
+    with pytest.raises(ValueError, match="seed"):
+        FoldComplexTaskConfig.from_extra({"seed": "0"})
+    entry = EvalDatasetEntry(
+        name="c",
+        path="x",
+        type="fold_complex",
+        schedule=ScheduleSpec("steps", 1),
+        metrics=["bisy_rmsd", "not_a_metric"],
+    )
+    with pytest.raises(ValueError, match="not_a_metric"):
+        FoldComplexTask(entry, OplmConfig())
+
+
+def test_fold_complex_evaluate_runs_end_to_end_and_shards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oplm.fold.data.complex import complex_to_row, rows_to_table
+    from oplm.fold.eval.complex_eval import ComplexScore
+    from tests.fold.eval.test_complex_eval import _make_protein_ligand_complex
+
+    c1 = _make_protein_ligand_complex("cplx_a", protein_seq="AC")
+    c2 = _make_protein_ligand_complex("cplx_b", protein_seq="AC")
+    cplx_path = tmp_path / "complexes.parquet"
+    pq.write_table(rows_to_table([complex_to_row(c1), complex_to_row(c2)]), cplx_path)
+
+    entry = EvalDatasetEntry(
+        name="cplx_val",
+        path=str(cplx_path),
+        type="fold_complex",
+        schedule=ScheduleSpec("steps", 1),
+        extra={"num_samples": 1, "compute_dockq": False},
+    )
+    task = FoldComplexTask(entry, OplmConfig())
+    metrics = task.evaluate(tiny_folder(), Accelerator(cpu=True))
+    assert set(metrics) == {*COMPLEX_METRICS, "targets", "failed"}
+    assert metrics["targets"] == 2.0 and metrics["failed"] == 0.0
+    assert 0.0 <= metrics["clash_rate"] <= 1.0
+    assert torch.isfinite(torch.tensor(metrics["bisy_rmsd"]))
+    assert torch.isfinite(torch.tensor(metrics["lddt_pli"]))
+    assert 0.0 <= metrics["ligand_success"] <= 1.0
+
+    # Sharding across ranks forwards only this rank's share to score_complex_target.
+    scored: list[str] = []
+
+    def fake_score(model: object, target: Any, settings: object) -> ComplexScore:
+        scored.append(target.entry_id)
+        return ComplexScore(target_set="cplx_val", entry_id=target.entry_id, status="ok")
+
+    monkeypatch.setattr(tasks, "score_complex_target", fake_score)
+    monkeypatch.setattr(
+        tasks,
+        "gather_objects",
+        lambda local, acc: [ComplexScore("cplx_val", "cplx_a", "ok"), *local],
+    )
+    sharded = task.evaluate(tiny_folder(), SimpleNamespace(process_index=1, num_processes=2))
+    assert scored == ["cplx_b"] and sharded["targets"] == 2.0

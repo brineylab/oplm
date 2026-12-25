@@ -379,6 +379,65 @@ def test_compare_cli_prints_the_paired_difference(tmp_path: Path) -> None:
     assert out["n"] == 3.0 and out["mean_diff"] == pytest.approx(0.1)
 
 
+def test_eval_cli_complex_mode_and_invalid_mode(tmp_path: Path) -> None:
+    import pyarrow.parquet as pq
+
+    from oplm.fold.data.complex import complex_to_row, rows_to_table
+    from oplm.fold.eval.complex_eval import read_complex_scores
+    from tests.fold.eval.test_complex_eval import _make_protein_ligand_complex
+
+    ckpt, lm = _saved_head(tmp_path)
+    cplx_path = tmp_path / "complex_val.parquet"
+    comp = _make_protein_ligand_complex("cplx1", protein_seq="AC")
+    pq.write_table(rows_to_table([complex_to_row(comp)]), cplx_path)
+
+    out = tmp_path / "complex_eval"
+    res = runner.invoke(
+        app,
+        [
+            "fold",
+            "eval",
+            "--mode",
+            "complex",
+            "--model",
+            str(ckpt),
+            "--lm",
+            str(lm),
+            "--data",
+            f"val={cplx_path}",
+            "--out",
+            str(out),
+            "--device",
+            "cpu",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert (out / "scores.csv").is_file()
+    assert (out / "summary.json").is_file()
+    rows = read_complex_scores(out / "scores.csv")
+    assert len(rows) == 1 and rows[0].entry_id == "cplx1" and rows[0].status == "ok"
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["mode"] == "complex"
+    assert summary["target_sets"]["val"]["metrics"]["targets"] == 1.0
+
+    bad_mode = runner.invoke(
+        app,
+        [
+            "fold",
+            "eval",
+            "--mode",
+            "invalid",
+            "--model",
+            str(ckpt),
+            "--data",
+            str(cplx_path),
+            "--out",
+            str(tmp_path / "bad_out"),
+        ],
+    )
+    assert bad_mode.exit_code != 0 and "mode" in plain(bad_mode.output).lower()
+
+
 def test_training_memory_sweep_script_help() -> None:
     import subprocess
     import sys

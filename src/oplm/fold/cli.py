@@ -178,34 +178,139 @@ def eval_(
     max_length: Annotated[
         int | None, typer.Option(help="Skip longer chains (default: lm_max_chain_length)")
     ] = None,
+    max_tokens: Annotated[
+        int | None,
+        typer.Option("--max-tokens", help="Skip complexes with more tokens (complex mode)"),
+    ] = None,
+    mode: Annotated[str, typer.Option("--mode", help="monomer or complex")] = "monomer",
     limit: Annotated[int | None, typer.Option(help="Score only the first N per set")] = None,
     device: Annotated[str, typer.Option(help="cuda, cpu or auto")] = "auto",
 ) -> None:
     """Score a checkpoint on held-out Parquet target sets: per-target CSV plus a JSON summary."""
     import datetime
+    import math
 
     import torch
+    from rich.table import Table
 
     import oplm
-    from oplm.fold.eval.monomer import SamplingSettings, score_target, summarize, write_scores
-    from oplm.fold.eval.targets import load_targets
+
+    if mode not in ("monomer", "complex"):
+        raise typer.BadParameter(f"--mode must be monomer or complex, got {mode!r}")
 
     hf_dir = _resolve_model_dir(model, weights)
     folder, dev = _load_folder(hf_dir, lm, device)
-    settings = SamplingSettings(num_loops=loops, num_steps=steps, num_samples=samples, seed=seed)
-    cap = folder.config.lm_max_chain_length if max_length is None else max_length
     started = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
     clock = time.perf_counter()
 
     specs = [_parse_data_spec(s) for s in data]
     seen_names: set[str] = set()
-    loaded = []  # every set is validated before any folding starts
-    for name, path in specs:
+    for name, _ in specs:
         if name in seen_names:
             raise typer.BadParameter(
                 f"duplicate target set name {name!r}; disambiguate with NAME=PATH"
             )
         seen_names.add(name)
+
+    if mode == "complex":
+        from oplm.fold.eval.complex_eval import (
+            ComplexEvalSettings,
+            load_complex_targets,
+            score_complex_target,
+            summarize_complex_scores,
+            write_complex_scores,
+        )
+
+        c_settings = ComplexEvalSettings(
+            num_samples=samples, num_loops=loops, num_steps=steps, seed=seed
+        )
+        c_loaded = []  # every set is validated before any folding starts
+        for name, path in specs:
+            try:
+                c_loaded.append(
+                    (
+                        name,
+                        path,
+                        *load_complex_targets(
+                            path, target_set=name, max_tokens=max_tokens, limit=limit
+                        ),
+                    )
+                )
+            except (FileNotFoundError, ValueError) as exc:
+                raise typer.BadParameter(str(exc)) from exc
+
+        c_rows = []
+        c_sets: dict[str, Any] = {}
+        for name, path, targets, coverage in c_loaded:
+            scores = []
+            for i, target in enumerate(targets, 1):
+                scores.append(score_complex_target(folder, target, c_settings))
+                console.print(
+                    f"\\[{name} {i}/{len(targets)}] {target.key} {scores[-1].status} "
+                    f"BiSy {scores[-1].bisy_rmsd:.3f} lDDT-PLI {scores[-1].lddt_pli:.3f} "
+                    f"clash {scores[-1].has_clash:.0f}"
+                )
+            c_rows.extend(scores)
+            c_sets[name] = {
+                "path": str(path),
+                "coverage": {
+                    "listed": coverage.listed,
+                    "skipped": coverage.skipped,
+                    "selected": coverage.selected,
+                },
+                "metrics": summarize_complex_scores(scores),
+            }
+        out.mkdir(parents=True, exist_ok=True)
+        write_complex_scores(c_rows, out / "scores.csv")
+        c_summary = {
+            "mode": "complex",
+            "model": str(hf_dir),
+            "weights": weights,
+            "lm": lm or folder.config.lm_name_or_path,
+            "data": {name: str(path) for name, path in specs},
+            "sampling": dataclasses.asdict(c_settings),
+            "resolved_sampling": {
+                "num_loops": folder.config.inference_num_loops if loops is None else loops,
+                "num_steps": folder.config.inference_num_steps if steps is None else steps,
+            },
+            "device": str(dev),
+            "versions": {"oplm": oplm.__version__, "torch": torch.__version__},
+            "started": started,
+            "seconds": time.perf_counter() - clock,
+            "target_sets": c_sets,
+        }
+        (out / "summary.json").write_text(json.dumps(c_summary, indent=1))
+        has_dockq = any(math.isfinite(b["metrics"]["dockq"]) for b in c_sets.values())
+        table = Table(show_header=True)
+        for col in ("Set", "Targets", "Failed", "Clash", "BiSyRMSD", "lDDT-PLI", "LigSuccess"):
+            table.add_column(col)
+        if has_dockq:
+            table.add_column("DockQ")
+        for name, block in c_sets.items():
+            m = block["metrics"]
+            cells = [
+                name,
+                str(int(m["targets"])),
+                str(int(m["failed"])),
+                f"{m['clash_rate']:.3f}",
+                f"{m['bisy_rmsd']:.3f}",
+                f"{m['lddt_pli']:.3f}",
+                f"{m['ligand_success']:.3f}",
+            ]
+            if has_dockq:
+                cells.append(f"{m['dockq']:.3f}")
+            table.add_row(*cells)
+        console.print(table)
+        console.print(f"wrote {out / 'scores.csv'} and {out / 'summary.json'}")
+        return
+
+    from oplm.fold.eval.monomer import SamplingSettings, score_target, summarize, write_scores
+    from oplm.fold.eval.targets import load_targets
+
+    settings = SamplingSettings(num_loops=loops, num_steps=steps, num_samples=samples, seed=seed)
+    cap = folder.config.lm_max_chain_length if max_length is None else max_length
+    loaded = []  # every set is validated before any folding starts
+    for name, path in specs:
         try:
             loaded.append(
                 (name, path, *load_targets(path, target_set=name, max_length=cap, limit=limit))
