@@ -79,17 +79,35 @@ def _parse_data_spec(spec: str) -> tuple[str, Path]:
 
 @app.command("predict")
 def predict(
-    chains: Annotated[
-        list[str], typer.Argument(help="Chains as SEQ, ID:SEQ or ID:SEQ*N (homo-oligomer copies)")
-    ],
     model: Annotated[Path, typer.Option("--model", help="Fold checkpoint directory")],
     out: Annotated[Path, typer.Option("--out", help="Output .cif path")],
+    chains: Annotated[
+        list[str] | None,
+        typer.Argument(help="Chains as SEQ, ID:SEQ or ID:SEQ*N (homo-oligomer copies)"),
+    ] = None,
+    input_path: Annotated[
+        Path | None,
+        typer.Option("--input", "-i", help="JSON/YAML all-atom complex recipe."),
+    ] = None,
+    ccd: Annotated[
+        Path | None,
+        typer.Option(
+            "--ccd",
+            help="Local PDB CCD .cif/.cif.gz file or directory for non-standard components.",
+        ),
+    ] = None,
     lm: Annotated[
         str | None,
         typer.Option("--lm", help="Frozen LM path or Hub id (overrides the checkpoint's)"),
     ] = None,
     samples: Annotated[
-        int, typer.Option(help="Diffusion samples; the best by ipTM (complex) or pTM is written")
+        int,
+        typer.Option(
+            help=(
+                "Diffusion samples; ranked by 0.8*ipTM + 0.2*pTM - 100*has_clash "
+                "(complex) or pTM - 100*has_clash (monomer)"
+            )
+        ),
     ] = 1,
     loops: Annotated[
         int | None, typer.Option(help="Recurrence iterations (default: config)")
@@ -102,12 +120,30 @@ def predict(
     ] = None,
     device: Annotated[str, typer.Option(help="cuda, cpu or auto")] = "auto",
 ) -> None:
-    """Predict a protein (complex) structure and write it as mmCIF."""
-    from oplm.fold.predict import fold, parse_chain_arg, write_mmcif
+    """Predict a protein or all-atom complex structure and write it as mmCIF."""
+    from oplm.fold.predict import fold, fold_complex, parse_chain_arg, write_mmcif
 
-    specs = [parse_chain_arg(text, chr(ord("A") + i)) for i, text in enumerate(chains)]
+    has_chains = bool(chains)
+    if has_chains == (input_path is not None):
+        raise typer.BadParameter("provide either positional chain arguments or --input, not both")
+
     folder, _ = _load_folder(model, lm, device)
-    result = fold(folder, specs, num_samples=samples, num_loops=loops, num_steps=steps, seed=seed)
+    if input_path is not None:
+        result = fold_complex(
+            folder,
+            input_path,
+            num_samples=samples,
+            num_loops=loops,
+            num_steps=steps,
+            seed=seed,
+            ccd_path=ccd,
+        )
+    else:
+        assert chains is not None
+        specs = [parse_chain_arg(text, chr(ord("A") + i)) for i, text in enumerate(chains)]
+        result = fold(
+            folder, specs, num_samples=samples, num_loops=loops, num_steps=steps, seed=seed
+        )
     write_mmcif(result, out)
     console.print(
         f"wrote {out}  pTM {result.ptm:.3f}  ipTM {result.iptm:.3f}  "

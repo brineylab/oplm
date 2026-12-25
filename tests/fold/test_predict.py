@@ -207,3 +207,37 @@ def test_cli_load_folder_no_lm_does_not_require_lm_flag(tmp_path: Path) -> None:
     OplmForFolding(cfg).save_pretrained(tmp_path)
     folder, dev = _load_folder(tmp_path, lm=None, device="cpu")
     assert folder.lm is None and not folder.config.use_lm and dev == torch.device("cpu")
+
+
+def test_fold_populates_all_atom_metadata_defaults() -> None:
+    model = _model()
+    result = fold(model, [ChainSpec("MK", "A")], seed=0)
+    assert len(result.atom_residue_names) == result.coords.shape[0]
+    assert result.atom_residue_names[:8] == ["MET"] * 8
+    assert result.atom_is_hetatm == [False] * result.coords.shape[0]
+    assert result.chain_mol_types == [0]
+    assert result.explicit_bonds == []
+
+
+def test_fold_complex_padding_matches_unpadded_atom_count(tmp_path: Path) -> None:
+    from oplm.fold.data.inference_featurize import ComplexSpec, PolymerSpec
+    from oplm.fold.predict import fold_complex
+
+    model = _model()
+    spec = ComplexSpec(
+        polymers=(
+            PolymerSpec(chain_id="A", mol_type="protein", sequence="MKV"),
+            PolymerSpec(chain_id="B", mol_type="dna", sequence="AC"),
+        )
+    )
+    result = fold_complex(model, spec, pad_to_multiple=8, seed=0)
+    assert result.features.num_tokens == 8
+    assert result.plddt.shape == (5,)
+    assert result.pae.shape == (5, 5)
+    assert result.residue_names == ["MET", "LYS", "VAL", "DA", "DC"]
+    assert result.chain_mol_types == [0, 1]
+    out_cif = write_mmcif(result, tmp_path / "prot_dna.cif")
+    st = gemmi.read_structure(str(out_cif))
+    assert {ch.name for ch in st[0]} == {"A", "B"}
+    assert [r.name for r in st[0][1]] == ["DA", "DC"]
+    assert "P" in {a.element.name for r in st[0][1] for a in r}
