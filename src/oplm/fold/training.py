@@ -209,9 +209,14 @@ def load_initial_head(source: Path | str, target: FoldConfig) -> OplmForFolding:
     saved = FoldConfig.from_pretrained(path, local_files_only=True)
     enable_edr = (not saved.edr_enabled) and target.edr_enabled
     enable_confidence = (not saved.confidence_enabled) and target.confidence_enabled
+    enable_interactions = (
+        not saved.interaction_constraints_enabled
+    ) and target.interaction_constraints_enabled
     mutable = set(_LM_RUN_FIELDS) | set(_STAGE_MUTABLE_FIELDS)
     if enable_edr:
         mutable.add("edr_enabled")
+    if enable_interactions:
+        mutable.add("interaction_constraints_enabled")
     if enable_confidence:
         mutable.add("confidence_enabled")
         mutable.update(_CONFIDENCE_ONLY_FIELDS)
@@ -231,6 +236,7 @@ def load_initial_head(source: Path | str, target: FoldConfig) -> OplmForFolding:
         )
     allowed_missing_prefixes: tuple[str, ...] = (
         *(("structure_head.edr_norm.", "structure_head.edr_proj.") if enable_edr else ()),
+        *(("input_embedder.interaction_embedder.",) if enable_interactions else ()),
         *(("confidence_head.",) if enable_confidence else ()),
     )
     # Apply stage-mutable and newly enabled fields before construction so submodules initialize
@@ -241,6 +247,7 @@ def load_initial_head(source: Path | str, target: FoldConfig) -> OplmForFolding:
         for name in _CONFIDENCE_ONLY_FIELDS:
             setattr(saved, name, getattr(target, name))
     saved.edr_enabled = target.edr_enabled
+    saved.interaction_constraints_enabled = target.interaction_constraints_enabled
     saved.confidence_enabled = target.confidence_enabled
     saved.lm_name_or_path = None
     state_dict = _load_state_dict(path)
@@ -339,6 +346,8 @@ class FoldTask:
                 confidence=run.loss_confidence,
                 pae=run.loss_pae,
                 bond=run.loss_bond,
+                interaction_site=run.loss_interaction_site,
+                interaction_contact=run.loss_interaction_contact,
                 interface_mse=run.interface_mse_weight,
                 protein_mse=run.protein_mse_weight,
                 dna_mse=run.dna_mse_weight,
@@ -347,6 +356,10 @@ class FoldTask:
             ),
             min_distillation_plddt=run.min_distillation_plddt,
             freeze_trunk=run.freeze_trunk,
+            interaction_none_prob=run.interaction_none_prob,
+            interaction_single_site_prob=run.interaction_single_site_prob,
+            interaction_random_site_prob=run.interaction_random_site_prob,
+            interaction_contact_prob=run.interaction_contact_prob,
         )
         self._seed = cfg.train.seed
         self._accum = cfg.train.gradient_accumulation_steps

@@ -315,6 +315,11 @@ def fold_complex(
         load_complex_spec(spec_or_path) if isinstance(spec_or_path, (str, Path)) else spec_or_path
     )
     ic = featurize_inference_complex(spec, ccd_path=ccd_path)
+    if ic.features.interactions is not None and not model.config.interaction_constraints_enabled:
+        raise ValueError(
+            "recipe specifies interaction constraints ('sites'/'contacts'), but "
+            "model.config.interaction_constraints_enabled is False"
+        )
     f = ic.features
     if pad_to_multiple is not None:
         pad_to = -(-f.num_tokens // pad_to_multiple) * pad_to_multiple

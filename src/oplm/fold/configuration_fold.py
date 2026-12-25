@@ -124,6 +124,7 @@ class FoldConfig(PretrainedConfig):
         edr_sigma_threshold: float = 16.0,
         edr_train_max_passes: int = 10,
         edr_eval_passes: int = 2,
+        interaction_constraints_enabled: bool = False,
         train_noise_log_mean: float = -1.2,
         train_noise_log_std: float = 1.5,
         inference_num_steps: int = 14,
@@ -234,6 +235,7 @@ class FoldConfig(PretrainedConfig):
         self.edr_sigma_threshold = float(edr_sigma_threshold)
         self.edr_train_max_passes = int(edr_train_max_passes)
         self.edr_eval_passes = int(edr_eval_passes)
+        self.interaction_constraints_enabled = interaction_constraints_enabled
         self.train_noise_log_mean = float(train_noise_log_mean)
         self.train_noise_log_std = float(train_noise_log_std)
         self.inference_num_steps = int(inference_num_steps)
@@ -387,6 +389,7 @@ class FoldConfig(PretrainedConfig):
         for name in (
             "use_lm",
             "edr_enabled",
+            "interaction_constraints_enabled",
             "confidence_enabled",
             "confidence_single_residual",
         ):

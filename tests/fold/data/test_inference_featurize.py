@@ -16,9 +16,11 @@ from oplm.fold import OplmForFolding
 from oplm.fold.data.inference_featurize import (
     BondSpec,
     ComplexSpec,
+    ContactSpec,
     LigandSpec,
     ModificationSpec,
     PolymerSpec,
+    SiteSpec,
     featurize_inference_complex,
     load_complex_spec,
 )
@@ -526,3 +528,118 @@ def test_load_complex_spec_validation(tmp_path: Path) -> None:
     bad_ext.write_text("{}")
     with pytest.raises(ValueError, match="extension"):
         load_complex_spec(bad_ext)
+
+
+def test_sites_and_contacts_recipe_and_fold_complex(tmp_path: Path) -> None:
+    ccd = _write_ccd(tmp_path)
+    raw = {
+        "polymers": [
+            {"chain_id": "A", "mol_type": "protein", "sequence": "MKN"},
+            {"chain_id": "B", "mol_type": "protein", "sequence": "GVA"},
+        ],
+        "ligands": [{"chain_id": "L", "ccd": "NAG"}],
+        "sites": [
+            {"chain": "A", "partner_chain": "B", "residue": 1},
+            {"chain": "L", "partner_chain": "A"},
+        ],
+        "contacts": [
+            {"chain_a": "A", "res_a": 0, "chain_b": "B", "res_b": 2},
+            {"chain_a": "L", "res_a": 0, "atom_a": "C1", "chain_b": "A", "res_b": 2},
+        ],
+    }
+    yaml_path = tmp_path / "ic.yaml"
+    json_path = tmp_path / "ic.json"
+    yaml_path.write_text(yaml.safe_dump(raw))
+    json_path.write_text(json.dumps(raw))
+    spec_yaml = load_complex_spec(yaml_path)
+    spec_json = load_complex_spec(json_path)
+    assert spec_yaml == spec_json
+    assert spec_yaml.sites == (
+        SiteSpec(chain="A", partner_chain="B", residue=1),
+        SiteSpec(chain="L", partner_chain="A"),
+    )
+    assert spec_yaml.contacts == (
+        ContactSpec(chain_a="A", res_a=0, chain_b="B", res_b=2),
+        ContactSpec(chain_a="L", res_a=0, atom_a="C1", chain_b="A", res_b=2),
+    )
+
+    # Nested interaction_constraints form is equivalent, mixing both raises ValueError.
+    nested_raw = {
+        "polymers": raw["polymers"],
+        "ligands": raw["ligands"],
+        "interaction_constraints": {"sites": raw["sites"], "contacts": raw["contacts"]},
+    }
+    nested_path = tmp_path / "ic_nested.yaml"
+    nested_path.write_text(yaml.safe_dump(nested_raw))
+    assert load_complex_spec(nested_path) == spec_yaml
+
+    both_path = tmp_path / "ic_both.json"
+    both_path.write_text(json.dumps({**raw, "interaction_constraints": {"sites": []}}))
+    with pytest.raises(ValueError, match="interaction_constraints"):
+        load_complex_spec(both_path)
+
+    # Featurize and check exact token indices, partner asym_id, and group_id.
+    # A: tokens 0,1,2 (asym 0); B: tokens 3,4,5 (asym 1); L: NAG 3 atoms tokens 6,7,8 (asym 2).
+    ic = featurize_inference_complex(spec_yaml, ccd_path=ccd)
+    constraints = ic.features.interactions
+    assert constraints is not None
+    assert constraints.site_src_tokens[0].tolist() == [1, 6, 7, 8]
+    assert constraints.site_partner_asym[0].tolist() == [1, 0, 0, 0]
+    assert constraints.site_group_id[0].tolist() == [0, 1, 1, 1]
+    assert constraints.site_mask[0].tolist() == [True, True, True, True]
+    assert constraints.contact_tok_a[0].tolist() == [0, 6]
+    assert constraints.contact_tok_b[0].tolist() == [5, 2]
+    assert constraints.contact_mask[0].tolist() == [True, True]
+
+    # Run end-to-end through fold_complex with interaction_constraints_enabled=True & padding.
+    torch.manual_seed(0)
+    cfg = tiny_fold_config(
+        use_lm=True,
+        interaction_constraints_enabled=True,
+        plddt_bins=10,
+        pae_bins=8,
+        pde_bins=8,
+        confidence_dist_bins=5,
+        distogram_bins=8,
+        inference_num_steps=2,
+        inference_num_loops=1,
+        lm_hidden_size=32,
+        lm_num_hidden_states=3,
+    )
+    model = OplmForFolding(cfg).eval()
+    model.attach_lm(tiny_lm())
+    res = fold_complex(model, yaml_path, ccd_path=ccd, num_samples=1, seed=0, pad_to_multiple=16)
+    assert res.features.token_mask.shape[1] == 16
+    assert res.features.interactions is not None
+    assert torch.isfinite(res.coords).all()
+
+    # Non-constraint checkpoint must fail fast instead of silently ignoring sites/contacts.
+    disabled_model = _tiny_model(use_lm=True)
+    with pytest.raises(ValueError, match="interaction_constraints_enabled"):
+        fold_complex(disabled_model, yaml_path, ccd_path=ccd, num_samples=1, seed=0)
+
+    # Invalid references raise ValueError.
+    with pytest.raises(ValueError, match="must differ"):
+        SiteSpec(chain="A", partner_chain="A", residue=0)
+    for bad_spec in (
+        ComplexSpec(
+            polymers=spec_yaml.polymers,
+            sites=(SiteSpec(chain="Z", partner_chain="B", residue=0),),
+        ),
+        ComplexSpec(
+            polymers=spec_yaml.polymers,
+            sites=(SiteSpec(chain="A", partner_chain="B", residue=99),),
+        ),
+        ComplexSpec(
+            polymers=spec_yaml.polymers,
+            ligands=spec_yaml.ligands,
+            contacts=(ContactSpec(chain_a="L", res_a=0, atom_a="NOPE", chain_b="A", res_b=0),),
+        ),
+        ComplexSpec(
+            polymers=spec_yaml.polymers,
+            ligands=spec_yaml.ligands,
+            contacts=(ContactSpec(chain_a="L", res_a=0, chain_b="A", res_b=0),),
+        ),
+    ):
+        with pytest.raises(ValueError):
+            featurize_inference_complex(bad_spec, ccd_path=ccd)

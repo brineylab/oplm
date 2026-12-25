@@ -804,6 +804,72 @@ def test_build_dataloader_explicit_pad_tokens_to_multiple(
     assert batch.features.atom_mask.shape[1] % 64 == 0
 
 
+def test_fold_run_config_interaction_validation() -> None:
+    cfg = FoldRunConfig(
+        loss_interaction_site=0.5,
+        loss_interaction_contact=0.25,
+        interaction_none_prob=0.4,
+        interaction_single_site_prob=0.3,
+        interaction_random_site_prob=0.2,
+        interaction_contact_prob=0.1,
+    )
+    assert cfg.loss_interaction_site == 0.5
+    assert cfg.loss_interaction_contact == 0.25
+    with pytest.raises(ValueError, match="loss_interaction_site"):
+        FoldRunConfig(loss_interaction_site=-0.1)
+    with pytest.raises(ValueError, match="loss_interaction_contact"):
+        FoldRunConfig(loss_interaction_contact=float("nan"))
+    with pytest.raises(ValueError, match="interaction_none_prob"):
+        FoldRunConfig(interaction_none_prob=-0.1)
+    with pytest.raises(ValueError, match="sum to 1"):
+        FoldRunConfig(
+            interaction_none_prob=0.5,
+            interaction_single_site_prob=0.2,
+            interaction_random_site_prob=0.2,
+            interaction_contact_prob=0.2,
+        )
+
+
+def test_trainer_two_steps_with_interaction_constraints_enabled(
+    tmp_path: Path, parsed, lm_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oplm.training.trainer import Trainer
+
+    configure_accelerator_device("cpu", monkeypatch)
+    shard_dir = tmp_path / "ic_shards"
+    shard_dir.mkdir()
+    mc = _make_all_atom_multimer(
+        parsed("1crn").select_tokens(np.arange(6)), entry_id="ic_demo", n_rna=2
+    )
+    pq.write_table(
+        rows_to_table([complex_to_row(mc)]),
+        shard_dir / "shard-00000.parquet",
+        row_group_size=1,
+    )
+    cfg = tiny_fold_run_cfg(
+        tmp_path / "ic_run", shard_dir, lm_dir, max_steps=2, batch_size=1, lr=1e-3
+    )
+    assert cfg.fold is not None and cfg.fold.model is not None
+    cfg.fold.crop_size = 32
+    cfg.fold.diffusion_samples = 2
+    cfg.fold.confidence_rollout_steps = 1
+    cfg.fold.loss_interaction_site = 0.5
+    cfg.fold.loss_interaction_contact = 0.5
+    cfg.fold.interaction_none_prob = 0.0
+    cfg.fold.interaction_single_site_prob = 0.5
+    cfg.fold.interaction_random_site_prob = 0.0
+    cfg.fold.interaction_contact_prob = 0.5
+    cfg.fold.model = {**cfg.fold.model, "interaction_constraints_enabled": True}
+
+    cb = FullRecordingCallback()
+    Trainer(cfg, callbacks=[cb]).train()
+    assert len(cb.train_logs) == 2
+    for _, metrics in cb.train_logs:
+        assert math.isfinite(metrics["train/loss"])
+        assert "train/interaction_site" in metrics
+        assert "train/interaction_contact" in metrics
+
+
 def test_step_draws_rank_identical_edr_passes_and_uniform_loops(
     tmp_path: Path, fixture_dataset: Path, lm_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from torch import Tensor
 
     from oplm.fold.data.complex import MolecularComplex
+    from oplm.fold.interactions import InteractionConstraints
     from oplm.fold.permutation import HomomerReference
 
 __all__ = [
@@ -99,6 +100,7 @@ class FoldFeatures:
     token_bonds_dst: Tensor  # (B, E_tok) long
     token_bonds_mask: Tensor  # (B, E_tok) bool
     chain_ids: list[str]
+    interactions: InteractionConstraints | None = None
 
     @property
     def num_tokens(self) -> int:
@@ -114,11 +116,17 @@ class FoldFeatures:
 
     def to(self, device: torch.device | str, *, non_blocking: bool = False) -> FoldFeatures:
         """Return a copy with every tensor on ``device``."""
-        return FoldFeatures(**_map_tensors(self, lambda t: t.to(device, non_blocking=non_blocking)))
+        mapped = _map_tensors(self, lambda t: t.to(device, non_blocking=non_blocking))
+        if self.interactions is not None:
+            mapped["interactions"] = self.interactions.to(device, non_blocking=non_blocking)
+        return FoldFeatures(**mapped)
 
     def pin_memory(self) -> FoldFeatures:
         """Return a copy in pinned host memory; ``DataLoader(pin_memory=True)`` calls this."""
-        return FoldFeatures(**_map_tensors(self, lambda t: t.pin_memory()))
+        mapped = _map_tensors(self, lambda t: t.pin_memory())
+        if self.interactions is not None:
+            mapped["interactions"] = self.interactions.pin_memory()
+        return FoldFeatures(**mapped)
 
 
 @dataclass

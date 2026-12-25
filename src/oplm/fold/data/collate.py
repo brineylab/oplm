@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from oplm.fold.data.featurize import FoldFeatures, FoldTargets
+from oplm.fold.interactions import InteractionConstraints, empty_interaction_constraints
 from oplm.model.tokenization_oplm import VOCAB
 
 if TYPE_CHECKING:
@@ -94,7 +95,7 @@ def _pad(t: Tensor, dim: int, size: int, value: float = 0) -> Tensor:
         return t
     shape = list(t.shape)
     shape[dim] = size - t.shape[dim]
-    return torch.cat([t, torch.full(shape, value, dtype=t.dtype)], dim=dim)
+    return torch.cat([t, torch.full(shape, value, dtype=t.dtype, device=t.device)], dim=dim)
 
 
 def collate_examples(
@@ -175,6 +176,30 @@ def collate_examples(
         chain_ids.extend(f.chain_ids)
         row_offset += f.num_chains
 
+    interactions: InteractionConstraints | None = None
+    if any(ex.features.interactions is not None for ex in examples):
+        ics = [
+            ex.features.interactions
+            if ex.features.interactions is not None
+            else empty_interaction_constraints(
+                int(ex.features.token_mask.shape[0]), device=ex.features.token_mask.device
+            )
+            for ex in examples
+        ]
+        s_site = max(int(ic.site_src_tokens.shape[1]) for ic in ics)
+        s_c = max(int(ic.contact_tok_a.shape[1]) for ic in ics)
+        interactions = InteractionConstraints(
+            site_src_tokens=torch.cat([_pad(ic.site_src_tokens, 1, s_site) for ic in ics], dim=0),
+            site_partner_asym=torch.cat(
+                [_pad(ic.site_partner_asym, 1, s_site) for ic in ics], dim=0
+            ),
+            site_mask=torch.cat([_pad(ic.site_mask, 1, s_site) for ic in ics], dim=0),
+            site_group_id=torch.cat([_pad(ic.site_group_id, 1, s_site) for ic in ics], dim=0),
+            contact_tok_a=torch.cat([_pad(ic.contact_tok_a, 1, s_c) for ic in ics], dim=0),
+            contact_tok_b=torch.cat([_pad(ic.contact_tok_b, 1, s_c) for ic in ics], dim=0),
+            contact_mask=torch.cat([_pad(ic.contact_mask, 1, s_c) for ic in ics], dim=0),
+        )
+
     features = FoldFeatures(
         **{
             name: torch.cat(cols[name], dim=0)
@@ -183,6 +208,7 @@ def collate_examples(
         lm_input_ids=torch.cat(lm_ids, dim=0),
         lm_attention_mask=torch.cat(lm_mask, dim=0),
         chain_ids=chain_ids,
+        interactions=interactions,
     )
     sym_groups: list[tuple[Tensor, Tensor] | None] = []
     homomer_refs: list[HomomerReference | None] = []

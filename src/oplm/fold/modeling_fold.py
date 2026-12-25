@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -54,6 +54,12 @@ from oplm.fold.diffusion import (
     mask_unresolved_coords,
 )
 from oplm.fold.esmc import parse_esmc_name
+from oplm.fold.interactions import (
+    interaction_contact_loss,
+    interaction_site_loss,
+    sample_interaction_constraints,
+    validate_interaction_probs,
+)
 from oplm.fold.lm_shim import (
     LanguageModelShim,
     frozen_lm_hidden_states,
@@ -167,6 +173,10 @@ class TrainSettings:
     # Skip trunk gradients and noisy diffusion training; pair with model.set_freeze_trunk(True)
     # so frozen submodules also stay in .eval() (disabling trunk_dropout).
     freeze_trunk: bool = False
+    interaction_none_prob: float = 0.5
+    interaction_single_site_prob: float = 0.2
+    interaction_random_site_prob: float = 0.2
+    interaction_contact_prob: float = 0.1
 
     def __post_init__(self) -> None:
         if self.diffusion_samples < 1 or self.confidence_rollout_steps < 1:
@@ -180,6 +190,12 @@ class TrainSettings:
             raise ValueError("min_distillation_plddt must be in [0, 1]")
         if not isinstance(self.freeze_trunk, bool):
             raise ValueError("freeze_trunk must be a bool")
+        validate_interaction_probs(
+            self.interaction_none_prob,
+            self.interaction_single_site_prob,
+            self.interaction_random_site_prob,
+            self.interaction_contact_prob,
+        )
 
 
 @dataclass
@@ -463,6 +479,40 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             raise ValueError(f"edr_passes must be >= 1; got {edr_passes!r}")
         freeze = self._freeze_trunk or (train is not None and train.freeze_trunk)
         f = features.to(self.device)
+        train_cfg = (train or TrainSettings()) if targets is not None else None
+        t_dev = targets.to(self.device) if targets is not None else None
+        if (
+            self.training
+            and not freeze
+            and t_dev is not None
+            and train_cfg is not None
+            and cfg.interaction_constraints_enabled
+            and f.interactions is None
+        ):
+            sample_mask = (
+                t_dev.resolved
+                & f.atom_mask
+                & (
+                    ~t_dev.is_distillation[:, None]
+                    | (t_dev.plddt >= train_cfg.min_distillation_plddt)
+                )
+            )
+            constraints = sample_interaction_constraints(
+                t_dev.coords,
+                sample_mask,
+                f.asym_id,
+                f.residue_index,
+                f.mol_type,
+                f.atom_to_token,
+                f.token_mask,
+                ref_element=f.ref_element,
+                none_prob=train_cfg.interaction_none_prob,
+                single_site_prob=train_cfg.interaction_single_site_prob,
+                random_site_prob=train_cfg.interaction_random_site_prob,
+                contact_prob=train_cfg.interaction_contact_prob,
+                generator=generator,
+            )
+            f = replace(f, interactions=constraints)
         if cfg.use_lm:
             if self.training and not freeze:
                 f = mask_lm_inputs(f, cfg.lm_input_mask_fraction, cfg.lm_mask_token_id)
@@ -563,12 +613,12 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     distogram_logits: Tensor | None = symmetrized_distogram(self.distogram_head, z)
             else:
                 distogram_logits = None
-        if targets is not None:
-            assert distogram_logits is not None
+        if t_dev is not None:
+            assert distogram_logits is not None and train_cfg is not None
             return self._train_branch(
                 f,
-                targets,
-                train or TrainSettings(),
+                t_dev,
+                train_cfg,
                 emb,
                 z,
                 s_trunk,
@@ -675,7 +725,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         cfg, w = self.config, s.weights
         device = z.device
         B = z.shape[0]
-        t = targets.to(device)
+        t = targets
         freeze = self._freeze_trunk or s.freeze_trunk
         run_conf = (
             cfg.confidence_enabled and w.confidence > 0.0 and self.confidence_head is not None
@@ -724,6 +774,10 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 lddt_term = z.new_zeros(())
                 bond_term = z.new_zeros(())
                 bond_val = 0.0
+                site_term = z.new_zeros(())
+                contact_term = z.new_zeros(())
+                site_val = 0.0
+                contact_val = 0.0
                 sigma_mean = 0.0
             else:
                 # Diffusion: S samples per example, rows b·S + j; one denoiser call per microbatch
@@ -858,6 +912,33 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 else:
                     bond_term = z.new_zeros(())
                     bond_val = 0.0
+                if (
+                    cfg.interaction_constraints_enabled
+                    or w.interaction_site > 0.0
+                    or w.interaction_contact > 0.0
+                ):
+                    site_term = interaction_site_loss(
+                        x_den,
+                        coord_mask,
+                        f.atom_to_token,
+                        f.asym_id,
+                        f.interactions,
+                        ref_element=f.ref_element,
+                    ).mean()
+                    contact_term = interaction_contact_loss(
+                        x_den,
+                        coord_mask,
+                        f.atom_to_token,
+                        f.interactions,
+                        ref_element=f.ref_element,
+                    ).mean()
+                    site_val = site_term.item()
+                    contact_val = contact_term.item()
+                else:
+                    site_term = z.new_zeros(())
+                    contact_term = z.new_zeros(())
+                    site_val = 0.0
+                    contact_val = 0.0
                 diffusion_term = (edm_weight(sigma, cfg.sigma_data) * mse).mean()
                 lddt_term = lddt.mean()
                 sigma_mean = sigma.mean().item()
@@ -978,6 +1059,8 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     + w.smooth_lddt * lddt_term
                     + w.distogram * disto.mean()
                     + w.bond * bond_term
+                    + w.interaction_site * site_term
+                    + w.interaction_contact * contact_term
                     + (w.confidence * confidence if run_conf else 0.0)
                 )
         metrics = {
@@ -990,6 +1073,8 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             "pae": pae_val,
             "resolved": res_val,
             "bond": bond_val,
+            "interaction_site": site_val,
+            "interaction_contact": contact_val,
             "loops": float(loops),
             "sigma_mean": sigma_mean,
         }

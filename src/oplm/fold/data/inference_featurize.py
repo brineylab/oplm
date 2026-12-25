@@ -30,6 +30,7 @@ from oplm.fold.data.vocab import (
     MolType,
     encode_atom_name,
 )
+from oplm.fold.interactions import InteractionConstraints
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -37,10 +38,12 @@ if TYPE_CHECKING:
 __all__ = [
     "BondSpec",
     "ComplexSpec",
+    "ContactSpec",
     "InferenceComplex",
     "LigandSpec",
     "ModificationSpec",
     "PolymerSpec",
+    "SiteSpec",
     "featurize_inference_complex",
     "load_complex_spec",
 ]
@@ -52,11 +55,16 @@ _MOL_TYPE_TO_ENUM: dict[str, MolType] = {
     "dna": MolType.DNA,
     "rna": MolType.RNA,
 }
-_TOP_LEVEL_KEYS = frozenset({"polymers", "ligands", "bonds"})
+_TOP_LEVEL_KEYS = frozenset(
+    {"polymers", "ligands", "bonds", "sites", "contacts", "interaction_constraints"}
+)
 _POLYMER_KEYS = frozenset({"chain_id", "mol_type", "sequence", "copies", "modifications"})
 _MOD_KEYS = frozenset({"position", "ccd"})
 _LIGAND_KEYS = frozenset({"chain_id", "smiles", "ccd", "copies"})
 _BOND_KEYS = frozenset({"chain_a", "res_a", "atom_a", "chain_b", "res_b", "atom_b"})
+_SITE_KEYS = frozenset({"chain", "partner_chain", "residue", "atom"})
+_CONTACT_KEYS = frozenset({"chain_a", "res_a", "chain_b", "res_b", "atom_a", "atom_b"})
+_INTERACTION_KEYS = frozenset({"sites", "contacts"})
 _RDKIT_INSTALL_HINT = "pip install 'oplm[fold-chem]'"
 
 
@@ -180,12 +188,66 @@ class BondSpec:
 
 
 @dataclass(frozen=True)
+class SiteSpec:
+    """Trunk ``SITE`` constraint requiring a residue, ligand copy, or atom to contact a partner."""
+
+    chain: str
+    partner_chain: str
+    residue: int | None = None
+    atom: str | None = None
+
+    def __post_init__(self) -> None:
+        chain = _require_nonempty_str(self.chain, "site chain")
+        partner = _require_nonempty_str(self.partner_chain, "site partner_chain")
+        if chain == partner:
+            raise ValueError(f"site chain and partner_chain must differ, got {chain!r}")
+        if self.residue is not None and (not _is_int(self.residue) or self.residue < 0):
+            raise ValueError(
+                f"site residue must be a non-negative integer or None, got {self.residue!r}"
+            )
+        object.__setattr__(self, "chain", chain)
+        object.__setattr__(self, "partner_chain", partner)
+        if self.atom is not None:
+            object.__setattr__(self, "atom", _require_nonempty_str(self.atom, "site atom").upper())
+
+
+@dataclass(frozen=True)
+class ContactSpec:
+    """Trunk ``CONTACT`` constraint between two tokens (0-based residues; optional atom names)."""
+
+    chain_a: str
+    res_a: int
+    chain_b: str
+    res_b: int
+    atom_a: str | None = None
+    atom_b: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "chain_a", _require_nonempty_str(self.chain_a, "contact chain_a"))
+        object.__setattr__(self, "chain_b", _require_nonempty_str(self.chain_b, "contact chain_b"))
+        if not _is_int(self.res_a) or self.res_a < 0:
+            raise ValueError(f"contact res_a must be a non-negative integer, got {self.res_a!r}")
+        if not _is_int(self.res_b) or self.res_b < 0:
+            raise ValueError(f"contact res_b must be a non-negative integer, got {self.res_b!r}")
+        if self.atom_a is not None:
+            object.__setattr__(
+                self, "atom_a", _require_nonempty_str(self.atom_a, "contact atom_a").upper()
+            )
+        if self.atom_b is not None:
+            object.__setattr__(
+                self, "atom_b", _require_nonempty_str(self.atom_b, "contact atom_b").upper()
+            )
+
+
+@dataclass(frozen=True)
 class ComplexSpec:
     """Complete all-atom inference recipe."""
 
     polymers: tuple[PolymerSpec, ...] = ()
     ligands: tuple[LigandSpec, ...] = ()
     bonds: tuple[BondSpec, ...] = ()
+    sites: tuple[SiteSpec, ...] = ()
+    contacts: tuple[ContactSpec, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.polymers and not self.ligands:
@@ -354,7 +416,71 @@ def load_complex_spec(path: str | Path) -> ComplexSpec:
             )
         )
 
-    spec = ComplexSpec(polymers=tuple(polymers), ligands=tuple(ligands), bonds=tuple(bonds))
+    if "interaction_constraints" in raw and ("sites" in raw or "contacts" in raw):
+        raise ValueError(
+            "specify interaction constraints either via top-level 'sites'/'contacts' or via "
+            "'interaction_constraints', not both"
+        )
+    if "interaction_constraints" in raw:
+        raw_ic = raw["interaction_constraints"]
+        if raw_ic is None:
+            ic_map: Mapping[str, Any] = {}
+        elif isinstance(raw_ic, Mapping):
+            _check_keys(raw_ic, _INTERACTION_KEYS, "interaction_constraints")
+            ic_map = raw_ic
+        else:
+            raise ValueError(
+                f"'interaction_constraints' must be a mapping, got {type(raw_ic).__name__}"
+            )
+        raw_sites = _as_list(ic_map, "sites")
+        raw_contacts = _as_list(ic_map, "contacts")
+    else:
+        raw_sites = _as_list(raw, "sites")
+        raw_contacts = _as_list(raw, "contacts")
+
+    sites: list[SiteSpec] = []
+    for idx, entry in enumerate(raw_sites):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"sites[{idx}] must be a mapping")
+        _check_keys(entry, _SITE_KEYS, f"sites[{idx}]")
+        for req in ("chain", "partner_chain"):
+            if req not in entry:
+                raise ValueError(f"sites[{idx}] missing required key {req!r}")
+        sites.append(
+            SiteSpec(
+                chain=entry["chain"],
+                partner_chain=entry["partner_chain"],
+                residue=entry.get("residue"),
+                atom=entry.get("atom"),
+            )
+        )
+
+    contacts: list[ContactSpec] = []
+    for idx, entry in enumerate(raw_contacts):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"contacts[{idx}] must be a mapping")
+        _check_keys(entry, _CONTACT_KEYS, f"contacts[{idx}]")
+        for req in ("chain_a", "res_a", "chain_b", "res_b"):
+            if req not in entry:
+                raise ValueError(f"contacts[{idx}] missing required key {req!r}")
+        contacts.append(
+            ContactSpec(
+                chain_a=entry["chain_a"],
+                res_a=entry["res_a"],
+                chain_b=entry["chain_b"],
+                res_b=entry["res_b"],
+                atom_a=entry.get("atom_a"),
+                atom_b=entry.get("atom_b"),
+            )
+        )
+
+    spec = ComplexSpec(
+        polymers=tuple(polymers),
+        ligands=tuple(ligands),
+        bonds=tuple(bonds),
+        sites=tuple(sites),
+        contacts=tuple(contacts),
+    )
     _expand_spec_chains(spec)
     return spec
 
@@ -698,6 +824,8 @@ def featurize_inference_complex(
     explicit_bonds: list[tuple[int, int]] = []
     explicit_bond_seen: set[tuple[int, int]] = set()
     atom_lookup: dict[tuple[str, int, str], tuple[int, int]] = {}
+    residue_tokens: dict[tuple[str, int], list[int]] = {}
+    chain_to_asym: dict[str, int] = {}
     chain_residues: dict[str, set[int]] = {}
 
     def record_token_bond(tok_a: int, tok_b: int) -> None:
@@ -758,6 +886,7 @@ def featurize_inference_complex(
             atom_chain_idx.append(asym)
             atom_is_hetatm.append(True)
             atom_lookup[(chain_id, res_idx, name)] = (atom_idx, tok_idx)
+        residue_tokens.setdefault((chain_id, res_idx), []).extend(tok_indices)
         for u, v in conf.bonds:
             record_token_bond(tok_indices[u], tok_indices[v])
 
@@ -765,6 +894,7 @@ def featurize_inference_complex(
     for asym, entry in enumerate(expanded):
         cid = entry.chain_id
         chain_ids.append(cid)
+        chain_to_asym[cid] = asym
         chain_residues[cid] = set()
         if isinstance(entry.spec, PolymerSpec):
             poly = entry.spec
@@ -829,6 +959,7 @@ def featurize_inference_complex(
                     tok_rep_atom.append(offset + tmpl.representative_atom)
                     tok_lm_row.append(lm_row_idx)
                     tok_lm_pos.append(lm_pos_val)
+                    residue_tokens.setdefault((cid, res_idx), []).append(tok_idx)
                     for name, elem, charge, pos in zip(
                         tmpl.atoms, tmpl.elements, tmpl.charges, tmpl.positions, strict=True
                     ):
@@ -897,6 +1028,99 @@ def featurize_inference_complex(
         )
         record_explicit_bond(pair_a, pair_b)
 
+    interactions: InteractionConstraints | None = None
+    if spec.sites or spec.contacts:
+        site_src: list[int] = []
+        site_partner: list[int] = []
+        site_group: list[int] = []
+        for gid, site in enumerate(spec.sites):
+            if site.chain not in chain_to_asym:
+                raise ValueError(f"site references unknown chain {site.chain!r}")
+            if site.partner_chain not in chain_to_asym:
+                raise ValueError(f"site references unknown partner_chain {site.partner_chain!r}")
+            partner_asym = chain_to_asym[site.partner_chain]
+            res_set = chain_residues[site.chain]
+            if site.residue is None:
+                if site.atom is not None:
+                    if len(res_set) != 1:
+                        raise ValueError(
+                            f"site on multi-residue chain {site.chain!r} with atom "
+                            f"{site.atom!r} must specify residue"
+                        )
+                    res_idx = next(iter(res_set))
+                    hit = atom_lookup.get((site.chain, res_idx, site.atom))
+                    if hit is None:
+                        raise ValueError(
+                            f"site references unknown atom {site.atom!r} at residue {res_idx} "
+                            f"on chain {site.chain!r}"
+                        )
+                    toks = [hit[1]]
+                else:
+                    toks = [
+                        tok_i
+                        for res_idx in sorted(res_set)
+                        for tok_i in residue_tokens[(site.chain, res_idx)]
+                    ]
+            else:
+                if site.residue not in res_set:
+                    raise ValueError(
+                        f"site references unknown residue {site.residue} on chain {site.chain!r}"
+                    )
+                if site.atom is not None:
+                    hit = atom_lookup.get((site.chain, site.residue, site.atom))
+                    if hit is None:
+                        raise ValueError(
+                            f"site references unknown atom {site.atom!r} at residue "
+                            f"{site.residue} on chain {site.chain!r}"
+                        )
+                    toks = [hit[1]]
+                else:
+                    toks = list(residue_tokens[(site.chain, site.residue)])
+            for tok_i in toks:
+                site_src.append(tok_i)
+                site_partner.append(partner_asym)
+                site_group.append(gid)
+
+        contact_a: list[int] = []
+        contact_b: list[int] = []
+
+        def resolve_contact_tok(chain_id: str, res_idx: int, atom_name: str | None) -> int:
+            if chain_id not in chain_to_asym:
+                raise ValueError(f"contact references unknown chain {chain_id!r}")
+            if res_idx not in chain_residues[chain_id]:
+                raise ValueError(
+                    f"contact references unknown residue {res_idx} on chain {chain_id!r}"
+                )
+            if atom_name is not None:
+                hit = atom_lookup.get((chain_id, res_idx, atom_name))
+                if hit is None:
+                    raise ValueError(
+                        f"contact references unknown atom {atom_name!r} at residue {res_idx} "
+                        f"on chain {chain_id!r}"
+                    )
+                return hit[1]
+            toks = residue_tokens[(chain_id, res_idx)]
+            if len(toks) != 1:
+                raise ValueError(
+                    f"contact at residue {res_idx} on chain {chain_id!r} spans {len(toks)} "
+                    "atom tokens; specify an atom name"
+                )
+            return toks[0]
+
+        for contact in spec.contacts:
+            contact_a.append(resolve_contact_tok(contact.chain_a, contact.res_a, contact.atom_a))
+            contact_b.append(resolve_contact_tok(contact.chain_b, contact.res_b, contact.atom_b))
+
+        interactions = InteractionConstraints(
+            site_src_tokens=torch.tensor([site_src], dtype=torch.long),
+            site_partner_asym=torch.tensor([site_partner], dtype=torch.long),
+            site_mask=torch.ones((1, len(site_src)), dtype=torch.bool),
+            site_group_id=torch.tensor([site_group], dtype=torch.long),
+            contact_tok_a=torch.tensor([contact_a], dtype=torch.long),
+            contact_tok_b=torch.tensor([contact_b], dtype=torch.long),
+            contact_mask=torch.ones((1, len(contact_a)), dtype=torch.bool),
+        )
+
     n_tokens = len(tok_residue)
     L = n_tokens if pad_tokens_to is None else pad_tokens_to
     if n_tokens > L:
@@ -961,6 +1185,7 @@ def featurize_inference_complex(
         token_bonds_dst=tb_dst,
         token_bonds_mask=tb_mask,
         chain_ids=list(chain_ids),
+        interactions=interactions,
     )
 
     return InferenceComplex(

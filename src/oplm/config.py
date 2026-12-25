@@ -660,6 +660,12 @@ class FoldRunConfig:
     loss_confidence: float = 1e-4
     loss_pae: float = 1.0
     loss_bond: float = 0.0
+    loss_interaction_site: float = 0.0
+    loss_interaction_contact: float = 0.0
+    interaction_none_prob: float = 0.5
+    interaction_single_site_prob: float = 0.2
+    interaction_random_site_prob: float = 0.2
+    interaction_contact_prob: float = 0.1
     interface_mse_weight: float = 0.0
     protein_mse_weight: float = 1.0
     dna_mse_weight: float = 5.0
@@ -716,6 +722,8 @@ class FoldRunConfig:
             "loss_confidence",
             "loss_pae",
             "loss_bond",
+            "loss_interaction_site",
+            "loss_interaction_contact",
             "interface_mse_weight",
             "protein_mse_weight",
             "dna_mse_weight",
@@ -740,6 +748,21 @@ class FoldRunConfig:
             raise ValueError(
                 "fold.freeze_trunk=true requires fold.loss_confidence > 0 "
                 f"(got {self.loss_confidence})"
+            )
+        interaction_sum = 0.0
+        for name in (
+            "interaction_none_prob",
+            "interaction_single_site_prob",
+            "interaction_random_site_prob",
+            "interaction_contact_prob",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                raise ValueError(f"fold.{name} must be finite and in [0, 1], got {value!r}")
+            interaction_sum += float(value)
+        if abs(interaction_sum - 1.0) > 1e-5:
+            raise ValueError(
+                f"fold interaction mode probabilities must sum to 1.0 (got {interaction_sum:.6g})"
             )
 
 
