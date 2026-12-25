@@ -433,7 +433,8 @@ Shared keys on every entry:
 
 - `path` — file or directory consumed by the task.
 - `type` — one of `sequence`, `structure`, `antibody_cdr3`, `proteingym`,
-  `proteingym_clinical`, `proteingym_indels`, `evo_bridge`, `tape`, `proteinglue`, `everest`.
+  `proteingym_clinical`, `proteingym_indels`, `evo_bridge`, `fold_monomer`,
+  `fold_complex`, `tape`, `proteinglue`, `everest`.
 - `every` — optional per-dataset cadence: exactly one of `{steps: N}` /
   `{tokens: N}`, plus optional `at_start` (default `false`) and `at_end`
   (default `true`). Datasets that omit `every` inherit `train.eval_every`.
@@ -540,6 +541,29 @@ diagnostics. Requires `model.evo_enabled=true`.
 | `tree_max_families` | `int` | `16` | Maximum held-out families sampled from `trees_dir` (`≥ 1`). |
 | `tree_max_leaves` | `int` | `32` | Maximum leaves retained per family tree (deterministically pruned while preserving branch lengths; `≥ 2`). |
 
+### fold_monomer and fold_complex
+
+Structure-head evaluation on pre-tokenized `STRUCTURE_SCHEMA` v2 Parquet files or
+shard directories (run on `OplmForFolding` models during fold training or offline via
+`oplm fold eval --mode monomer|complex`). Metric definitions live in
+[FOLD.md, *Held-out evaluation*](FOLD.md#held-out-evaluation).
+
+`fold_monomer` options: `max_targets`, `max_length`, `num_loops`, `num_steps`,
+`num_samples` (`1`), and `seed` (`0`).
+
+`fold_complex` options:
+
+| Key | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `max_tokens` | `int \| null` | `null` | Skip complexes with more than `max_tokens` tokens (`≥ 1` when set). |
+| `limit` | `int \| null` | `null` | Score only the first `limit` eligible complexes (`≥ 1` when set). |
+| `num_samples` | `int` | `1` | Diffusion samples per complex (scores Top-1 and Oracle). |
+| `num_loops` | `int \| null` | `null` | Recurrence iterations (`null`: checkpoint default). |
+| `num_steps` | `int \| null` | `null` | Sampler steps (`null`: checkpoint default). |
+| `seed` | `int` | `0` | Deterministic sampling seed. |
+| `pad_to_multiple` | `int \| null` | `null` | Token padding multiple (`null`: `128` on CUDA, none on CPU). |
+| `compute_dockq` | `bool` | `true` | Score polymer interfaces with lazy-imported `DockQ` (`oplm[fold-eval]`) when installed. |
+
 ### tape, proteinglue, everest
 
 Registered but currently documented stubs; they consume no task-specific keys
@@ -596,7 +620,7 @@ top-level `model.*` block (the MLM architecture) is not used.
 | `fold.lm` | `str \| null` | `esmc:esmc_600m` | The frozen language model: `esmc:<name>` (`esmc_300m`, `esmc_600m`, `esmc_6b`; needs `oplm[esmc]` on Python `≥ 3.12`; the `biohub/ESMC-*` weights are public, MIT-licensed and ungated), an OPLM checkpoint path, a Hub id, or `null` to omit the LM stack completely (`use_lm=false`). Must be non-empty when set. |
 | `fold.lm_revision` | `str \| null` | `null` | Hub revision of the LM weights; recorded in the saved head's config. |
 | `fold.lm_max_chain_length` | `int` | `1024` | Max protein chain length passed to the LM; longer chains are sliced to a centered window of this length with `token_lm_pos` remapped; `≥ 1`. |
-| `fold.model` | `dict` | `{}` | `FoldConfig` overrides (`pair_width`, `trimul_hidden_width`, `trunk_block_type`, `recurrence_type`, `edr_enabled`, `confidence_enabled`, ...). Keys are validated against `FoldConfig.__init__` at `load_config()` time and again in `build_fold_config()` (`oplm.fold.training`): unknown keys raise, the LM identity fields (`lm_name_or_path`, `lm_revision`, `lm_max_chain_length`) may not be set here, and `use_lm` may not conflict with `fold.lm`. `lm_hidden_size` and `lm_num_hidden_states` are inferred from the loaded LM when attached. |
+| `fold.model` | `dict` | `{}` | `FoldConfig` overrides (`pair_width`, `trimul_hidden_width`, `trunk_block_type`, `recurrence_type`, `edr_enabled`, `interaction_constraints_enabled`, `pair_ffn_type`, `moe_*`, `confidence_enabled`, ...; see [FOLD.md, *Model and prediction*](FOLD.md#model-and-prediction)). Keys are validated against `FoldConfig.__init__` at `load_config()` time and again in `build_fold_config()` (`oplm.fold.training`): unknown keys raise, the LM identity fields (`lm_name_or_path`, `lm_revision`, `lm_max_chain_length`) may not be set here, and `use_lm` may not conflict with `fold.lm`. `lm_hidden_size` and `lm_num_hidden_states` are inferred from the loaded LM when attached. |
 | `fold.crop_size` | `int` | `384` | Tokens per crop; `≥ 1` (token-axis padding for FlexAttention is handled by `fold.pad_tokens_to_multiple`). |
 | `fold.contiguous_prob` | `float` | `0.2` | Non-negative weight for AF3 SI §2.7 contiguous multi-chain crops; in `[0, 1]`. Normalized with `spatial_prob` and `interface_prob` (sum must be `> 0`). |
 | `fold.spatial_prob` | `float` | `0.4` | Non-negative weight for complex spatial crops around a random resolved token; in `[0, 1]`. Normalized with `contiguous_prob` and `interface_prob` (sum must be `> 0`). |
@@ -613,6 +637,12 @@ top-level `model.*` block (the MLM architecture) is not used.
 | `fold.loss_confidence` | `float` | `1e-4` | Weight of the confidence composite (pLDDT + PDE + resolved + `loss_pae` × PAE); `0.0` skips the no-grad rollout and confidence head forward during training; `≥ 0`. |
 | `fold.loss_pae` | `float` | `1.0` | Weight of the PAE sub-term inside the confidence composite; `≥ 0`. |
 | `fold.loss_bond` | `float` | `0.0` | Weight of the sparse $O(E_{\text{atom}})$ covalent bond-length MSE over resolved `atom_bonds_{src,dst}` edges; finite and `≥ 0`. |
+| `fold.loss_interaction_site` | `float` | `0.0` | Weight of the fp32 trunk `SITE` hinge loss (`mean_g relu(d_min(g) - 4.5) / 4.5`); finite and `≥ 0`. |
+| `fold.loss_interaction_contact` | `float` | `0.0` | Weight of the fp32 trunk `CONTACT` hinge loss (`mean_(a,b) relu(d_min(a, b) - 4.5)`); finite and `≥ 0`. |
+| `fold.interaction_none_prob` | `float` | `0.5` | Probability of sampling no trunk interaction constraints; finite, in `[0, 1]`. The four `fold.interaction_*_prob` fields must sum to `1.0`. |
+| `fold.interaction_single_site_prob` | `float` | `0.2` | Probability of sampling `SITE` constraints from one contacting chain pair; finite, in `[0, 1]`. |
+| `fold.interaction_random_site_prob` | `float` | `0.2` | Probability of sampling `SITE` constraints across contacting chain pairs; finite, in `[0, 1]`. |
+| `fold.interaction_contact_prob` | `float` | `0.1` | Probability of sampling explicit inter-chain `CONTACT` token pairs; finite, in `[0, 1]`. |
 | `fold.interface_mse_weight` | `float` | `0.0` | Weight on the optional inter-chain `< 10 Å` interface diffusion MSE added under the same global alignment and EDM weight; finite and `≥ 0`. |
 | `fold.protein_mse_weight` | `float` | `1.0` | Per-atom diffusion MSE and rigid-alignment weight for `MolType.PROTEIN` atoms; finite and `≥ 0`. |
 | `fold.dna_mse_weight` | `float` | `5.0` | Per-atom diffusion MSE and rigid-alignment weight for `MolType.DNA` atoms; finite and `≥ 0`. |

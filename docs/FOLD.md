@@ -16,32 +16,38 @@ src/oplm/fold/
 ├── lm_shim.py              # per-layer norm + proj, configurable layer mix, all-atom protein masking
 ├── esmc.py                 # temporary frozen ESM-C stand-in (FrozenEsmC, load_esmc; extra oplm[esmc])
 ├── pair.py                 # block-local pair features (relative positions, outer ops, sparse token_bonds)
-├── ffn.py                  # norm, FFN (SwiGLU/GeGLU/relu2), Transition, dropout, map_rows factories
+├── ffn.py                  # norm, FFN (SwiGLU/GeGLU/relu2/moe), Transition, dropout, map_rows factories
+├── moe.py                  # GeometricMoE (F.grouped_mm BF16 / eager fallback), modality routing, bias sync
 ├── trimul.py               # asymmetric triangle multiplication + cuEquivariance dispatch
 ├── triattn.py              # starting/ending triangle attention + cuEquivariance dispatch
 ├── trunk.py                # PairOnlyBlock, PairformerBlock, PairStack, contractive/residual/none recurrence
+├── interactions.py         # trunk SITE/CONTACT constraint rows, zero-init embedder, sampler, hinge losses
+├── clash.py                # periodic-table symbols (1..118), tiled vdW has_clash, complex_iplddt
 ├── atoms.py                # decoupled atom encoder/decoder, 3D RoPE, inputs embedder
 ├── attention.py            # pair-biased / sliding-window attention: FlexAttention + dense oracle
 ├── diffusion.py            # DiT, EDR recycling wrapper, EDM schedule, Karras sampler
-├── confidence.py           # pair-only/pairformer confidence + distogram heads, pTM/ipTM
+├── confidence.py           # pair-only/pairformer confidence + distogram heads, pTM/ipTM, clash/ipLDDT
 ├── permutation.py          # HomomerChainRef/Reference, Kuhn-Munkres assignment, chain-permutation alignment
 ├── losses.py               # modality-weighted MSE, smooth lDDT, bond, distogram & confidence losses (fp32)
 ├── training.py             # FoldTask, build_fold_config, additive load_initial_head, require_fold
-├── predict.py              # fold(), mmCIF writer, expandable-segments helper
+├── predict.py              # fold(), fold_complex(), rank_samples(), mmCIF writer, expandable-segments helper
 ├── cli.py                  # oplm fold predict | eval | compare
 ├── data/
 │   ├── vocab.py            # 33-class all-atom token vocabulary, MolType, atom-name encoding
+│   ├── reference_conformers.json  # 31 canonical codes: 20 AA + UNK, 4 RNA + UNK_RNA, 4 DNA + UNK_DNA
 │   ├── ccd.py              # packaged reference conformer templates + vocab re-exports
 │   ├── complex.py          # STRUCTURE_SCHEMA v2 (32-col Parquet), ChainInfo, MolecularComplex
 │   ├── crop.py             # multi-chain atom-budgeted crop_complex + single-chain crop_chain helpers
 │   ├── featurize.py        # ChainSpec (predict) or vectorized MolecularComplex -> FoldFeatures (+ FoldTargets)
+│   ├── inference_featurize.py  # ComplexSpec JSON/YAML loader, CCD/SMILES conformer resolution, covalent bonds
 │   ├── collate.py          # FoldBatch with token padding multiple & coarse atom bucketing
 │   └── dataset.py          # zero-scan footer-only StructureDataset on Parquet shards
 └── eval/
     ├── metrics.py          # TM-score and lDDT with explicit correspondence and masking
     ├── targets.py          # row-group streaming monomer target loader from STRUCTURE_SCHEMA v2
     ├── monomer.py          # fold and score one chain; score tables, summaries, comparison
-    └── tasks.py            # fold_monomer eval task (in-training scoring; EMA when enabled)
+    ├── complex_eval.py     # streaming v2 complex loader, BiSyRMSD, lDDT-PLI, lazy DockQ, Top-1 & Oracle
+    └── tasks.py            # fold_monomer and fold_complex eval tasks (in-training scoring; EMA when enabled)
 tests/fold/                 # mirrors src/oplm/fold/; tests/fixtures/fold/structures.parquet
 tests/fold/oracles/         # frozen Boltz-2 loss functions the losses are checked against
 ```
@@ -136,7 +142,48 @@ inputs_token_width + num_res_types`, `417` by default), and `inference_chunk_siz
     conditions on `concat[s_trunk, s_inputs]`.
   - *Norms, dropout, and FFNs:* `norm_type` (`"layernorm"` or `"rmsnorm"`, fp32 internals),
     `dropout_mode` (`"row_shared"`, `"line"`, or `"none"`), and `pair_ffn_type`, `single_ffn_type`,
-    `diffusion_ffn_type` (`"swiglu"`, `"geglu"`, or `"relu2"`).
+    `diffusion_ffn_type` (`"swiglu"`, `"geglu"`, `"relu2"`, or `"moe"`).
+  - *Geometric MoE (`moe.py`).* Selecting `"moe"` for `pair_ffn_type`, `single_ffn_type`, or
+    `diffusion_ffn_type` replaces the corresponding dense FFN with `GeometricMoE` (shared + top-`k`
+    routed SwiGLU experts with aux-loss-free global and per-group load balancing). `FoldConfig`
+    knobs: `moe_num_shared` (`1`), `moe_num_routed` (`8`), `moe_top_k` (`2`),
+    `moe_expert_hidden_size` (`null`, defaulting to `max(1, ffn_hidden // (num_shared + top_k))`),
+    `moe_diversity_floor` (`4.0`), `moe_bias_lr_global` (`1e-3`), `moe_bias_lr_group` (`1e-4`),
+    `moe_bias_leak` (`0.99`), and `moe_bias_clip` (`0.05`). Scope is strictly restricted:
+    `lm_encoder`, `coda_blocks`, `DiffusionConditioning`, `AtomBlock.mlp`, and `ConfidenceHead`
+    always remain dense (`force_dense_ffn=True` or SwiGLU fallback). On CUDA when `width % 8 == 0`
+    and `expert_hidden % 8 == 0`, routed tokens dispatch through BF16 `F.grouped_mm`; otherwise
+    they use an eager loop (passing empty `(0, D)` slices through unused experts so DDP sees every
+    gradient). Routing computes fp32 sigmoid affinities plus detached persistent buffers
+    `bias_global` and `bias_group`, while gating weights use the unbiased affinities only.
+    Per-group diversity floors track effective expert count (`exp(H)`) across 4 1D modality groups
+    (`modality_1d_groups`: protein, DNA, RNA, ligand) for `single_transition` /
+    `DiffusionTransformer` and 14 block-local 2D modality groups (`modality_2d_groups`: 4
+    intra-chain plus 10 unordered inter-chain modality pairs) for `pair_transition`.
+    `moe_checkpoint_context()` suppresses routing-count accumulation during non-reentrant
+    activation-checkpoint replay so each token is counted once per micro-batch.
+    `router` is tagged `_is_output_head = True` so Muon keeps it on AdamW while expert 2D weights
+    use Muon. `FoldTask.after_optimizer_step` calls `sync_and_update_biases` to all-reduce pending
+    routing counts across DDP ranks and update `bias_global`/`bias_group`; both buffers are listed
+    in `_ema_average_buffers`, so EMA averages them right after `after_optimizer_step` and
+    preserves those averages across `sync_ema_buffers`.
+  - *Trunk `SITE` / `CONTACT` interaction constraints (`interactions.py`).* Setting
+    `interaction_constraints_enabled = true` (`false` by default) adds
+    `InputsEmbedder.interaction_embedder` with two zero-initialized, bias-free projections
+    (`site_proj`: `2 -> pair_width`, `contact_proj`: `1 -> pair_width`, tagged `_init_zero = True`)
+    over 3 block-local binary float32 channels computed strictly on `row_slice`:
+    `[SITE_forward, SITE_transpose, CONTACT_symmetric]`. Both projections run unconditionally on
+    every forward pass (even when all channels are zero) so DDP `find_unused_parameters=False`
+    stays safe on `mode="none"` batches. During training, `sample_interaction_constraints` draws
+    mutually exclusive obligations from resolved ground-truth heavy atoms (`cutoff = 4.5 Å`,
+    `max_sites = 32`, `max_contacts = 16`, row-tiled `tile = 1024`, honoring
+    `fold.min_distillation_plddt`) across 4 modes controlled by `fold.interaction_none_prob`
+    (`0.5`), `fold.interaction_single_site_prob` (`0.2`), `fold.interaction_random_site_prob`
+    (`0.2`), and `fold.interaction_contact_prob` (`0.1`; the four must sum to `1.0`). Two fp32 hinge
+    losses (`cutoff = 4.5 Å`, zero-hooked to `pred` on empty obligations) supervise satisfaction:
+    `L_SITE = mean_g relu(d_min(g) - cutoff) / cutoff` (`fold.loss_interaction_site`, default
+    `0.0`) and `L_CONTACT = mean_(a,b) relu(d_min(a, b) - cutoff)` (`fold.loss_interaction_contact`,
+    default `0.0`).
   - *Recurrence:* `make_recurrence` selects `recurrence_type`: `"contractive"` (default, learned
     per-channel decay and input matrix with `coda_blocks`), `"residual"` (zero-initialized
     `z_recycle_proj(norm(z_prev))`), or `"none"` (single pass). Under `"pairformer"`, the single
@@ -174,21 +221,50 @@ inputs_token_width + num_res_types`, `417` by default), and `inference_chunk_siz
   `oplm[esmc]`, Python ≥ 3.12) wraps `biohub/ESMC-*` as `FrozenEsmC` so pilot training runs can
   exercise the fold head before a production OPLM checkpoint is ready. Once an OPLM base checkpoint
   replaces ESM-C, `esmc.py` and the `esmc` extra can be removed.
-- **Prediction & mmCIF output.** `featurize()` builds protein `FoldFeatures` from `ChainSpec`
-  sequences (one LM row per chain with BOS/EOS; atoms padded to 32; tokens padded to 128 on CUDA).
-  `fold()` runs eval-mode inference with deterministic `torch.Generator` seeding and
-  `return_pair_logits=False` (skipping `distogram_logits`, dropping final `pair` after the
-  confidence input embedder, and releasing `pae_logits`/`pde_logits` as soon as `pae`, `pde`,
-  `ptm`, `iptm`, and `pair_chains_iptm` are computed), ranks samples by ipTM (complex) or pTM
-  (monomer), and returns a `FoldResult`; `write_mmcif()` writes gemmi mmCIF. Coordinates, the
-  sampler, and confidence math disable outer autocast locally (fp32), while the trunk and
-  confidence pair stack run under bf16 autocast on CUDA.
+- **All-atom prediction, confidence, and mmCIF output (`predict.py`, `clash.py`,
+  `data/inference_featurize.py`).**
+  - *Protein chains:* `featurize()` builds protein `FoldFeatures` from `ChainSpec` sequences (one
+    LM row per chain with BOS/EOS; atoms padded to 32; tokens padded to 128 on CUDA).
+  - *All-atom complexes (`fold_complex`, `--input`):* `load_complex_spec()` loads `.json`, `.yaml`,
+    or `.yml` recipes describing:
+    - `polymers`: `{chain_id, mol_type: protein|dna|rna, sequence, copies=1, modifications=[{position, ccd}]}`
+    - `ligands`: `{chain_id, ccd | smiles, copies=1}` (exactly one of `ccd` or `smiles`)
+    - `bonds`: explicit covalent links `{chain_a, res_a, atom_a, chain_b, res_b, atom_b}` (0-based
+      residue indices; `0` for ligands)
+    - optional `sites` (`{chain, partner_chain, residue?, atom?}`) and `contacts`
+      (`{chain_a, res_a, chain_b, res_b, atom_a?, atom_b?}`), placed either at top level or inside
+      `interaction_constraints: {sites, contacts}` (not both); supplying them requires
+      `interaction_constraints_enabled = true` on the loaded checkpoint.
+    Standard protein, DNA, and RNA residues resolve from the packaged
+    `data/reference_conformers.json` (31 canonical codes: 20 AA + `UNK`, 4 RNA + `UNK_RNA`, 4 DNA +
+    `UNK_DNA`). Non-standard CCD codes resolve from `--ccd <path>` (a local `.cif`/`.cif.gz` file
+    or directory via `gemmi`). Optional extra `oplm[fold-chem]` (`rdkit`) is lazy-imported only for
+    SMILES ligands or CCD entries lacking coordinates; standard AA+RNA+DNA complexes and
+    `gemmi`-readable CCDs with coordinates need zero extra chemistry dependencies.
+  - *Confidence and clash-penalized ranking (`clash.py`, `confidence.py`):* `ConfidenceOutput`
+    reports `complex_iplddt` (mean `plddt_per_atom` over inter-chain interface atoms `< 10 Å`,
+    reusing `interface_atom_mask`) and `has_clash` from pure-PyTorch upper-triangle tiled
+    `compute_has_clash` (`tile = 1024`, fp32, `no_grad`). Heavy atoms (`ref_element > 1`) across
+    distinct chains clash when `d < max(r_vdw_i + r_vdw_j - 1.5, 0)` (Bondi/Mantina/Alvarez vdW
+    radii) or `d < 1.03 Å` for S–S (`atomic_number == 16`) pairs, excluding undirected explicit
+    bonds in `atom_bonds_*` or `token_bonds_*`. `rank_samples()` ranks multi-chain predictions by
+    `0.8 * iptm + 0.2 * ptm - 100 * has_clash` and monomers by `ptm - 100 * has_clash`.
+  - *Execution and mmCIF writing:* `fold()` and `fold_complex()` run eval-mode inference with
+    deterministic `torch.Generator` seeding and `return_pair_logits=False` (skipping
+    `distogram_logits`, dropping final `pair` after the confidence input embedder, and releasing
+    `pae_logits`/`pde_logits` as soon as `pae`, `pde`, `ptm`, `iptm`, and `pair_chains_iptm` are
+    computed), returning a `FoldResult`. Coordinates, the sampler, and confidence math disable
+    outer autocast locally (fp32), while the trunk and confidence pair stack run under bf16
+    autocast on CUDA. `write_mmcif()` writes gemmi mmCIF with full periodic-table IUPAC element
+    symbols (`1..118`, `"X"` if unknown), `ATOM`/`HETATM` records, B-factor `pLDDT × 100`, and
+    explicit covalent bonds in `_struct_conn` (`Covale`).
 - **Historical parity evidence.** The initial inference port was verified against upstream
   `biohub/ESMFold2-Fast` across 5 protein/complex fixtures; those archived logs live at pinned
   commit [`a86b2b3`](https://github.com/brineylab/oplm/blob/a86b2b3/docs/fold/m1/parity-rerun.log).
 
 ```bash
 oplm fold predict A:MVLSPADKTNVKAAWGKVGA --model <checkpoint-dir> --out pred.cif
+oplm fold predict --input complex.yaml --ccd /path/to/ccd --samples 5 --model <checkpoint-dir> --out complex.cif
 ```
 
 ## Training data
@@ -360,6 +436,8 @@ empty masks):
 | Diffusion MSE | Reference aligned onto detached prediction, modality-weighted `Σ w ‖Δ‖² / (3 Σ w)` (`modality_atom_weights`: `fold.protein_mse_weight` `1.0`, `fold.dna_mse_weight` `5.0`, `fold.rna_mse_weight` `5.0`, `fold.ligand_mse_weight` `10.0`) × EDM weight `(σ² + σ_d²) / (σ σ_d)²` (`σ_d = 16`), plus optional `fold.interface_mse_weight` (`0.0`) × inter-chain `< 10 Å` interface MSE under the same global alignment (`interface_atom_mask`, row-tiled `no_grad`; zero on monomers or separated crops) | `fold.loss_diffusion_mse` (`4.0`) |
 | Smooth lDDT | Pairs `< 30 Å` for DNA/RNA row atoms and `< 15 Å` otherwise (discovered in `no_grad` row tiles into a sparse 1-D neighbor list), both atoms resolved, `i ≠ j`; `1 − mean ¼ Σ_t sigmoid(t − \|Δd\|)` for `t ∈ {0.5, 1, 2, 4}` Å | `fold.loss_smooth_lddt` (`1.0`) |
 | Bond | Sparse $O(E_{\text{atom}})$ MSE between predicted and reference covalent bond lengths over resolved `atom_bonds_{src,dst}` edges | `fold.loss_bond` (`0.0`) |
+| Interaction `SITE` | Normalized hinge `mean_g relu(d_min(g) - 4.5) / 4.5` over sampled or specified `SITE` obligations (fp32, zero-hooked when empty) | `fold.loss_interaction_site` (`0.0`) |
+| Interaction `CONTACT` | Hinge `mean_(a,b) relu(d_min(a, b) - 4.5)` over sampled or specified `CONTACT` token pairs (fp32, zero-hooked when empty) | `fold.loss_interaction_contact` (`0.0`) |
 | Distogram | Representative-atom distances (`CB`/`CA` protein, `C4`/`C2` NA, self for atom-token) in 64 bins over 2–22 Å (`distogram_{min,max}_dist`), masked mean cross-entropy | `fold.loss_distogram` (`0.03`) |
 | Confidence | Compacted pLDDT (50 bins, token-contracted readout, against `center_atom_idx` with 30 Å DNA/RNA and 15 Å protein/ligand cutoffs) + PDE (64 bins, 0–32 Å, representative atoms) + resolved (class 0 = resolved) + `fold.loss_pae` × PAE (64 bins, 0–32 Å, `center_atom_idx` target columns in `token_frame_atoms` frames masked by `frame_valid` so single-atom ion rows are excluded) | `fold.loss_confidence` (`1e-4`) |
 
@@ -387,11 +465,14 @@ embedders (`LanguageModelShim`, `InputsEmbedder`, `DiffusionConditioning`,
 `ConfidenceInputEmbedder`), and diffusion/atom stacks (`DiffusionTransformer`, `AtomEncoder`,
 `AtomDecoder`), and loads a saved `hf/` or `hf_ema/` head when `train.init_from` is set.
 `load_initial_head` permits stage-mutable training/runtime hyperparameters (dropout, chunk sizes,
-loop/EDR schedules, sampler settings) and additive Stage-2 activations (`edr_enabled: False -> True`,
-allowing missing `structure_head.edr_norm.*`/`structure_head.edr_proj.*`, and
-`confidence_enabled: False -> True`, allowing missing `confidence_head.*` and confidence-only config
-overrides) while still rejecting incompatible architecture changes, unexpected keys, and shape
-mismatches.
+loop/EDR schedules, sampler settings, and MoE bias hyperparameters: `moe_diversity_floor`,
+`moe_bias_lr_global`, `moe_bias_lr_group`, `moe_bias_leak`, `moe_bias_clip`) and additive
+activations (`edr_enabled: False -> True`, allowing missing
+`structure_head.edr_norm.*`/`structure_head.edr_proj.*`;
+`interaction_constraints_enabled: False -> True`, allowing missing
+`input_embedder.interaction_embedder.*`; and `confidence_enabled: False -> True`, allowing missing
+`confidence_head.*` and confidence-only config overrides) while still rejecting incompatible
+architecture changes, unexpected keys, and shape mismatches.
 
 `load_config` automatically layers packaged [`src/oplm/configs/fold/base.yaml`](../src/oplm/configs/fold/base.yaml)
 between `configs/train/base.yaml` and user YAML/CLI overrides whenever `fold:` is non-null (setting
@@ -402,21 +483,26 @@ Under `train.optimizer=muon`, `partition_optimizer_params` routes parameters by 
 attribute tags: 1D/scalar parameters, `nn.Embedding`, identity-initialized recurrence weights
 (`_init_identity` / `input_matrix_continuous`), adaptive norms (`_is_adaln`), sigmoid gates
 (`_is_sigmoid_gate`, including `TriangleMultiplication.proj_in_gate`/`proj_gate`), and tagged output
-heads (`_is_output_head`) stay on AdamW; remaining 2D hidden weights use Muon, with
-`train.muon_per_head=true` orthogonalizing fold `q_proj.weight`/`k_proj.weight` per head using the
-enclosing attention module's `heads` attribute.
-`train.ema_decay` maintains an EMA of trainable head weights saved as `ema.pt`, exported as
+heads (`_is_output_head`, including `GeometricMoE.router`) stay on AdamW; remaining 2D hidden
+weights (including MoE experts) use Muon, with `train.muon_per_head=true` orthogonalizing fold
+`q_proj.weight`/`k_proj.weight` per head using the enclosing attention module's `heads` attribute.
+`FoldTask.after_optimizer_step` synchronizes and updates MoE router bias buffers across DDP ranks
+after each optimizer step.
+`train.ema_decay` maintains an EMA of trainable head weights (plus buffers declared in
+`_ema_average_buffers`, such as MoE `bias_global`/`bias_group`) saved as `ema.pt`, exported as
 `hf_ema/` without duplicating the frozen LM (`training.md`, *Fault tolerance*), and evaluated
 in-loop once `n_averaged > 0` (`evaluation.md`, *Scheduling during training*). `flops_per_token`
 is `None` because fold compute varies with crop, loop count, and sample count.
 
-**Pair-width choice.** The milestone-2 pipeline proof compared pair widths 128 and 256 at matched
+**Pair-width choice.** The pipeline proof compared pair widths 128 and 256 at matched
 steps and compute on CAMEO and CASP14 (pinned evidence at
 [`docs/fold/m2/README.md`](https://github.com/brineylab/oplm/blob/a86b2b3/docs/fold/m2/README.md)):
 at step 20,000, width 256 beat width 128 by `+0.016` pooled TM-score (`95% CI [0.013, 0.020]`),
 selecting **width 256** (`configs/fold/proof-w256.yaml`).
 
-## Held-out monomer evaluation
+## Held-out evaluation
+
+### Monomer evaluation (`fold_monomer`)
 
 **Metrics** (`oplm.fold.eval.metrics`). Reference atoms are stored pre-tokenized in
 `STRUCTURE_SCHEMA` v2 (`target.coords`), which aligns by index with `featurize()` conformer
@@ -429,7 +515,8 @@ unresolved reference atoms are never scored.
 - **lDDT**: global lDDT over reference pairs < 15 Å at thresholds `0.5 / 1 / 2 / 4` Å (excluding
   intra-residue pairs for all-atom lDDT, after resolving planar $C_2$ symmetric side-chain swaps
   for `ARG`, `ASP`, `GLU`, `PHE`, and `TYR`).
-- **pLDDT / pTM**: mean residue pLDDT (`0–1`) and best-sample pTM.
+- **pLDDT / pTM / `clash_rate`**: mean residue pLDDT (`0–1`), best-sample pTM, and fraction of
+  `ok` targets flagged by `has_clash`.
 
 **Targets** (`oplm.fold.eval.targets`). `load_targets(path, *, target_set=None, max_length=None,
 limit=None)` streams monomer protein chains row group by row group via `table_row_to_complex` from a
@@ -441,21 +528,55 @@ coordinate shape equality against `target.coords` directly (no atom-name string 
 **In-training evaluation.** Add a `data.eval` entry with `type: fold_monomer` pointing `path` at a
 `STRUCTURE_SCHEMA` Parquet shard directory (see `configs/fold/proof-w256.yaml`). It shards targets
 across ranks, gathers metrics, and logs `eval/<name>/{tm_score, lddt_ca, lddt, plddt, ptm,
-targets, failed}`. Options: `max_targets`, `max_length`, `num_loops`, `num_steps`, `num_samples`
-(`1`), and `seed` (`0`).
+clash_rate, targets, failed}`. Options: `max_targets`, `max_length`, `num_loops`, `num_steps`,
+`num_samples` (`1`), and `seed` (`0`).
 
-**Offline evaluation and comparison.** Pass one or more repeatable `--data [name=]path` Parquet
-shard directories:
+### Complex evaluation (`fold_complex`)
+
+`oplm.fold.eval.complex_eval` scores pre-tokenized `STRUCTURE_SCHEMA` v2 complexes directly via
+`featurize_complex()` (zero `rdkit` or external CCD files). `load_complex_targets()` validates
+Parquet footers and streams row groups in two passes without calling `pq.read_table()`.
+`score_complex_target()` re-checks steric clashes with both `atom_bonds_*` and `token_bonds_*`,
+ranks samples by the clash-penalized score (`0.8 * iptm + 0.2 * ptm - 100 * has_clash` for
+multi-chain complexes, `ptm - 100 * has_clash` for monomers), and reports both Top-1 and Oracle
+(best across `num_samples`) aggregates:
+
+- **BiSyRMSD (`bisy_rmsd`, `oracle_bisy_rmsd`)**: Kabsch-aligned on `< 10 Å` resolved polymer
+  pocket heavy atoms, taking the minimum ligand heavy-atom RMSD (Å) across CSR `sym_atom_groups` /
+  `sym_group_offsets` automorphisms.
+- **lDDT-PLI (`lddt_pli`, `oracle_lddt_pli`)**: polymer–ligand interface lDDT over resolved
+  reference heavy-atom pairs `< 6.0 Å` at thresholds `0.5 / 1 / 2 / 4` Å, maximized over ligand
+  automorphisms.
+- **Joint ligand success (`ligand_success`, `oracle_ligand_success`)**: fraction of valid ligands
+  meeting `bisy_rmsd < 2.0 and lddt_pli > 0.8 and not has_clash`.
+- **Optional `DockQ` (`oplm[fold-eval]`)**: lazy-imported only when installed and the complex has
+  at least two polymer chains; reports `dockq`, `dockq_success` (`>= 0.23`), and
+  `dockq_clash_free_success` (`>= 0.23 and not has_clash`) plus `oracle_*` variants (otherwise
+  `nan`).
+- **Confidence / clash**: `ptm`, `iptm`, `plddt`, `complex_iplddt`, `clash_rate`, `targets`, and
+  `failed`.
+
+**In-training evaluation.** Register a `data.eval` entry with `type: fold_complex` pointing `path`
+at a `STRUCTURE_SCHEMA` v2 Parquet shard directory (`@register_eval_task("fold_complex")`).
+Options: `max_tokens`, `limit`, `num_samples` (`1`), `num_loops`, `num_steps`, `seed` (`0`),
+`pad_to_multiple`, and `compute_dockq` (`true`).
+
+### Offline evaluation and comparison
+
+Pass one or more repeatable `--data [name=]path` Parquet shard directories. `--mode monomer`
+(default) writes `targets.csv` and `summary.json`; `--mode complex` writes `scores.csv` and
+`summary.json`:
 
 ```bash
 oplm fold eval --model <run>/checkpoint-50000 --weights ema \
     --data cameo=/path/to/cameo --data casp14=/path/to/casp14 --out <dir>
+oplm fold eval --mode complex --model <run>/checkpoint-50000 --weights ema \
+    --data complexes=/path/to/complexes --max-tokens 1024 --out <dir>
 oplm fold compare <run-a-eval-dir> <run-b-eval-dir>
 ```
 
-`oplm fold eval` writes `targets.csv` (per-target status, error, wall time, and metrics) and
-`summary.json` (coverage, failures, aggregates, sampling settings, versions). `oplm fold compare`
-reports paired `B − A` differences over shared scored targets with a bootstrap 95% CI.
+`oplm fold compare` reports paired `B − A` differences over shared scored monomer targets with a
+bootstrap 95% CI.
 
 ## Inference memory and maximum length
 
@@ -495,7 +616,7 @@ and 5 samples (`167.84 GiB`, reserved `169.27 GiB`, `< 0.9%` fragmentation overh
 enters with 2 held units (`inj_pair` and `z0`) and peaks at 11 units (9 units transient for fused
 trimul + residual), `parcae.readout` and `confidence_head.forward` each enter with 1 held unit and
 peak at 10 units (`152.7–152.8 GiB`), and `structure_head.prepare` / `sample` peak at 3.8 / 1.8
-units (`58.8` / `28.3 GiB`). Compared to the pre-Phase-3 reference at `788fece`
+units (`58.8` / `28.3 GiB`). Compared to the earlier reference at `788fece`
 ([`fold/inference-memory/788fece.json`](fold/inference-memory/788fece.json): width 256 capped at
 4096 tokens / 19 units for `S=1` and 3072 tokens / 23 units for `S=5`), peak memory at 4096 tokens
 drops from 149 GiB to 89.2 GiB (`S=1`) and maximum 5-sample complex length increases from 3072 to
@@ -516,7 +637,7 @@ drops from 149 GiB to 89.2 GiB (`S=1`) and maximum 5-sample complex length incre
 | 1792 | 118.8 | 128.9 | 24.17 |
 | 2048 | 154.3 | 164.8 | 30.84 |
 
-These numbers reflect the Phase 3 single-GPU inference and long-crop training memory pass:
+These numbers reflect the single-GPU inference and long-crop training memory pass:
 per-layer LM gather + commuted `layer_weights` mix + row-chunked bf16 `LanguageModelShim`,
 on-demand row-sliced `relpos_fn` (no held `emb.relpos`), early `lm_z`/`z_init`/`z` release,
 precomputed 12-layer bf16 DiT `pair_biases` broadcast inside `pair_biased_attention`, bf16
