@@ -45,6 +45,10 @@ __all__ = [
 ]
 
 
+_PURINE_CODES = frozenset({"A", "G", "DA", "DG"})
+_PYRIMIDINE_CODES = frozenset({"C", "U", "DC", "DT"})
+
+
 @dataclass(frozen=True)
 class ResidueTemplate:
     """Heavy atoms of one residue type in model order, with reference geometry."""
@@ -62,13 +66,44 @@ class ResidueTemplate:
 
     @property
     def center_atom(self) -> int:
-        """Index of CA in this residue template."""
-        return self.atoms.index("CA")
+        """Index of ``CA`` for protein or ``C1'`` for nucleic-acid templates."""
+        if "CA" in self.atoms:
+            return self.atoms.index("CA")
+        if "C1'" in self.atoms:
+            return self.atoms.index("C1'")
+        raise ValueError(
+            f"residue template {self.name!r} lacks a center atom (expected 'CA' or \"C1'\")"
+        )
 
     @property
     def representative_atom(self) -> int:
-        """Index of CB, or CA when the residue has no CB (distogram/confidence representative)."""
-        return self.atoms.index("CB") if "CB" in self.atoms else self.center_atom
+        """Index of the distogram/confidence representative atom.
+
+        Uses ``CB`` when present, else ``CA`` for protein templates, ``C4`` for purines
+        (``A``, ``G``, ``DA``, ``DG``), ``C2`` for pyrimidines (``C``, ``U``, ``DC``, ``DT``),
+        and ``center_atom`` (``C1'``) otherwise.
+        """
+        if "CB" in self.atoms:
+            return self.atoms.index("CB")
+        if "CA" in self.atoms:
+            return self.atoms.index("CA")
+        if self.name in _PURINE_CODES and "C4" in self.atoms:
+            return self.atoms.index("C4")
+        if self.name in _PYRIMIDINE_CODES and "C2" in self.atoms:
+            return self.atoms.index("C2")
+        return self.center_atom
+
+    @property
+    def frame_atoms(self) -> tuple[int, int, int]:
+        """Indices of ``(N, CA, C)`` for protein or ``(C1', C3', C4')`` for nucleic acids."""
+        if all(name in self.atoms for name in ("N", "CA", "C")):
+            return (self.atoms.index("N"), self.atoms.index("CA"), self.atoms.index("C"))
+        if all(name in self.atoms for name in ("C1'", "C3'", "C4'")):
+            return (self.atoms.index("C1'"), self.atoms.index("C3'"), self.atoms.index("C4'"))
+        raise ValueError(
+            f"residue template {self.name!r} lacks complete frame atoms "
+            "(expected ('N', 'CA', 'C') or (\"C1'\", \"C3'\", \"C4'\"))"
+        )
 
 
 class ReferenceConformers:
