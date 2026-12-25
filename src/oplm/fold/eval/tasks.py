@@ -80,11 +80,12 @@ class FoldMonomerTaskConfig:
 class FoldMonomerTask(EvalTask["OplmForFolding"]):
     """Fold every target of a set, sharded across ranks, and report the means (spec §8).
 
-    Metrics: TM-score, CA and all-atom lDDT, mean pLDDT (0-1) and pTM over targets scored ``ok``,
-    plus the ``targets`` and ``failed`` counts. The entry's ``path`` is a preprocessed dataset.
+    Metrics: TM-score, CA and all-atom lDDT, mean pLDDT (0-1), pTM and clash rate over targets
+    scored ``ok``, plus the ``targets`` and ``failed`` counts. The entry's ``path`` is a
+    preprocessed dataset.
     """
 
-    default_metrics: ClassVar[list[str]] = [*METRICS, "targets", "failed"]
+    default_metrics: ClassVar[list[str]] = [*METRICS, "clash_rate", "targets", "failed"]
 
     def __init__(self, entry: EvalDatasetEntry, cfg: OplmConfig) -> None:
         super().__init__(entry, cfg)

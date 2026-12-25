@@ -37,7 +37,7 @@ def _result(coords: np.ndarray, names: list[str], n_res: int) -> SimpleNamespace
     )
 
 
-def _row(key: str, tm: float, status: str = "ok") -> TargetScore:
+def _row(key: str, tm: float, status: str = "ok", has_clash: float = 0.0) -> TargetScore:
     return TargetScore(
         target_set="cameo",
         entry_id=key,
@@ -50,6 +50,7 @@ def _row(key: str, tm: float, status: str = "ok") -> TargetScore:
         lddt=tm,
         plddt=0.5,
         ptm=0.5,
+        has_clash=has_clash,
     )
 
 
@@ -141,20 +142,39 @@ def test_score_target_records_failures(
 
 
 def test_summarize_averages_ok_rows_and_counts_failures() -> None:
-    summary = summarize([_row("a", 0.4), _row("b", 0.6), _row("c", math.nan, status="failed")])
+    summary = summarize(
+        [
+            _row("a", 0.4, has_clash=1.0),
+            _row("b", 0.6, has_clash=0.0),
+            _row("c", math.nan, status="failed", has_clash=1.0),
+        ]
+    )
     assert summary["tm_score"] == pytest.approx(0.5)
+    assert summary["clash_rate"] == pytest.approx(0.5)
     assert summary["targets"] == 2.0 and summary["failed"] == 1.0
     empty = summarize([])
-    assert math.isnan(empty["tm_score"]) and empty["targets"] == 0.0
+    assert math.isnan(empty["tm_score"]) and math.isnan(empty["clash_rate"])
+    assert empty["targets"] == 0.0
 
 
 def test_score_table_round_trip(tmp_path: Path) -> None:
-    rows = [_row("a", 0.4), _row("b", math.nan, status="failed")]
+    rows = [_row("a", 0.4, has_clash=1.0), _row("b", math.nan, status="failed")]
     rows[1].error = "RuntimeError: boom, with a comma"
     write_scores(tmp_path / "targets.csv", rows)
     back = read_scores(tmp_path / "targets.csv")
     assert back[0] == rows[0]
+    assert back[0].has_clash == 1.0
     assert back[1].error == rows[1].error and math.isnan(back[1].tm_score)
+
+    # Legacy CSV without has_clash column still loads with default 0.0.
+    legacy = tmp_path / "legacy.csv"
+    legacy.write_text(
+        "target_set,entry_id,chain_id,length,resolved_residues,status,error,seconds,"
+        "tm_score,lddt_ca,lddt,plddt,ptm\n"
+        "cameo,old,A,50,50,ok,,0.1,0.5,0.5,0.5,0.5,0.5\n"
+    )
+    legacy_back = read_scores(legacy)
+    assert legacy_back[0].has_clash == 0.0
 
 
 def test_compare_scores_is_paired_and_reproducible() -> None:

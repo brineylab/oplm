@@ -1,7 +1,7 @@
 """Sequence(s) -> ranked structure -> mmCIF (spec §10 M1 "predict/mmCIF").
 
-Ranking follows the ESMFold2 HF adapter's "best-ranked sample" convention: ipTM for complexes,
-pTM for monomers (upstream's own ``fold()`` returns samples unranked). mmCIF is written with
+Ranking uses a clash-penalized confidence composite: ``0.8 * ipTM + 0.2 * pTM - 100 * has_clash``
+for multi-chain complexes, and ``pTM - 100 * has_clash`` for monomers. mmCIF is written with
 gemmi; B-factors carry pLDDT × 100 (upstream's PDB writer leaves it on the 0–1 scale).
 """
 
@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from oplm.fold.clash import element_symbol
 from oplm.fold.data.ccd import PROTEIN_RES_TYPES
 from oplm.fold.data.featurize import ChainSpec, featurize
 from oplm.fold.modeling_fold import FoldOutput
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
+    from oplm.fold.confidence import ConfidenceOutput
     from oplm.fold.data.featurize import FoldFeatures
     from oplm.fold.modeling_fold import OplmForFolding
 
@@ -36,7 +38,6 @@ __all__ = [
 ]
 
 _RES_NAMES = {v: k for k, v in PROTEIN_RES_TYPES.items()}
-_ELEMENT_SYMBOLS = {6: "C", 7: "N", 8: "O", 16: "S"}
 
 
 @dataclass
@@ -59,6 +60,9 @@ class FoldResult:
     best_sample: int
     features: FoldFeatures
     output: FoldOutput
+    has_clash: bool = False
+    complex_iplddt: float = 0.0
+    ranking_score: float = 0.0
 
 
 def prefer_expandable_segments() -> None:
@@ -87,12 +91,16 @@ def parse_chain_arg(text: str, default_id: str) -> ChainSpec:
     return ChainSpec(seq.upper(), chain_id or default_id, copies=n)
 
 
+def _ranking_scores(conf: ConfidenceOutput, num_chains: int) -> Tensor:
+    base = 0.8 * conf.iptm + 0.2 * conf.ptm if num_chains > 1 else conf.ptm
+    return (base - 100.0 * conf.has_clash.float()).detach().cpu()
+
+
 def rank_samples(output: FoldOutput, num_chains: int) -> Tensor:
-    """Sample indices from best to worst: by ipTM for complexes, pTM otherwise."""
+    """Sample indices from best to worst: clash-penalized ipTM/pTM composite or pTM."""
     if output.confidence is None:
         return torch.arange(output.coords.shape[0], dtype=torch.long)
-    score = output.confidence.iptm if num_chains > 1 else output.confidence.ptm
-    return torch.argsort(score.detach().cpu(), descending=True)
+    return torch.argsort(_ranking_scores(output.confidence, num_chains), descending=True)
 
 
 def fold(
@@ -139,14 +147,14 @@ def fold(
             return_pair_logits=False,
         )
     assert isinstance(output, FoldOutput), "fold() never passes targets"
-    order = rank_samples(output, f.num_chains)
-    best = int(order[0])
+    total_chains = len(f.chain_ids)
     real = f.atom_mask[0].cpu()
     tok = f.token_mask[0].cpu()
     atom_to_token = f.atom_to_token[0].cpu()[real]
     conf = output.confidence
     name_chars = f.ref_atom_name_chars[0].cpu()[real].tolist()
     if conf is None:
+        best = 0
         n_real = int(real.sum())
         n_tok = int(tok.sum())
         plddt_per_atom = torch.zeros(n_real, dtype=torch.float32)
@@ -154,12 +162,20 @@ def fold(
         pae = torch.zeros((n_tok, n_tok), dtype=torch.float32)
         ptm = 0.0
         iptm = 0.0
+        has_clash = False
+        complex_iplddt = 0.0
+        ranking_score = 0.0
     else:
+        scores = _ranking_scores(conf, total_chains)
+        best = int(torch.argsort(scores, descending=True)[0])
         plddt_per_atom = conf.plddt_per_atom[best].detach().cpu()[real]
         plddt = conf.plddt[best].detach().cpu()[tok]
         pae = conf.pae[best].detach().cpu()[tok][:, tok]
         ptm = float(conf.ptm[best])
         iptm = float(conf.iptm[best])
+        has_clash = bool(conf.has_clash[best].item())
+        complex_iplddt = float(conf.complex_iplddt[best])
+        ranking_score = float(scores[best])
     return FoldResult(
         chain_ids=list(f.chain_ids),
         sequences=[c.sequence for c in chains for _ in range(c.copies)],
@@ -177,6 +193,9 @@ def fold(
         best_sample=best,
         features=f,
         output=output,
+        has_clash=has_clash,
+        complex_iplddt=complex_iplddt,
+        ranking_score=ranking_score,
     )
 
 
@@ -198,7 +217,7 @@ def write_mmcif(result: FoldResult, path: Path, *, name: str = "pred") -> Path:
             residues[key] = res
         atom = gemmi.Atom()
         atom.name = result.atom_names[i]
-        atom.element = gemmi.Element(_ELEMENT_SYMBOLS.get(result.atom_elements[i], "X"))
+        atom.element = gemmi.Element(element_symbol(result.atom_elements[i]))
         atom.pos = gemmi.Position(*result.coords[i].tolist())
         atom.occ = 1.0
         atom.b_iso = float(result.plddt_per_atom[i]) * 100.0

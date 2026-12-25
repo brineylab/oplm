@@ -616,6 +616,10 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 atom_mask=f.atom_mask,
                 asym_id=f.asym_id,
                 return_pair_logits=True,
+                ref_element=f.ref_element,
+                token_bonds_src=f.token_bonds_src,
+                token_bonds_dst=f.token_bonds_dst,
+                token_bonds_mask=f.token_bonds_mask,
             )
             pair_out = z
         else:
@@ -634,6 +638,10 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 atom_mask=f.atom_mask,
                 asym_id=f.asym_id,
                 return_pair_logits=False,
+                ref_element=f.ref_element,
+                token_bonds_src=f.token_bonds_src,
+                token_bonds_dst=f.token_bonds_dst,
+                token_bonds_mask=f.token_bonds_mask,
             )
             pair_out = None
         return FoldOutput(
@@ -871,6 +879,13 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     atom_to_token=f.atom_to_token,
                     atom_mask=f.atom_mask,
                     asym_id=f.asym_id,
+                    ref_element=f.ref_element,
+                    token_bonds_src=f.token_bonds_src,
+                    token_bonds_dst=f.token_bonds_dst,
+                    token_bonds_mask=f.token_bonds_mask,
+                    atom_bonds_src=t.atom_bonds_src,
+                    atom_bonds_dst=t.atom_bonds_dst,
+                    atom_bonds_mask=t.atom_bonds_mask,
                 )
                 k_rollout = rollout.shape[0] // B
                 if has_homomers:

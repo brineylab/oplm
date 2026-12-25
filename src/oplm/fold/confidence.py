@@ -8,8 +8,8 @@ dist_bin_pairwise_embed, input_embedder.*, folding_trunk, row_attention_pooling,
 Modifications: the distance binning is the block-local ``distance_bins`` (spec §4.6); the
 pair trunk's residual quirk (``pair + Trunk(pair)`` although ``Trunk`` already carries its own
 residuals) is reproduced deliberately; unused upstream modules (``s_norm``,
-``s_inputs_to_single``, ``s_input_to_s``) are not ported; interface pLDDT is deferred to
-milestone 2. pLDDT is on the 0–1 scale, PAE/PDE in Å (64 bins over 0–32 Å by default).
+``s_inputs_to_single``, ``s_input_to_s``) are not ported. pLDDT is on the 0–1 scale, PAE/PDE in Å
+(64 bins over 0–32 Å by default).
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from oplm.fold.atoms import intra_token_index, scatter_atom_to_token_mean
+from oplm.fold.clash import compute_complex_iplddt, compute_has_clash
 from oplm.fold.ffn import make_fold_norm
 from oplm.fold.pair import distance_bins
 from oplm.fold.trunk import (
@@ -188,6 +189,8 @@ class ConfidenceOutput:
     iptm: Tensor  # (N,)
     pair_chains_iptm: Tensor  # (N, C, C)
     complex_plddt: Tensor  # (N,) mean over valid atoms
+    complex_iplddt: Tensor  # (N,) mean over inter-chain interface atoms
+    has_clash: Tensor  # (N,) bool steric clash flag
 
 
 class ConfidenceHead(nn.Module):
@@ -250,6 +253,13 @@ class ConfidenceHead(nn.Module):
         atom_mask: Tensor,
         asym_id: Tensor,
         return_pair_logits: bool = True,
+        ref_element: Tensor | None = None,
+        token_bonds_src: Tensor | None = None,
+        token_bonds_dst: Tensor | None = None,
+        token_bonds_mask: Tensor | None = None,
+        atom_bonds_src: Tensor | None = None,
+        atom_bonds_dst: Tensor | None = None,
+        atom_bonds_mask: Tensor | None = None,
     ) -> ConfidenceOutput:
         """Score ``coords (B·S, A, 3)`` against the base-batch trunk tensors, per sample.
 
@@ -287,6 +297,13 @@ class ConfidenceHead(nn.Module):
                     asym_id,
                     s_inputs=s_inputs,
                     return_pair_logits=return_pair_logits,
+                    ref_element=ref_element,
+                    token_bonds_src=token_bonds_src,
+                    token_bonds_dst=token_bonds_dst,
+                    token_bonds_mask=token_bonds_mask,
+                    atom_bonds_src=atom_bonds_src,
+                    atom_bonds_dst=atom_bonds_dst,
+                    atom_bonds_mask=atom_bonds_mask,
                 )
                 for j in range(num_samples)
             ]
@@ -325,6 +342,13 @@ class ConfidenceHead(nn.Module):
         *,
         s_inputs: Tensor | None = None,
         return_pair_logits: bool = True,
+        ref_element: Tensor | None = None,
+        token_bonds_src: Tensor | None = None,
+        token_bonds_dst: Tensor | None = None,
+        token_bonds_mask: Tensor | None = None,
+        atom_bonds_src: Tensor | None = None,
+        atom_bonds_dst: Tensor | None = None,
+        atom_bonds_mask: Tensor | None = None,
     ) -> ConfidenceOutput:
         """One sample per example: ``base`` and ``coords`` share the batch dimension."""
         if self.is_pairformer and s_inputs is None:
@@ -429,6 +453,26 @@ class ConfidenceHead(nn.Module):
         )[..., 0]
         atom_f = atom_mask.float()
         complex_plddt = (plddt_per_atom * atom_f).sum(-1) / atom_f.sum(-1).clamp(min=1.0)
+        complex_iplddt = compute_complex_iplddt(
+            plddt_per_atom, coords, asym_id, atom_to_token, atom_mask
+        )
+        has_clash = (
+            compute_has_clash(
+                coords,
+                asym_id,
+                atom_to_token,
+                atom_mask,
+                ref_element,
+                token_bonds_src=token_bonds_src,
+                token_bonds_dst=token_bonds_dst,
+                token_bonds_mask=token_bonds_mask,
+                atom_bonds_src=atom_bonds_src,
+                atom_bonds_dst=atom_bonds_dst,
+                atom_bonds_mask=atom_bonds_mask,
+            )
+            if ref_element is not None
+            else torch.zeros(coords.shape[0], dtype=torch.bool, device=coords.device)
+        )
         return ConfidenceOutput(
             plddt_logits=plddt_logits,
             plddt_per_atom=plddt_per_atom,
@@ -442,4 +486,6 @@ class ConfidenceHead(nn.Module):
             iptm=iptm,
             pair_chains_iptm=pair_chains_iptm,
             complex_plddt=complex_plddt,
+            complex_iplddt=complex_iplddt,
+            has_clash=has_clash,
         )

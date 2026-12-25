@@ -71,9 +71,22 @@ def test_task_config_rejects_bad_options() -> None:
 
 def test_evaluate_scores_the_valid_set_on_cpu(fixture_eval_valid: Path) -> None:
     metrics = _task(fixture_eval_valid).evaluate(tiny_folder(), Accelerator(cpu=True))
-    assert set(metrics) == {*METRICS, "targets", "failed"}
+    assert set(metrics) == {*METRICS, "clash_rate", "targets", "failed"}
     assert metrics["targets"] == 1.0 and metrics["failed"] == 0.0
     assert 0.0 <= metrics["tm_score"] <= 1.0
+    assert 0.0 <= metrics["clash_rate"] <= 1.0
+
+
+def test_task_allows_requesting_clash_rate() -> None:
+    entry = EvalDatasetEntry(
+        name="v",
+        path="x",
+        type="fold_monomer",
+        schedule=ScheduleSpec("steps", 1),
+        metrics=["tm_score", "clash_rate"],
+    )
+    task = FoldMonomerTask(entry, OplmConfig())
+    assert task.metrics == ["tm_score", "clash_rate"]
 
 
 def test_evaluate_counts_a_failed_target(
