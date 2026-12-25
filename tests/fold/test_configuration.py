@@ -109,6 +109,30 @@ def test_fold_config_decouples_atom_widths_heads_and_trimul_hidden() -> None:
         ("pair_ffn_type", "gelu", "pair_ffn_type"),
         ("single_ffn_type", "gelu", "single_ffn_type"),
         ("diffusion_ffn_type", "gelu", "diffusion_ffn_type"),
+        ("moe_num_shared", -1, "moe_num_shared"),
+        ("moe_num_shared", True, "moe_num_shared"),
+        ("moe_num_shared", 1.5, "moe_num_shared"),
+        ("moe_num_routed", 0, "moe_num_routed"),
+        ("moe_num_routed", False, "moe_num_routed"),
+        ("moe_top_k", 0, "moe_top_k"),
+        ("moe_top_k", 9, "moe_top_k"),
+        ("moe_top_k", True, "moe_top_k"),
+        ("moe_expert_hidden_size", 0, "moe_expert_hidden_size"),
+        ("moe_expert_hidden_size", True, "moe_expert_hidden_size"),
+        ("moe_diversity_floor", 0.0, "moe_diversity_floor"),
+        ("moe_diversity_floor", float("nan"), "moe_diversity_floor"),
+        ("moe_diversity_floor", True, "moe_diversity_floor"),
+        ("moe_bias_lr_global", -1e-3, "moe_bias_lr_global"),
+        ("moe_bias_lr_global", float("inf"), "moe_bias_lr_global"),
+        ("moe_bias_lr_global", False, "moe_bias_lr_global"),
+        ("moe_bias_lr_group", -1e-4, "moe_bias_lr_group"),
+        ("moe_bias_lr_group", float("nan"), "moe_bias_lr_group"),
+        ("moe_bias_leak", 0.0, "moe_bias_leak"),
+        ("moe_bias_leak", 1.01, "moe_bias_leak"),
+        ("moe_bias_leak", float("inf"), "moe_bias_leak"),
+        ("moe_bias_clip", 0.0, "moe_bias_clip"),
+        ("moe_bias_clip", float("nan"), "moe_bias_clip"),
+        ("moe_bias_clip", True, "moe_bias_clip"),
         ("recurrence_type", "loop", "recurrence_type"),
         ("recurrence_distribution", "normal", "recurrence_distribution"),
         ("lm_mix_type", "mean", "lm_mix_type"),
@@ -176,3 +200,60 @@ def test_round_trip_through_save_and_load(tmp_path) -> None:  # noqa: ANN001 - p
     assert loaded.resolved_trimul_hidden_width == 128
     assert loaded.resolved_diffusion_atom_width == 512
     assert loaded.resolved_inputs_token_width == 256
+
+
+def test_moe_config_defaults_helper_and_round_trip(tmp_path) -> None:  # noqa: ANN001 - pytest fixture
+    cfg = FoldConfig(
+        pair_ffn_type="moe",
+        single_ffn_type="moe",
+        diffusion_ffn_type="moe",
+    )
+    assert cfg.moe_num_shared == 1
+    assert cfg.moe_num_routed == 8
+    assert cfg.moe_top_k == 2
+    assert cfg.moe_expert_hidden_size is None
+    assert cfg.moe_diversity_floor == 4.0
+    assert cfg.moe_bias_lr_global == 1e-3
+    assert cfg.moe_bias_lr_group == 1e-4
+    assert cfg.moe_bias_leak == 0.99
+    assert cfg.moe_bias_clip == 0.05
+    assert cfg.moe_kwargs(num_groups=14) == {
+        "num_shared": 1,
+        "num_routed": 8,
+        "top_k": 2,
+        "expert_hidden": None,
+        "num_groups": 14,
+        "diversity_floor": 4.0,
+        "bias_lr_global": 1e-3,
+        "bias_lr_group": 1e-4,
+        "bias_leak": 0.99,
+        "bias_clip": 0.05,
+    }
+    custom = FoldConfig(
+        pair_ffn_type="moe",
+        single_ffn_type="moe",
+        diffusion_ffn_type="moe",
+        moe_num_shared=2,
+        moe_num_routed=4,
+        moe_top_k=1,
+        moe_expert_hidden_size=32,
+        moe_diversity_floor=3.0,
+        moe_bias_lr_global=2e-3,
+        moe_bias_lr_group=5e-4,
+        moe_bias_leak=0.95,
+        moe_bias_clip=0.1,
+    )
+    custom.save_pretrained(tmp_path)
+    loaded = FoldConfig.from_pretrained(tmp_path)
+    assert loaded.moe_kwargs(num_groups=4) == {
+        "num_shared": 2,
+        "num_routed": 4,
+        "top_k": 1,
+        "expert_hidden": 32,
+        "num_groups": 4,
+        "diversity_floor": 3.0,
+        "bias_lr_global": 2e-3,
+        "bias_lr_group": 5e-4,
+        "bias_leak": 0.95,
+        "bias_clip": 0.1,
+    }

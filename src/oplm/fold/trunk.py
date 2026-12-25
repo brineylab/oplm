@@ -35,7 +35,7 @@ from oplm.fold.triattn import TriangleAttention
 from oplm.fold.trimul import Backend, TriangleMultiplication
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from torch import Tensor
 
@@ -107,6 +107,7 @@ class PairOnlyBlock(nn.Module):
         chunk_size: int | None = 64,
         trimul_backend: Backend = "auto",
         row_chunk_size: int | None = None,
+        moe_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self.tri_mul_out = TriangleMultiplication(
@@ -134,12 +135,24 @@ class PairOnlyBlock(nn.Module):
             norm_type=norm_type,
             eps=eps,
             row_chunk_size=row_chunk_size,
+            moe_kwargs=moe_kwargs,
         )
         self.dropout = make_pair_dropout(dropout, dropout_mode, axis="row")
 
-    def forward(self, z: Tensor, pair_mask: Tensor | None = None) -> Tensor:
+    def forward(
+        self,
+        z: Tensor,
+        pair_mask: Tensor | None = None,
+        *,
+        mol_type: Tensor | None = None,
+        asym_id: Tensor | None = None,
+    ) -> Tensor:
         z = z + self.dropout(self.tri_mul_out(z, pair_mask))
         z = z + self.dropout(self.tri_mul_in(z, pair_mask))
+        if getattr(self.pair_transition, "is_moe", False):
+            return z + self.pair_transition(
+                z, mol_type=mol_type, asym_id=asym_id, valid_mask=pair_mask
+            )
         return z + self.pair_transition(z)
 
 
@@ -232,6 +245,8 @@ class PairformerBlock(nn.Module):
         trimul_backend: Backend = "auto",
         chunk_size: int | None = 64,
         row_chunk_size: int | None = None,
+        pair_moe_kwargs: Mapping[str, Any] | None = None,
+        single_moe_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self.tri_mul_out = TriangleMultiplication(
@@ -279,6 +294,7 @@ class PairformerBlock(nn.Module):
             norm_type=norm_type,
             eps=eps,
             row_chunk_size=row_chunk_size,
+            moe_kwargs=pair_moe_kwargs,
         )
         self.dropout_row, self.dropout_col = _make_pair_dropouts(dropout, dropout_mode)
         self.single_attn = SingleAttentionWithPairBias(
@@ -296,6 +312,7 @@ class PairformerBlock(nn.Module):
             ffn_type=single_ffn_type,
             norm_type=norm_type,
             eps=eps,
+            moe_kwargs=single_moe_kwargs,
         )
 
     def forward(
@@ -304,23 +321,37 @@ class PairformerBlock(nn.Module):
         s: Tensor,
         pair_mask: Tensor | None = None,
         token_mask: Tensor | None = None,
+        *,
+        mol_type: Tensor | None = None,
+        asym_id: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         z = z + self.dropout_row(self.tri_mul_out(z, pair_mask))
         z = z + self.dropout_row(self.tri_mul_in(z, pair_mask))
         z = z + self.dropout_row(self.tri_attn_start(z, pair_mask))
         z = z + self.dropout_col(self.tri_attn_end(z, pair_mask))
-        z = z + self.pair_transition(z)
+        if getattr(self.pair_transition, "is_moe", False):
+            z = z + self.pair_transition(
+                z, mol_type=mol_type, asym_id=asym_id, valid_mask=pair_mask
+            )
+        else:
+            z = z + self.pair_transition(z)
         s = s + self.single_attn(s, z, token_mask)
-        s = s + self.single_transition(s)
+        if getattr(self.single_transition, "is_moe", False):
+            s = s + self.single_transition(s, mol_type=mol_type, valid_mask=token_mask)
+        else:
+            s = s + self.single_transition(s)
         return z, s
 
 
-def pair_stack_kwargs(config: FoldConfig) -> dict[str, Any]:
+def pair_stack_kwargs(config: FoldConfig, *, force_dense_ffn: bool = False) -> dict[str, Any]:
     """Block kwargs shared by every pair-only stack built from ``config``."""
-    return {
+    pair_ffn = (
+        "swiglu" if force_dense_ffn and config.pair_ffn_type == "moe" else config.pair_ffn_type
+    )
+    kwargs: dict[str, Any] = {
         "hidden_width": config.resolved_trimul_hidden_width,
         "expansion": config.transition_expansion,
-        "ffn_type": config.pair_ffn_type,
+        "ffn_type": pair_ffn,
         "norm_type": config.norm_type,
         "dropout": config.trunk_dropout,
         "dropout_mode": config.dropout_mode,
@@ -329,6 +360,9 @@ def pair_stack_kwargs(config: FoldConfig) -> dict[str, Any]:
         "trimul_backend": config.trimul_backend,
         "row_chunk_size": config.inference_chunk_size,
     }
+    if pair_ffn == "moe":
+        kwargs["moe_kwargs"] = config.moe_kwargs(num_groups=14)
+    return kwargs
 
 
 def _resolve_block_type(
@@ -343,11 +377,23 @@ def _resolve_block_type(
 
 
 def make_pair_block(
-    config: FoldConfig, *, force_pair_only: bool = False, block_type: str | None = None
+    config: FoldConfig,
+    *,
+    force_pair_only: bool = False,
+    block_type: str | None = None,
+    force_dense_ffn: bool = False,
 ) -> nn.Module:
     """Build one :class:`PairOnlyBlock` or :class:`PairformerBlock` from ``config``."""
     resolved = _resolve_block_type(config, force_pair_only=force_pair_only, block_type=block_type)
     if resolved == "pairformer":
+        pair_ffn = (
+            "swiglu" if force_dense_ffn and config.pair_ffn_type == "moe" else config.pair_ffn_type
+        )
+        single_ffn = (
+            "swiglu"
+            if force_dense_ffn and config.single_ffn_type == "moe"
+            else config.single_ffn_type
+        )
         return PairformerBlock(
             config.pair_width,
             config.single_width,
@@ -356,8 +402,8 @@ def make_pair_block(
             tri_attn_heads=config.tri_attn_heads,
             tri_attn_head_dim=config.tri_attn_head_dim,
             expansion=config.transition_expansion,
-            pair_ffn_type=config.pair_ffn_type,
-            single_ffn_type=config.single_ffn_type,
+            pair_ffn_type=pair_ffn,
+            single_ffn_type=single_ffn,
             norm_type=config.norm_type,
             eps=config.layer_norm_eps,
             dropout=config.trunk_dropout,
@@ -366,8 +412,12 @@ def make_pair_block(
             trimul_backend=config.trimul_backend,
             chunk_size=config.trimul_chunk_size,
             row_chunk_size=config.inference_chunk_size,
+            pair_moe_kwargs=config.moe_kwargs(num_groups=14) if pair_ffn == "moe" else None,
+            single_moe_kwargs=config.moe_kwargs(num_groups=4) if single_ffn == "moe" else None,
         )
-    return PairOnlyBlock(config.pair_width, **pair_stack_kwargs(config))
+    return PairOnlyBlock(
+        config.pair_width, **pair_stack_kwargs(config, force_dense_ffn=force_dense_ffn)
+    )
 
 
 class PairStack(nn.Module):
@@ -381,6 +431,7 @@ class PairStack(nn.Module):
         *,
         force_pair_only: bool = False,
         block_type: str | None = None,
+        force_dense_ffn: bool = False,
     ) -> None: ...
 
     @overload
@@ -393,6 +444,7 @@ class PairStack(nn.Module):
         *,
         force_pair_only: bool = False,
         block_type: str | None = None,
+        force_dense_ffn: bool = False,
         **block_kwargs: Any,
     ) -> None:
         super().__init__()
@@ -412,14 +464,16 @@ class PairStack(nn.Module):
                         width_or_config,
                         force_pair_only=force_pair_only,
                         block_type=resolved,
+                        force_dense_ffn=force_dense_ffn,
                     )
                     for _ in range(num_blocks)
                 ]
             )
         else:
-            if force_pair_only or block_type is not None:
+            if force_pair_only or block_type is not None or force_dense_ffn:
                 raise TypeError(
-                    "force_pair_only and block_type are only valid when passing a FoldConfig."
+                    "force_pair_only, block_type, and force_dense_ffn are only valid when "
+                    "passing a FoldConfig."
                 )
             self.is_pairformer = False
             self.layers = nn.ModuleList(
@@ -435,9 +489,16 @@ class PairStack(nn.Module):
         *,
         force_pair_only: bool = False,
         block_type: str | None = None,
+        force_dense_ffn: bool = False,
     ) -> PairStack:
         """Construct a :class:`PairStack` from a :class:`FoldConfig`."""
-        return cls(num_blocks, config, force_pair_only=force_pair_only, block_type=block_type)
+        return cls(
+            num_blocks,
+            config,
+            force_pair_only=force_pair_only,
+            block_type=block_type,
+            force_dense_ffn=force_dense_ffn,
+        )
 
     def forward(
         self,
@@ -446,21 +507,45 @@ class PairStack(nn.Module):
         *,
         s: Tensor | None = None,
         token_mask: Tensor | None = None,
+        mol_type: Tensor | None = None,
+        asym_id: Tensor | None = None,
     ) -> Any:
+        use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
         if self.is_pairformer:
             if s is None:
                 raise ValueError("Pairformer PairStack requires single tensor `s`.")
             for layer in self.layers:
-                if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
-                    z, s = checkpoint(layer, z, s, pair_mask, token_mask, use_reentrant=False)
+                if use_ckpt:
+                    from oplm.fold.moe import moe_checkpoint_context
+
+                    def _pf_layer(
+                        z_in: Tensor, s_in: Tensor, blk: nn.Module = layer
+                    ) -> tuple[Tensor, Tensor]:
+                        return blk(
+                            z_in,
+                            s_in,
+                            pair_mask,
+                            token_mask,
+                            mol_type=mol_type,
+                            asym_id=asym_id,
+                        )
+
+                    z, s = checkpoint(
+                        _pf_layer, z, s, use_reentrant=False, context_fn=moe_checkpoint_context
+                    )
                 else:
-                    z, s = layer(z, s, pair_mask, token_mask)
+                    z, s = layer(z, s, pair_mask, token_mask, mol_type=mol_type, asym_id=asym_id)
             return z, s
         for layer in self.layers:
-            if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
-                z = checkpoint(layer, z, pair_mask, use_reentrant=False)
+            if use_ckpt:
+                from oplm.fold.moe import moe_checkpoint_context
+
+                def _po_layer(z_in: Tensor, blk: nn.Module = layer) -> Tensor:
+                    return blk(z_in, pair_mask, mol_type=mol_type, asym_id=asym_id)
+
+                z = checkpoint(_po_layer, z, use_reentrant=False, context_fn=moe_checkpoint_context)
             else:
-                z = layer(z, pair_mask)
+                z = layer(z, pair_mask, mol_type=mol_type, asym_id=asym_id)
         return z
 
 
@@ -581,6 +666,8 @@ class ContractiveRecurrence(nn.Module):
         s_init: Tensor | None = None,
         pair_mask: Tensor | None = None,
         token_mask: Tensor | None = None,
+        mol_type: Tensor | None = None,
+        asym_id: Tensor | None = None,
         num_loops: int = 1,
         grad_loops: int | None = None,
     ) -> tuple[Tensor, Tensor | None]:
@@ -600,6 +687,8 @@ class ContractiveRecurrence(nn.Module):
         a = a.to(z.dtype).view(1, 1, 1, -1)
         b_mat = b_mat.to(z.dtype)
         use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+        if use_ckpt:
+            from oplm.fold.moe import moe_checkpoint_context
         s_prev: Tensor | None = (
             torch.zeros_like(s_init) if pairformer and s_init is not None else None
         )
@@ -614,9 +703,16 @@ class ContractiveRecurrence(nn.Module):
                     if pairformer:
                         assert s_init is not None and s_prev is not None
                         s_in_t = self._recycle_s(s_init, s_prev)
-                        z, s_prev = trunk(z, pair_mask, s=s_in_t, token_mask=token_mask)
+                        z, s_prev = trunk(
+                            z,
+                            pair_mask,
+                            s=s_in_t,
+                            token_mask=token_mask,
+                            mol_type=mol_type,
+                            asym_id=asym_id,
+                        )
                     else:
-                        z = trunk(z, pair_mask)
+                        z = trunk(z, pair_mask, mol_type=mol_type, asym_id=asym_id)
             elif use_ckpt:
                 if t == no_grad_loops and no_grad_loops > 0:
                     z = z.detach()
@@ -638,19 +734,47 @@ class ContractiveRecurrence(nn.Module):
                         ) -> tuple[Tensor, Tensor]:
                             z_next = self._update_z(z_p, inj_in, a_in, b_in)
                             s_in_t = self._recycle_s(s_0, s_p)
-                            return trunk(z_next, pair_mask, s=s_in_t, token_mask=token_mask)
+                            return trunk(
+                                z_next,
+                                pair_mask,
+                                s=s_in_t,
+                                token_mask=token_mask,
+                                mol_type=mol_type,
+                                asym_id=asym_id,
+                            )
 
                         z, s_prev = checkpoint(
-                            _step0_pf, z, s_prev, inj0, s_init, a, b_mat, use_reentrant=False
+                            _step0_pf,
+                            z,
+                            s_prev,
+                            inj0,
+                            s_init,
+                            a,
+                            b_mat,
+                            use_reentrant=False,
+                            context_fn=moe_checkpoint_context,
                         )
                     else:
 
                         def _step0(
                             z_p: Tensor, inj_in: Tensor, a_in: Tensor, b_in: Tensor
                         ) -> Tensor:
-                            return trunk(self._update_z(z_p, inj_in, a_in, b_in), pair_mask)
+                            return trunk(
+                                self._update_z(z_p, inj_in, a_in, b_in),
+                                pair_mask,
+                                mol_type=mol_type,
+                                asym_id=asym_id,
+                            )
 
-                        z = checkpoint(_step0, z, inj0, a, b_mat, use_reentrant=False)
+                        z = checkpoint(
+                            _step0,
+                            z,
+                            inj0,
+                            a,
+                            b_mat,
+                            use_reentrant=False,
+                            context_fn=moe_checkpoint_context,
+                        )
                 elif pairformer:
                     assert s_init is not None and s_prev is not None
 
@@ -664,17 +788,43 @@ class ContractiveRecurrence(nn.Module):
                     ) -> tuple[Tensor, Tensor]:
                         z_next = self._update_z(z_p, inject(loop_idx), a_in, b_in)
                         s_in_t = self._recycle_s(s_0, s_p)
-                        return trunk(z_next, pair_mask, s=s_in_t, token_mask=token_mask)
+                        return trunk(
+                            z_next,
+                            pair_mask,
+                            s=s_in_t,
+                            token_mask=token_mask,
+                            mol_type=mol_type,
+                            asym_id=asym_id,
+                        )
 
                     z, s_prev = checkpoint(
-                        _step_pf, z, s_prev, s_init, a, b_mat, use_reentrant=False
+                        _step_pf,
+                        z,
+                        s_prev,
+                        s_init,
+                        a,
+                        b_mat,
+                        use_reentrant=False,
+                        context_fn=moe_checkpoint_context,
                     )
                 else:
 
                     def _step(z_p: Tensor, a_in: Tensor, b_in: Tensor, loop_idx: int = t) -> Tensor:
-                        return trunk(self._update_z(z_p, inject(loop_idx), a_in, b_in), pair_mask)
+                        return trunk(
+                            self._update_z(z_p, inject(loop_idx), a_in, b_in),
+                            pair_mask,
+                            mol_type=mol_type,
+                            asym_id=asym_id,
+                        )
 
-                    z = checkpoint(_step, z, a, b_mat, use_reentrant=False)
+                    z = checkpoint(
+                        _step,
+                        z,
+                        a,
+                        b_mat,
+                        use_reentrant=False,
+                        context_fn=moe_checkpoint_context,
+                    )
             else:
                 if t == no_grad_loops and no_grad_loops > 0:
                     z = z.detach()
@@ -687,9 +837,16 @@ class ContractiveRecurrence(nn.Module):
                 if pairformer:
                     assert s_init is not None and s_prev is not None
                     s_in_t = self._recycle_s(s_init, s_prev)
-                    z, s_prev = trunk(z, pair_mask, s=s_in_t, token_mask=token_mask)
+                    z, s_prev = trunk(
+                        z,
+                        pair_mask,
+                        s=s_in_t,
+                        token_mask=token_mask,
+                        mol_type=mol_type,
+                        asym_id=asym_id,
+                    )
                 else:
-                    z = trunk(z, pair_mask)
+                    z = trunk(z, pair_mask, mol_type=mol_type, asym_id=asym_id)
         return z, s_prev
 
     def readout(self, z: Tensor, pair_mask: Tensor | None = None) -> Tensor:
@@ -766,6 +923,8 @@ class ResidualRecurrence(nn.Module):
         s_init: Tensor | None = None,
         pair_mask: Tensor | None = None,
         token_mask: Tensor | None = None,
+        mol_type: Tensor | None = None,
+        asym_id: Tensor | None = None,
         num_loops: int = 1,
         grad_loops: int | None = None,
     ) -> tuple[Tensor, Tensor | None]:
@@ -782,6 +941,8 @@ class ResidualRecurrence(nn.Module):
 
         z_prev, cached_inj0 = _resolve_initial_z(self.init_state, inject, z0, no_grad_loops)
         use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+        if use_ckpt:
+            from oplm.fold.moe import moe_checkpoint_context
         s_prev: Tensor | None = (
             torch.zeros_like(s_init) if pairformer and s_init is not None else None
         )
@@ -796,9 +957,16 @@ class ResidualRecurrence(nn.Module):
                     if pairformer:
                         assert s_init is not None and s_prev is not None
                         s_in_t = self._recycle_s(s_init, s_prev)
-                        z_prev, s_prev = trunk(z_in_t, pair_mask, s=s_in_t, token_mask=token_mask)
+                        z_prev, s_prev = trunk(
+                            z_in_t,
+                            pair_mask,
+                            s=s_in_t,
+                            token_mask=token_mask,
+                            mol_type=mol_type,
+                            asym_id=asym_id,
+                        )
                     else:
-                        z_prev = trunk(z_in_t, pair_mask)
+                        z_prev = trunk(z_in_t, pair_mask, mol_type=mol_type, asym_id=asym_id)
             elif use_ckpt:
                 if t == no_grad_loops and no_grad_loops > 0:
                     z_prev = z_prev.detach()
@@ -818,17 +986,36 @@ class ResidualRecurrence(nn.Module):
                                 pair_mask,
                                 s=self._recycle_s(s_0, s_p),
                                 token_mask=token_mask,
+                                mol_type=mol_type,
+                                asym_id=asym_id,
                             )
 
                         z_prev, s_prev = checkpoint(
-                            _step0_pf, z_prev, s_prev, inj0, s_init, use_reentrant=False
+                            _step0_pf,
+                            z_prev,
+                            s_prev,
+                            inj0,
+                            s_init,
+                            use_reentrant=False,
+                            context_fn=moe_checkpoint_context,
                         )
                     else:
 
                         def _step0(z_p: Tensor, inj_in: Tensor) -> Tensor:
-                            return trunk(self._recycle_z(inj_in, z_p), pair_mask)
+                            return trunk(
+                                self._recycle_z(inj_in, z_p),
+                                pair_mask,
+                                mol_type=mol_type,
+                                asym_id=asym_id,
+                            )
 
-                        z_prev = checkpoint(_step0, z_prev, inj0, use_reentrant=False)
+                        z_prev = checkpoint(
+                            _step0,
+                            z_prev,
+                            inj0,
+                            use_reentrant=False,
+                            context_fn=moe_checkpoint_context,
+                        )
                 elif pairformer:
                     assert s_init is not None and s_prev is not None
 
@@ -840,17 +1027,34 @@ class ResidualRecurrence(nn.Module):
                             pair_mask,
                             s=self._recycle_s(s_0, s_p),
                             token_mask=token_mask,
+                            mol_type=mol_type,
+                            asym_id=asym_id,
                         )
 
                     z_prev, s_prev = checkpoint(
-                        _step_pf, z_prev, s_prev, s_init, use_reentrant=False
+                        _step_pf,
+                        z_prev,
+                        s_prev,
+                        s_init,
+                        use_reentrant=False,
+                        context_fn=moe_checkpoint_context,
                     )
                 else:
 
                     def _step(z_p: Tensor, loop_idx: int = t) -> Tensor:
-                        return trunk(self._recycle_z(inject(loop_idx), z_p), pair_mask)
+                        return trunk(
+                            self._recycle_z(inject(loop_idx), z_p),
+                            pair_mask,
+                            mol_type=mol_type,
+                            asym_id=asym_id,
+                        )
 
-                    z_prev = checkpoint(_step, z_prev, use_reentrant=False)
+                    z_prev = checkpoint(
+                        _step,
+                        z_prev,
+                        use_reentrant=False,
+                        context_fn=moe_checkpoint_context,
+                    )
             else:
                 if t == no_grad_loops and no_grad_loops > 0:
                     z_prev = z_prev.detach()
@@ -863,9 +1067,16 @@ class ResidualRecurrence(nn.Module):
                 if pairformer:
                     assert s_init is not None and s_prev is not None
                     s_in_t = self._recycle_s(s_init, s_prev)
-                    z_prev, s_prev = trunk(z_in_t, pair_mask, s=s_in_t, token_mask=token_mask)
+                    z_prev, s_prev = trunk(
+                        z_in_t,
+                        pair_mask,
+                        s=s_in_t,
+                        token_mask=token_mask,
+                        mol_type=mol_type,
+                        asym_id=asym_id,
+                    )
                 else:
-                    z_prev = trunk(z_in_t, pair_mask)
+                    z_prev = trunk(z_in_t, pair_mask, mol_type=mol_type, asym_id=asym_id)
         return z_prev, s_prev
 
     def readout(self, z: Tensor, pair_mask: Tensor | None = None) -> Tensor:
@@ -900,6 +1111,8 @@ class NoRecurrence(nn.Module):
         s_init: Tensor | None = None,
         pair_mask: Tensor | None = None,
         token_mask: Tensor | None = None,
+        mol_type: Tensor | None = None,
+        asym_id: Tensor | None = None,
         num_loops: int = 1,
         grad_loops: int | None = None,
     ) -> tuple[Tensor, Tensor | None]:
@@ -910,9 +1123,16 @@ class NoRecurrence(nn.Module):
         if trunk.is_pairformer:
             if s_init is None:
                 raise ValueError("Pairformer trunk requires `s_init`.")
-            z_out, s_out = trunk(z_in, pair_mask, s=s_init, token_mask=token_mask)
+            z_out, s_out = trunk(
+                z_in,
+                pair_mask,
+                s=s_init,
+                token_mask=token_mask,
+                mol_type=mol_type,
+                asym_id=asym_id,
+            )
             return z_out, s_out
-        return trunk(z_in, pair_mask), None
+        return trunk(z_in, pair_mask, mol_type=mol_type, asym_id=asym_id), None
 
     def readout(self, z: Tensor, pair_mask: Tensor | None = None) -> Tensor:
         """Apply optional pair-only ``output_stack`` (identity when ``coda_blocks == 0``)."""
@@ -925,7 +1145,7 @@ def make_recurrence(
     config: FoldConfig,
 ) -> ContractiveRecurrence | ResidualRecurrence | NoRecurrence:
     """Construct the recurrence module selected by ``config.recurrence_type``."""
-    kw = pair_stack_kwargs(config)
+    kw = pair_stack_kwargs(config, force_dense_ffn=True)
     single_width = config.single_width if config.trunk_block_type == "pairformer" else None
     if config.recurrence_type == "contractive":
         return ContractiveRecurrence(

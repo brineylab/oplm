@@ -82,6 +82,7 @@ from oplm.fold.losses import (
     resolved_loss,
     smooth_lddt,
 )
+from oplm.fold.moe import moe_checkpoint_context
 from oplm.fold.permutation import align_chain_permutations
 from oplm.fold.trunk import (
     PairStack,
@@ -296,7 +297,9 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         self.input_embedder = InputsEmbedder(config)
         self.language_model = LanguageModelShim(config) if config.use_lm else None
         self.lm_encoder = (
-            PairStack.from_config(config.lm_encoder_blocks, config, force_pair_only=True)
+            PairStack.from_config(
+                config.lm_encoder_blocks, config, force_pair_only=True, force_dense_ffn=True
+            )
             if config.use_lm
             else None
         )
@@ -599,6 +602,8 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     s_init=s_init,
                     pair_mask=pair_mask,
                     token_mask=f.token_mask,
+                    mol_type=f.mol_type,
+                    asym_id=f.asym_id,
                     num_loops=loops,
                     grad_loops=cfg.recurrence_grad_loops
                     if (self.training and not freeze)
@@ -639,6 +644,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             token_mask=f.token_mask,
             num_samples=samples,
             s_trunk=s_trunk,
+            mol_type=f.mol_type,
             ref_pos=f.ref_pos,
             ref_space_uid=f.ref_space_uid,
         )
@@ -766,6 +772,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     token_mask=f.token_mask,
                     num_samples=1,
                     s_trunk=s_trunk,
+                    mol_type=f.mol_type,
                     ref_pos=f.ref_pos,
                     ref_space_uid=f.ref_space_uid,
                 )
@@ -837,7 +844,13 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                             return self.structure_head.denoise(x, tt, inp)
 
                     pred = (
-                        checkpoint(run, x_noisy[index], sigma[index], use_reentrant=False)
+                        checkpoint(
+                            run,
+                            x_noisy[index],
+                            sigma[index],
+                            use_reentrant=False,
+                            context_fn=moe_checkpoint_context,
+                        )
                         if use_ckpt
                         else run(x_noisy[index], sigma[index])
                     )

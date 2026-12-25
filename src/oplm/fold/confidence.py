@@ -217,7 +217,10 @@ class ConfidenceHead(nn.Module):
         self.dist_bin_pairwise_embed = nn.Embedding(config.confidence_dist_bins, p)
         self.input_embedder = ConfidenceInputEmbedder(config)
         self.folding_trunk = PairStack.from_config(
-            config.confidence_blocks, config, block_type=config.confidence_block_type
+            config.confidence_blocks,
+            config,
+            block_type=config.confidence_block_type,
+            force_dense_ffn=True,
         )
         if self.is_pairformer:
             self.s_init_proj = nn.Linear(

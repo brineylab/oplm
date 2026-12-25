@@ -798,10 +798,57 @@ def test_build_dataloader_explicit_pad_tokens_to_multiple(
     assert cfg.fold is not None
     cfg.fold.crop_size = 10
     cfg.fold.atom_bucket_multiple = 64
+
     cfg.fold.pad_tokens_to_multiple = 16
     batch = next(iter(FoldTask().build_dataloader(cfg)))
     assert batch.features.token_mask.shape[1] == 16
     assert batch.features.atom_mask.shape[1] % 64 == 0
+
+
+def test_init_from_permits_moe_bias_overrides_and_rejects_moe_shape_changes(
+    tmp_path: Path,
+) -> None:
+    base_model = {
+        **TINY_FOLD_MODEL,
+        "trunk_block_type": "pairformer",
+        "pair_ffn_type": "moe",
+        "single_ffn_type": "moe",
+        "diffusion_ffn_type": "moe",
+        "moe_num_routed": 4,
+        "moe_top_k": 2,
+    }
+    source = OplmForFolding(build_fold_config(FoldRunConfig(model=base_model), lm=tiny_lm()))
+    source.save_pretrained(tmp_path / "hf")
+
+    target = build_fold_config(
+        FoldRunConfig(
+            model={
+                **base_model,
+                "moe_diversity_floor": 2.5,
+                "moe_bias_lr_global": 5e-3,
+                "moe_bias_lr_group": 2e-4,
+                "moe_bias_leak": 0.95,
+                "moe_bias_clip": 0.1,
+            }
+        ),
+        lm=tiny_lm(),
+    )
+    loaded = load_initial_head(tmp_path / "hf", target)
+    assert loaded.config.moe_diversity_floor == 2.5
+    assert loaded.config.moe_bias_lr_global == 5e-3
+    assert loaded.config.moe_bias_lr_group == 2e-4
+    assert loaded.config.moe_bias_leak == 0.95
+    assert loaded.config.moe_bias_clip == 0.1
+    assert loaded.folding_trunk.layers[0].pair_transition.mlp.bias_lr_global == 5e-3
+    assert loaded.folding_trunk.layers[0].pair_transition.mlp.diversity_floor == 2.5
+    for k, v in source.state_dict().items():
+        assert torch.equal(v, loaded.state_dict()[k]), k
+
+    changed_routed = build_fold_config(
+        FoldRunConfig(model={**base_model, "moe_num_routed": 6}), lm=tiny_lm()
+    )
+    with pytest.raises(ValueError, match="moe_num_routed"):
+        load_initial_head(tmp_path / "hf", changed_routed)
 
 
 def test_fold_run_config_interaction_validation() -> None:

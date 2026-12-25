@@ -35,6 +35,7 @@ from oplm.fold.modeling_fold import (
     draw_num_loops,
     load_frozen_lm,
 )
+from oplm.fold.moe import sync_and_update_biases
 from oplm.training.initialization import resolve_initialization_source
 from oplm.training.task import StepResult
 
@@ -82,6 +83,11 @@ _STAGE_MUTABLE_FIELDS = (
     "inference_num_samples",
     "train_noise_log_mean",
     "train_noise_log_std",
+    "moe_diversity_floor",
+    "moe_bias_lr_global",
+    "moe_bias_lr_group",
+    "moe_bias_leak",
+    "moe_bias_clip",
 )
 _CONFIDENCE_ONLY_FIELDS = frozenset(
     {
@@ -478,6 +484,10 @@ class FoldTask:
         assert isinstance(out, FoldTrainOutput)
         self.last_batch_ids = list(batch.ids)
         return StepResult(loss=out.loss, tokens=out.tokens, samples=out.chains, metrics=out.metrics)
+
+    def after_optimizer_step(self, model: nn.Module, *, stepped: bool = True) -> dict[str, float]:
+        """All-reduce pending MoE routing counts and update router bias buffers."""
+        return sync_and_update_biases(_unwrap_model(model), stepped=stepped)
 
     def flops_per_token(self, cfg: OplmConfig) -> int | None:
         """No honest estimate: cost depends on crop, loops and samples."""

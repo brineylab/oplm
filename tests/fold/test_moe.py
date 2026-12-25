@@ -359,3 +359,194 @@ def test_router_output_head_and_muon_partition() -> None:
     for expert in (*wrapper.moe.shared_experts, *wrapper.moe.experts):
         assert id(expert.gate_up_proj.weight) in muon_ids
         assert id(expert.down_proj.weight) in muon_ids
+
+
+def _moe_fold_overrides(**overrides: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "use_lm": True,
+        "lm_hidden_size": 32,
+        "lm_num_hidden_states": 3,
+        "trunk_block_type": "pairformer",
+        "pair_ffn_type": "moe",
+        "single_ffn_type": "moe",
+        "diffusion_ffn_type": "moe",
+        "interaction_constraints_enabled": True,
+        "coda_blocks": 1,
+        "confidence_enabled": True,
+        "moe_num_shared": 1,
+        "moe_num_routed": 4,
+        "moe_top_k": 2,
+        "moe_diversity_floor": 4.0,
+        "moe_bias_lr_global": 0.02,
+        "moe_bias_lr_group": 0.01,
+    }
+    base.update(overrides)
+    return base
+
+
+def _moe_modules(module: nn.Module) -> list[tuple[str, GeometricMoE]]:
+    return [(name, m) for name, m in module.named_modules() if isinstance(m, GeometricMoE)]
+
+
+def test_fold_moe_scope_and_muon_partition() -> None:
+    from oplm.fold.modeling_fold import OplmForFolding
+    from tests.fold.helpers import tiny_fold_config
+
+    torch.manual_seed(0)
+    model = OplmForFolding(tiny_fold_config(**_moe_fold_overrides()))
+
+    # MoE lives in folding_trunk (pair + single) and structure_head.token_transformer only.
+    assert isinstance(model.folding_trunk.layers[0].pair_transition.mlp, GeometricMoE)
+    assert model.folding_trunk.layers[0].pair_transition.mlp.num_groups == 14
+    assert isinstance(model.folding_trunk.layers[0].single_transition.mlp, GeometricMoE)
+    assert model.folding_trunk.layers[0].single_transition.mlp.num_groups == 4
+    assert isinstance(model.structure_head.token_transformer.layers[0].mlp, GeometricMoE)
+    assert model.structure_head.token_transformer.layers[0].mlp.num_groups == 4
+
+    # All other stacks stay strictly dense (zero GeometricMoE instances).
+    assert model.lm_encoder is not None
+    assert model.confidence_head is not None
+    for label, sub in (
+        ("lm_encoder", model.lm_encoder),
+        ("parcae.output_stack", model.parcae.output_stack),
+        ("structure_head.conditioning", model.structure_head.conditioning),
+        ("structure_head.atom_encoder", model.structure_head.atom_encoder),
+        ("structure_head.atom_decoder", model.structure_head.atom_decoder),
+        ("confidence_head", model.confidence_head),
+    ):
+        assert _moe_modules(sub) == [], f"unexpected GeometricMoE in {label}"
+
+    # Buffers stay zero after HF post_init().
+    for name, moe in _moe_modules(model):
+        assert torch.equal(moe.bias_global, torch.zeros_like(moe.bias_global)), name
+        assert torch.equal(moe.bias_group, torch.zeros_like(moe.bias_group)), name
+
+    # Muon places every expert/shared_expert 2D linear weight in Muon and every router in AdamW.
+    groups = partition_optimizer_params(model, TrainConfig(optimizer="muon"))
+    muon_ids = {id(p) for g in groups.muon_groups for p in g.params}
+    adamw_ids = {id(p) for g in groups.adamw_groups for p in g.params}
+    for name, moe in _moe_modules(model):
+        assert id(moe.router.weight) in adamw_ids, f"{name}.router.weight not in AdamW"
+        assert id(moe.router.weight) not in muon_ids, f"{name}.router.weight leaked into Muon"
+        for expert in (*moe.shared_experts, *moe.experts):
+            assert id(expert.gate_up_proj.weight) in muon_ids, name
+            assert id(expert.down_proj.weight) in muon_ids, name
+
+
+def test_fold_moe_checkpointing_matches_uncheckpointed_counts(
+    parsed,
+) -> None:
+    import numpy as np
+
+    from oplm.fold.data.collate import collate_examples
+    from oplm.fold.data.featurize import featurize_complex
+    from oplm.fold.modeling_fold import OplmForFolding, TrainSettings
+    from tests.fold.helpers import tiny_fold_config, tiny_lm
+
+    torch.manual_seed(7)
+    cfg = tiny_fold_config(
+        **_moe_fold_overrides(
+            pair_dropout=0.0,
+            trunk_dropout=0.0,
+            lm_input_mask_fraction=0.0,
+            recurrence_grad_loops=2,
+            confidence_enabled=False,
+        )
+    )
+    plain = OplmForFolding(cfg).train()
+    plain.attach_lm(tiny_lm())
+    ckpt_model = copy.deepcopy(plain).train()
+    ckpt_model.gradient_checkpointing_enable()
+
+    ex = featurize_complex(parsed("1crn").select_tokens(np.arange(6)))
+    batch = collate_examples([ex], crop_size=8, pad_tokens_to_multiple=1)
+
+    settings_plain = TrainSettings(diffusion_samples=2, diffusion_microbatch=2)
+    settings_ckpt = TrainSettings(diffusion_samples=2, diffusion_microbatch=1)
+
+    torch.manual_seed(123)
+    out_plain = plain(batch.features, targets=batch.targets, train=settings_plain, num_loops=2)
+    out_plain.loss.backward()
+
+    torch.manual_seed(123)
+    out_ckpt = ckpt_model(batch.features, targets=batch.targets, train=settings_ckpt, num_loops=2)
+    out_ckpt.loss.backward()
+
+    torch.testing.assert_close(out_ckpt.loss, out_plain.loss, rtol=1e-5, atol=1e-5)
+    plain_moes = dict(_moe_modules(plain))
+    ckpt_moes = dict(_moe_modules(ckpt_model))
+    assert set(plain_moes) == set(ckpt_moes)
+    assert len(plain_moes) == 3
+    for name in plain_moes:
+        assert float(plain_moes[name]._pending_counts_global.sum().item()) > 0.0
+        assert torch.equal(
+            ckpt_moes[name]._pending_counts_global,
+            plain_moes[name]._pending_counts_global,
+        ), name
+        assert torch.equal(
+            ckpt_moes[name]._pending_counts_group,
+            plain_moes[name]._pending_counts_group,
+        ), name
+
+
+def test_fold_moe_trainer_updates_ema_biases_and_resumes(
+    tmp_path, fixture_dataset, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from safetensors.torch import load_file
+
+    from oplm.training.trainer import Trainer
+    from tests.fold.helpers import TINY_FOLD_MODEL, tiny_fold_run_cfg, tiny_lm
+    from tests.training.conftest import configure_accelerator_device
+
+    configure_accelerator_device("cpu", monkeypatch)
+    lm_dir = tmp_path / "lm"
+    tiny_lm().save_pretrained(lm_dir)
+
+    def make_cfg(out_dir, *, max_steps: int, resume_from: str | None = None):
+        cfg = tiny_fold_run_cfg(
+            out_dir,
+            fixture_dataset,
+            lm_dir,
+            max_steps=max_steps,
+            batch_size=1,
+            save_every=2,
+            ema_decay=0.5,
+            resume_from=resume_from,
+            seed=3,
+        )
+        cfg.train.optimizer = "muon"
+        assert cfg.fold is not None
+        cfg.fold.diffusion_samples = 2
+        cfg.fold.diffusion_microbatch = 1
+        cfg.fold.confidence_rollout_steps = 1
+        cfg.fold.model = {
+            **TINY_FOLD_MODEL,
+            **_moe_fold_overrides(
+                pair_ffn_type="moe",
+                single_ffn_type="moe",
+                diffusion_ffn_type="moe",
+                moe_diversity_floor=4.0,
+            ),
+        }
+        return cfg
+
+    trainer = Trainer(make_cfg(tmp_path / "run", max_steps=2))
+    trainer.train()
+
+    ckpt = tmp_path / "run" / "checkpoint-2"
+    live_sd = load_file(str(ckpt / "hf" / "model.safetensors"))
+    ema_sd = load_file(str(ckpt / "hf_ema" / "model.safetensors"))
+    bias_keys = sorted(k for k in live_sd if k.endswith(("bias_global", "bias_group")))
+    assert bias_keys
+    assert any(k.startswith("folding_trunk.") for k in bias_keys)
+    assert any(k.startswith("structure_head.token_transformer.") for k in bias_keys)
+    for key in bias_keys:
+        assert live_sd[key].abs().max().item() > 0.0, f"{key} did not update"
+        assert not torch.equal(live_sd[key], ema_sd[key]), (
+            f"{key} EMA buffer was overwritten with live buffer"
+        )
+
+    resumed = Trainer(make_cfg(tmp_path / "run", max_steps=3, resume_from=str(ckpt)))
+    assert resumed.global_step == 2 and int(resumed._ema.n_averaged) == 2
+    resumed.train()
+    assert resumed.global_step == 3 and int(resumed._ema.n_averaged) == 3

@@ -8,6 +8,7 @@ the fold model's parameters; this config records which LM the head was built aga
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from transformers import PretrainedConfig
@@ -20,7 +21,7 @@ _VALID_TRUNK_BLOCK_TYPES = ("pair_only", "pairformer")
 _VALID_CONFIDENCE_BLOCK_TYPES = ("pair_only", "pairformer")
 _VALID_NORM_TYPES = ("layernorm", "rmsnorm")
 _VALID_DROPOUT_MODES = ("row_shared", "line", "none")
-_VALID_FFN_TYPES = ("swiglu", "geglu", "relu2")
+_VALID_FFN_TYPES = ("swiglu", "geglu", "relu2", "moe")
 _VALID_RECURRENCE_TYPES = ("contractive", "residual", "none")
 _VALID_RECURRENCE_DISTRIBUTIONS = ("poisson", "uniform")
 _VALID_LM_MIX_TYPES = ("static_softmax", "input_gated", "last_layer")
@@ -83,6 +84,15 @@ class FoldConfig(PretrainedConfig):
         pair_ffn_type: str = "swiglu",
         single_ffn_type: str = "swiglu",
         diffusion_ffn_type: str = "swiglu",
+        moe_num_shared: int = 1,
+        moe_num_routed: int = 8,
+        moe_top_k: int = 2,
+        moe_expert_hidden_size: int | None = None,
+        moe_diversity_floor: float = 4.0,
+        moe_bias_lr_global: float = 1e-3,
+        moe_bias_lr_group: float = 1e-4,
+        moe_bias_leak: float = 0.99,
+        moe_bias_clip: float = 0.05,
         token_width: int = 768,
         inputs_token_width: int | None = None,
         atom_width: int = 128,
@@ -188,6 +198,15 @@ class FoldConfig(PretrainedConfig):
         self.pair_ffn_type = str(pair_ffn_type)
         self.single_ffn_type = str(single_ffn_type)
         self.diffusion_ffn_type = str(diffusion_ffn_type)
+        self.moe_num_shared = moe_num_shared
+        self.moe_num_routed = moe_num_routed
+        self.moe_top_k = moe_top_k
+        self.moe_expert_hidden_size = moe_expert_hidden_size
+        self.moe_diversity_floor = moe_diversity_floor
+        self.moe_bias_lr_global = moe_bias_lr_global
+        self.moe_bias_lr_group = moe_bias_lr_group
+        self.moe_bias_leak = moe_bias_leak
+        self.moe_bias_clip = moe_bias_clip
         self.token_width = int(token_width)
         self.inputs_token_width: int = (
             self.token_width // 2 if inputs_token_width is None else int(inputs_token_width)
@@ -313,6 +332,21 @@ class FoldConfig(PretrainedConfig):
     def relpos_feature_dim(self) -> int:
         """Width of the relative-position one-hot features."""
         return 2 * (2 * self.relpos_r_max + 2) + 1 + (2 * self.relpos_s_max + 2)
+
+    def moe_kwargs(self, *, num_groups: int) -> dict[str, Any]:
+        """Keyword arguments for :class:`~oplm.fold.moe.GeometricMoE`."""
+        return {
+            "num_shared": self.moe_num_shared,
+            "num_routed": self.moe_num_routed,
+            "top_k": self.moe_top_k,
+            "expert_hidden": self.moe_expert_hidden_size,
+            "num_groups": num_groups,
+            "diversity_floor": self.moe_diversity_floor,
+            "bias_lr_global": self.moe_bias_lr_global,
+            "bias_lr_group": self.moe_bias_lr_group,
+            "bias_leak": self.moe_bias_leak,
+            "bias_clip": self.moe_bias_clip,
+        }
 
     def _validate(self) -> None:
         if self.pair_width <= 0 or self.pair_width % 32:
@@ -472,3 +506,41 @@ class FoldConfig(PretrainedConfig):
         ):
             if getattr(self, name) not in valid:
                 raise ValueError(f"{name} must be one of {valid}; got {getattr(self, name)!r}.")
+        for name, min_val in (("moe_num_shared", 0), ("moe_num_routed", 1), ("moe_top_k", 1)):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+                raise ValueError(f"{name} must be an integer >= {min_val}; got {val!r}.")
+        if self.moe_top_k > self.moe_num_routed:
+            raise ValueError(
+                f"moe_top_k must be <= moe_num_routed ({self.moe_num_routed}); "
+                f"got {self.moe_top_k!r}."
+            )
+        if self.moe_expert_hidden_size is not None and (
+            isinstance(self.moe_expert_hidden_size, bool)
+            or not isinstance(self.moe_expert_hidden_size, int)
+            or self.moe_expert_hidden_size < 1
+        ):
+            raise ValueError(
+                "moe_expert_hidden_size must be an integer >= 1 or None; "
+                f"got {self.moe_expert_hidden_size!r}."
+            )
+        for name, min_val, strict_min, max_val in (
+            ("moe_diversity_floor", 0.0, True, None),
+            ("moe_bias_lr_global", 0.0, False, None),
+            ("moe_bias_lr_group", 0.0, False, None),
+            ("moe_bias_leak", 0.0, True, 1.0),
+            ("moe_bias_clip", 0.0, True, None),
+        ):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"{name} must be a finite float; got {val!r}.")
+            fval = float(val)
+            if not math.isfinite(fval):
+                raise ValueError(f"{name} must be finite; got {val!r}.")
+            if strict_min and fval <= min_val:
+                raise ValueError(f"{name} must be > {min_val}; got {val!r}.")
+            if not strict_min and fval < min_val:
+                raise ValueError(f"{name} must be >= {min_val}; got {val!r}.")
+            if max_val is not None and fval > max_val:
+                raise ValueError(f"{name} must be <= {max_val}; got {val!r}.")
+            setattr(self, name, fval)
