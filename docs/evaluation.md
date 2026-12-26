@@ -27,6 +27,8 @@ callbacks (`on_eval_end`); there are no eval output files.
 | `proteingym_clinical` | implemented | `auroc` | ProteinGym clinical pathogenicity (Pathogenic vs Benign) by per-position log-likelihood ratio (`masked_marginals`, `wt_marginals`, or `ctmc`). |
 | `proteingym_indels` | implemented | `spearman`, `auroc`, `top_k_precision` (+ `pooled_auroc` when `clinical: true`) | ProteinGym DMS or clinical indel variant-effect prediction via bidirectional CTMC rate ratio (`score_variants_ctmc`). |
 | `evo_bridge` | implemented | `loss`, `loss_mode1a`, `loss_mode1b`, `ins_del_ratio`, `rate_calibration_ratio`, `rate_cal_*`, `sub_aa_entropy`, `ins_aa_entropy`, `mode1a_budget_mae`, `ck_*`, `rollout_*` (+ optional `mini_tree_*`) | Held-out Layer 2 pair bridge loss (distance-bin, operation, and Mode 1a/1b breakdowns), calibration/entropy diagnostics, Chapman–Kolmogorov consistency, Mode 1b/1a rollout probes, and opt-in mini-tree evaluation. |
+| `fold_monomer` | implemented | `tm_score`, `lddt_ca`, `lddt`, `plddt`, `ptm`, `clash_rate`, `targets`, `failed` | Held-out monomer accuracy and clash rate on `OplmForFolding` models over `STRUCTURE_SCHEMA` v2 Parquet sets. |
+| `fold_complex` | implemented | `ptm`, `iptm`, `plddt`, `complex_iplddt`, `clash_rate`, `bisy_rmsd`, `lddt_pli`, `ligand_success`, `dockq`, `dockq_success`, `dockq_clash_free_success`, `oracle_*`, `targets`, `failed` | Held-out all-atom complex accuracy (Top-1 and Oracle; optional lazy `DockQ` via `oplm[fold-eval]`) on `OplmForFolding` models over `STRUCTURE_SCHEMA` v2 Parquet sets. |
 | `tape`, `proteinglue`, `everest` | stub | | Registered so configs parse; they raise `NotImplementedError` when run. |
 
 ### sequence
@@ -204,6 +206,16 @@ pair shards (`short`, `medium`, `deep`) on deterministic per-pair seeds (requiri
 
 Per-task keys are in [config.md](config.md), *evo_bridge*.
 
+### fold_monomer and fold_complex
+
+`fold_monomer` and `fold_complex` (`src/oplm/fold/eval/tasks.py`) evaluate `OplmForFolding`
+models on pre-tokenized `STRUCTURE_SCHEMA` v2 Parquet datasets (`fold_monomer` adds `clash_rate`;
+`fold_complex` adds symmetry-aware BiSyRMSD, lDDT-PLI, clash-penalized joint ligand success, and
+optional lazy `DockQ` via `oplm[fold-eval]`, reporting both Top-1 and Oracle metrics). Metric
+definitions and offline commands (`oplm fold eval --mode monomer|complex`) live in
+[FOLD.md, *Held-out evaluation*](FOLD.md#held-out-evaluation); per-task keys live in
+[config.md](config.md), *fold_monomer and fold_complex*.
+
 ## Scheduling during training
 
 When `data.eval` is non-empty the trainer builds an `Evaluator(cfg)`
@@ -334,5 +346,6 @@ Expect agreement with the in-loop numbers to about three decimal places, not bit
 per-rank batch counter; a run scored on 1 GPU and in-loop on 32 ranks differ by a few thousandths
 of loss. `structure` metrics are the same for any number of ranks.
 
-`fold_monomer` is not supported here: it scores an `OplmForFolding` model, which this command
-does not load.
+`fold_monomer` and `fold_complex` are not supported here: they score an `OplmForFolding` model,
+which this command does not load. Run them offline with `oplm fold eval --mode monomer|complex`
+([FOLD.md, *Offline evaluation and comparison*](FOLD.md#offline-evaluation-and-comparison)).

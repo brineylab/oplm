@@ -1,21 +1,29 @@
 """Sequence(s) -> ranked structure -> mmCIF (spec §10 M1 "predict/mmCIF").
 
-Ranking follows the ESMFold2 HF adapter's "best-ranked sample" convention: ipTM for complexes,
-pTM for monomers (upstream's own ``fold()`` returns samples unranked). mmCIF is written with
+Ranking uses a clash-penalized confidence composite: ``0.8 * ipTM + 0.2 * pTM - 100 * has_clash``
+for multi-chain complexes, and ``pTM - 100 * has_clash`` for monomers. mmCIF is written with
 gemmi; B-factors carry pLDDT × 100 (upstream's PDB writer leaves it on the 0–1 scale).
 """
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
+from torch.nn import functional as F
 
+from oplm.fold.clash import element_symbol
 from oplm.fold.data.ccd import PROTEIN_RES_TYPES
 from oplm.fold.data.featurize import ChainSpec, featurize
+from oplm.fold.data.inference_featurize import (
+    ComplexSpec,
+    featurize_inference_complex,
+    load_complex_spec,
+)
+from oplm.fold.data.vocab import MolType
 from oplm.fold.modeling_fold import FoldOutput
 
 if TYPE_CHECKING:
@@ -23,12 +31,14 @@ if TYPE_CHECKING:
 
     from torch import Tensor
 
+    from oplm.fold.confidence import ConfidenceOutput
     from oplm.fold.data.featurize import FoldFeatures
     from oplm.fold.modeling_fold import OplmForFolding
 
 __all__ = [
     "FoldResult",
     "fold",
+    "fold_complex",
     "parse_chain_arg",
     "prefer_expandable_segments",
     "rank_samples",
@@ -36,7 +46,6 @@ __all__ = [
 ]
 
 _RES_NAMES = {v: k for k, v in PROTEIN_RES_TYPES.items()}
-_ELEMENT_SYMBOLS = {6: "C", 7: "N", 8: "O", 16: "S"}
 
 
 @dataclass
@@ -59,6 +68,13 @@ class FoldResult:
     best_sample: int
     features: FoldFeatures
     output: FoldOutput
+    has_clash: bool = False
+    complex_iplddt: float = 0.0
+    ranking_score: float = 0.0
+    atom_residue_names: list[str] = field(default_factory=list)
+    atom_is_hetatm: list[bool] = field(default_factory=list)
+    chain_mol_types: list[int] = field(default_factory=list)
+    explicit_bonds: list[tuple[int, int]] = field(default_factory=list)
 
 
 def prefer_expandable_segments() -> None:
@@ -87,12 +103,106 @@ def parse_chain_arg(text: str, default_id: str) -> ChainSpec:
     return ChainSpec(seq.upper(), chain_id or default_id, copies=n)
 
 
+def _ranking_scores(conf: ConfidenceOutput, num_chains: int) -> Tensor:
+    base = 0.8 * conf.iptm + 0.2 * conf.ptm if num_chains > 1 else conf.ptm
+    return (base - 100.0 * conf.has_clash.float()).detach().cpu()
+
+
 def rank_samples(output: FoldOutput, num_chains: int) -> Tensor:
-    """Sample indices from best to worst: by ipTM for complexes, pTM otherwise."""
+    """Sample indices from best to worst: clash-penalized ipTM/pTM composite or pTM."""
     if output.confidence is None:
         return torch.arange(output.coords.shape[0], dtype=torch.long)
-    score = output.confidence.iptm if num_chains > 1 else output.confidence.ptm
-    return torch.argsort(score.detach().cpu(), descending=True)
+    return torch.argsort(_ranking_scores(output.confidence, num_chains), descending=True)
+
+
+def _pad_tokens(f: FoldFeatures, pad_to: int) -> FoldFeatures:
+    extra = pad_to - f.num_tokens
+    if extra <= 0:
+        return f
+
+    def pad(t: Tensor, value: int | bool = 0) -> Tensor:
+        return F.pad(t, (0, extra), value=value)
+
+    return replace(
+        f,
+        token_index=pad(f.token_index),
+        residue_index=pad(f.residue_index),
+        asym_id=pad(f.asym_id),
+        entity_id=pad(f.entity_id),
+        sym_id=pad(f.sym_id),
+        res_type=pad(f.res_type),
+        mol_type=pad(f.mol_type),
+        token_mask=pad(f.token_mask, False),
+        center_atom_idx=pad(f.center_atom_idx),
+        distogram_atom_idx=pad(f.distogram_atom_idx),
+        lm_rows=pad(f.lm_rows),
+        lm_positions=pad(f.lm_positions),
+    )
+
+
+def _run_and_rank(
+    model: OplmForFolding,
+    f: FoldFeatures,
+    *,
+    lm_hidden_states: Tensor | None,
+    num_samples: int,
+    num_loops: int | None,
+    num_steps: int | None,
+    seed: int | None,
+) -> tuple[FoldOutput, int, Tensor, Tensor, Tensor, Tensor, float, float, bool, float, float]:
+    device = model.device
+    generator = None if seed is None else torch.Generator(device=device).manual_seed(seed)
+    with torch.no_grad():
+        output = model(
+            f,
+            lm_hidden_states=lm_hidden_states,
+            num_loops=num_loops,
+            num_samples=num_samples,
+            num_steps=num_steps,
+            generator=generator,
+            return_pair_logits=False,
+        )
+    assert isinstance(output, FoldOutput), "fold() never passes targets"
+    real = f.atom_mask[0].cpu()
+    tok = f.token_mask[0].cpu()
+    conf = output.confidence
+    if conf is None:
+        best = 0
+        n_real = int(real.sum())
+        n_tok = int(tok.sum())
+        plddt_per_atom = torch.zeros(n_real, dtype=torch.float32)
+        plddt = torch.zeros(n_tok, dtype=torch.float32)
+        pae = torch.zeros((n_tok, n_tok), dtype=torch.float32)
+        ptm = 0.0
+        iptm = 0.0
+        has_clash = False
+        complex_iplddt = 0.0
+        ranking_score = 0.0
+    else:
+        scores = _ranking_scores(conf, len(f.chain_ids))
+        best = int(torch.argsort(scores, descending=True)[0])
+        plddt_per_atom = conf.plddt_per_atom[best].detach().cpu()[real]
+        plddt = conf.plddt[best].detach().cpu()[tok]
+        pae = conf.pae[best].detach().cpu()[tok][:, tok]
+        ptm = float(conf.ptm[best])
+        iptm = float(conf.iptm[best])
+        has_clash = bool(conf.has_clash[best].item())
+        complex_iplddt = float(conf.complex_iplddt[best])
+        ranking_score = float(scores[best])
+    coords = output.coords[best].detach().cpu()[real]
+    return (
+        output,
+        best,
+        coords,
+        plddt_per_atom,
+        plddt,
+        pae,
+        ptm,
+        iptm,
+        has_clash,
+        complex_iplddt,
+        ranking_score,
+    )
 
 
 def fold(
@@ -125,50 +235,41 @@ def fold(
     n_tokens = sum(len(c.sequence) * c.copies for c in chains)
     pad_to = None if pad_to_multiple is None else -(-n_tokens // pad_to_multiple) * pad_to_multiple
     f = featurize(chains, pad_tokens_to=pad_to)
-    generator = None
-    if seed is not None:
-        generator = torch.Generator(device=device).manual_seed(seed)
-    with torch.no_grad():
-        output = model(
-            f,
-            lm_hidden_states=lm_hidden_states,
-            num_loops=num_loops,
-            num_samples=num_samples,
-            num_steps=num_steps,
-            generator=generator,
-            return_pair_logits=False,
-        )
-    assert isinstance(output, FoldOutput), "fold() never passes targets"
-    order = rank_samples(output, f.num_chains)
-    best = int(order[0])
+    (
+        output,
+        best,
+        coords,
+        plddt_per_atom,
+        plddt,
+        pae,
+        ptm,
+        iptm,
+        has_clash,
+        complex_iplddt,
+        ranking_score,
+    ) = _run_and_rank(
+        model,
+        f,
+        lm_hidden_states=lm_hidden_states,
+        num_samples=num_samples,
+        num_loops=num_loops,
+        num_steps=num_steps,
+        seed=seed,
+    )
     real = f.atom_mask[0].cpu()
     tok = f.token_mask[0].cpu()
     atom_to_token = f.atom_to_token[0].cpu()[real]
-    conf = output.confidence
     name_chars = f.ref_atom_name_chars[0].cpu()[real].tolist()
-    if conf is None:
-        n_real = int(real.sum())
-        n_tok = int(tok.sum())
-        plddt_per_atom = torch.zeros(n_real, dtype=torch.float32)
-        plddt = torch.zeros(n_tok, dtype=torch.float32)
-        pae = torch.zeros((n_tok, n_tok), dtype=torch.float32)
-        ptm = 0.0
-        iptm = 0.0
-    else:
-        plddt_per_atom = conf.plddt_per_atom[best].detach().cpu()[real]
-        plddt = conf.plddt[best].detach().cpu()[tok]
-        pae = conf.pae[best].detach().cpu()[tok][:, tok]
-        ptm = float(conf.ptm[best])
-        iptm = float(conf.iptm[best])
+    residue_names = [_RES_NAMES[int(r)] for r in f.res_type[0].cpu()[tok].tolist()]
     return FoldResult(
         chain_ids=list(f.chain_ids),
         sequences=[c.sequence for c in chains for _ in range(c.copies)],
-        coords=output.coords[best].detach().cpu()[real],
+        coords=coords,
         atom_names=["".join(chr(int(c) + 32) for c in row).strip() for row in name_chars],
         atom_elements=f.ref_element[0].cpu()[real].tolist(),
         atom_chain_index=f.asym_id[0].cpu()[atom_to_token],
         atom_residue_index=f.residue_index[0].cpu()[atom_to_token],
-        residue_names=[_RES_NAMES[int(r)] for r in f.res_type[0].cpu()[tok].tolist()],
+        residue_names=residue_names,
         plddt_per_atom=plddt_per_atom,
         plddt=plddt,
         pae=pae,
@@ -177,28 +278,128 @@ def fold(
         best_sample=best,
         features=f,
         output=output,
+        has_clash=has_clash,
+        complex_iplddt=complex_iplddt,
+        ranking_score=ranking_score,
+        atom_residue_names=[residue_names[int(t)] for t in atom_to_token.tolist()],
+        atom_is_hetatm=[False] * int(real.sum()),
+        chain_mol_types=[int(MolType.PROTEIN)] * len(f.chain_ids),
+        explicit_bonds=[],
+    )
+
+
+def fold_complex(
+    model: OplmForFolding,
+    spec_or_path: ComplexSpec | str | Path,
+    *,
+    lm_hidden_states: Tensor | None = None,
+    num_samples: int = 1,
+    num_loops: int | None = None,
+    num_steps: int | None = None,
+    seed: int | None = None,
+    pad_to_multiple: int | None = None,
+    ccd_path: str | Path | None = None,
+) -> FoldResult:
+    """Featurize an all-atom complex recipe, run the model, rank samples, and unpad the best.
+
+    Raises:
+        ValueError: ``model`` is in train mode, the recipe is invalid, or a CCD code lacks data.
+        ImportError: A SMILES ligand or coordinate-less CCD entry requires ``rdkit``.
+    """
+    if model.training:
+        raise ValueError("fold_complex() requires an eval-mode model; call model.eval() first")
+    device = model.device
+    if pad_to_multiple is None and device.type == "cuda":
+        pad_to_multiple = 128
+    spec = (
+        load_complex_spec(spec_or_path) if isinstance(spec_or_path, (str, Path)) else spec_or_path
+    )
+    ic = featurize_inference_complex(spec, ccd_path=ccd_path)
+    if ic.features.interactions is not None and not model.config.interaction_constraints_enabled:
+        raise ValueError(
+            "recipe specifies interaction constraints ('sites'/'contacts'), but "
+            "model.config.interaction_constraints_enabled is False"
+        )
+    f = ic.features
+    if pad_to_multiple is not None:
+        pad_to = -(-f.num_tokens // pad_to_multiple) * pad_to_multiple
+        f = _pad_tokens(f, pad_to)
+    (
+        output,
+        best,
+        coords,
+        plddt_per_atom,
+        plddt,
+        pae,
+        ptm,
+        iptm,
+        has_clash,
+        complex_iplddt,
+        ranking_score,
+    ) = _run_and_rank(
+        model,
+        f,
+        lm_hidden_states=lm_hidden_states,
+        num_samples=num_samples,
+        num_loops=num_loops,
+        num_steps=num_steps,
+        seed=seed,
+    )
+    tok = f.token_mask[0].cpu()
+    center_idx = f.center_atom_idx[0].cpu()[tok].tolist()
+    residue_names = [ic.atom_residue_names[int(idx)] for idx in center_idx]
+    return FoldResult(
+        chain_ids=list(ic.chain_ids),
+        sequences=list(ic.sequences),
+        coords=coords,
+        atom_names=list(ic.atom_names),
+        atom_elements=list(ic.atom_elements),
+        atom_chain_index=ic.atom_chain_index,
+        atom_residue_index=ic.atom_residue_index,
+        residue_names=residue_names,
+        plddt_per_atom=plddt_per_atom,
+        plddt=plddt,
+        pae=pae,
+        ptm=ptm,
+        iptm=iptm,
+        best_sample=best,
+        features=f,
+        output=output,
+        has_clash=has_clash,
+        complex_iplddt=complex_iplddt,
+        ranking_score=ranking_score,
+        atom_residue_names=list(ic.atom_residue_names),
+        atom_is_hetatm=list(ic.atom_is_hetatm),
+        chain_mol_types=list(ic.chain_mol_types),
+        explicit_bonds=list(ic.explicit_bonds),
     )
 
 
 def write_mmcif(result: FoldResult, path: Path, *, name: str = "pred") -> Path:
-    """Write the best sample as mmCIF (one model; B-factor = pLDDT × 100)."""
+    """Write the best sample as mmCIF (one model; B-factor = pLDDT × 100; covalent links)."""
     import gemmi
 
     structure = gemmi.Structure()
     structure.name = name
     chains = {chain_id: gemmi.Chain(chain_id) for chain_id in result.chain_ids}
     residues: dict[tuple[int, int], gemmi.Residue] = {}
+    has_atom_res_names = bool(result.atom_residue_names)
+    has_hetatm = bool(result.atom_is_hetatm)
     for i in range(result.coords.shape[0]):
         key = (int(result.atom_chain_index[i]), int(result.atom_residue_index[i]))
-        if key not in residues:  # atoms are token-ordered, so the next residue is the next token
+        if key not in residues:
             res = gemmi.Residue()
-            res.name = result.residue_names[len(residues)]
+            res.name = (
+                result.atom_residue_names[i]
+                if has_atom_res_names
+                else result.residue_names[len(residues)]
+            )
             res.seqid = gemmi.SeqId(key[1] + 1, " ")
-            res.het_flag = "A"
+            res.het_flag = "H" if (has_hetatm and result.atom_is_hetatm[i]) else "A"
             residues[key] = res
         atom = gemmi.Atom()
         atom.name = result.atom_names[i]
-        atom.element = gemmi.Element(_ELEMENT_SYMBOLS.get(result.atom_elements[i], "X"))
+        atom.element = gemmi.Element(element_symbol(result.atom_elements[i]))
         atom.pos = gemmi.Position(*result.coords[i].tolist())
         atom.occ = 1.0
         atom.b_iso = float(result.plddt_per_atom[i]) * 100.0
@@ -210,6 +411,32 @@ def write_mmcif(result: FoldResult, path: Path, *, name: str = "pred") -> Path:
         model.add_chain(chain)
     structure.add_model(model)
     structure.setup_entities()
+    structure.assign_label_seq_id()
+    for bond_idx, (a_idx, b_idx) in enumerate(result.explicit_bonds, 1):
+        conn = gemmi.Connection()
+        conn.name = f"covale{bond_idx}"
+        conn.type = gemmi.ConnectionType.Covale
+        res_a = int(result.atom_residue_index[a_idx])
+        res_b = int(result.atom_residue_index[b_idx])
+        chain_a = result.chain_ids[int(result.atom_chain_index[a_idx])]
+        chain_b = result.chain_ids[int(result.atom_chain_index[b_idx])]
+        res_name_a = (
+            result.atom_residue_names[a_idx]
+            if has_atom_res_names
+            else residues[(int(result.atom_chain_index[a_idx]), res_a)].name
+        )
+        res_name_b = (
+            result.atom_residue_names[b_idx]
+            if has_atom_res_names
+            else residues[(int(result.atom_chain_index[b_idx]), res_b)].name
+        )
+        conn.partner1 = gemmi.AtomAddress(
+            chain_a, gemmi.SeqId(res_a + 1, " "), res_name_a, result.atom_names[a_idx]
+        )
+        conn.partner2 = gemmi.AtomAddress(
+            chain_b, gemmi.SeqId(res_b + 1, " "), res_name_b, result.atom_names[b_idx]
+        )
+        structure.connections.append(conn)
     path = Path(path)
     structure.make_mmcif_document().write_file(str(path))
     return path

@@ -61,6 +61,99 @@ def test_predict_cli_writes_a_cif(tmp_path: Path) -> None:
     assert out.exists() and "pTM" in plain(result.output)
 
 
+def test_predict_cli_input_recipe_and_ccd(tmp_path: Path) -> None:
+    import yaml
+
+    gemmi = pytest.importorskip("gemmi")
+    from oplm.fold import OplmForFolding
+
+    torch.manual_seed(0)
+    cfg = tiny_fold_config(
+        plddt_bins=10,
+        pae_bins=8,
+        pde_bins=8,
+        confidence_dist_bins=5,
+        distogram_bins=8,
+        inference_num_steps=2,
+        inference_num_loops=1,
+        lm_hidden_size=32,
+        lm_num_hidden_states=3,
+    )
+    OplmForFolding(cfg).save_pretrained(tmp_path / "head")
+    tiny_lm().save_pretrained(tmp_path / "lm")
+    ccd = tmp_path / "ccd.cif"
+    ccd.write_text(
+        "data_ZN\n"
+        "_chem_comp.id ZN\n"
+        "_chem_comp_atom.comp_id ZN\n"
+        "_chem_comp_atom.atom_id ZN\n"
+        "_chem_comp_atom.type_symbol ZN\n"
+        "_chem_comp_atom.charge 2\n"
+        "_chem_comp_atom.pdbx_model_Cartn_x_ideal 0.0\n"
+        "_chem_comp_atom.pdbx_model_Cartn_y_ideal 0.0\n"
+        "_chem_comp_atom.pdbx_model_Cartn_z_ideal 0.0\n"
+    )
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(
+        yaml.safe_dump(
+            {
+                "polymers": [{"chain_id": "A", "mol_type": "protein", "sequence": "MK"}],
+                "ligands": [{"chain_id": "Z", "ccd": "ZN"}],
+            }
+        )
+    )
+    out = tmp_path / "complex.cif"
+    args = [
+        "fold",
+        "predict",
+        "--input",
+        str(recipe),
+        "--ccd",
+        str(ccd),
+        "--model",
+        str(tmp_path / "head"),
+        "--lm",
+        str(tmp_path / "lm"),
+        "--out",
+        str(out),
+        "--seed",
+        "0",
+        "--device",
+        "cpu",
+    ]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    st = gemmi.read_structure(str(out))
+    assert {ch.name for ch in st[0]} == {"A", "Z"}
+    assert st[0][1][0].name == "ZN" and st[0][1][0][0].element.name == "Zn"
+
+
+def test_predict_cli_rejects_both_or_neither_chains_and_input(tmp_path: Path) -> None:
+    model_dir = tmp_path / "head"
+    out = tmp_path / "out.cif"
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text("{}")
+
+    neither = runner.invoke(app, ["fold", "predict", "--model", str(model_dir), "--out", str(out)])
+    assert neither.exit_code != 0
+
+    both = runner.invoke(
+        app,
+        [
+            "fold",
+            "predict",
+            "MKV",
+            "--input",
+            str(recipe),
+            "--model",
+            str(model_dir),
+            "--out",
+            str(out),
+        ],
+    )
+    assert both.exit_code != 0
+
+
 def test_oplm_train_runs_a_tiny_cpu_fold_run_from_a_config(
     tmp_path: Path, fixture_dataset: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -284,6 +377,65 @@ def test_compare_cli_prints_the_paired_difference(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     out = json.loads(result.output)
     assert out["n"] == 3.0 and out["mean_diff"] == pytest.approx(0.1)
+
+
+def test_eval_cli_complex_mode_and_invalid_mode(tmp_path: Path) -> None:
+    import pyarrow.parquet as pq
+
+    from oplm.fold.data.complex import complex_to_row, rows_to_table
+    from oplm.fold.eval.complex_eval import read_complex_scores
+    from tests.fold.eval.test_complex_eval import _make_protein_ligand_complex
+
+    ckpt, lm = _saved_head(tmp_path)
+    cplx_path = tmp_path / "complex_val.parquet"
+    comp = _make_protein_ligand_complex("cplx1", protein_seq="AC")
+    pq.write_table(rows_to_table([complex_to_row(comp)]), cplx_path)
+
+    out = tmp_path / "complex_eval"
+    res = runner.invoke(
+        app,
+        [
+            "fold",
+            "eval",
+            "--mode",
+            "complex",
+            "--model",
+            str(ckpt),
+            "--lm",
+            str(lm),
+            "--data",
+            f"val={cplx_path}",
+            "--out",
+            str(out),
+            "--device",
+            "cpu",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert (out / "scores.csv").is_file()
+    assert (out / "summary.json").is_file()
+    rows = read_complex_scores(out / "scores.csv")
+    assert len(rows) == 1 and rows[0].entry_id == "cplx1" and rows[0].status == "ok"
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["mode"] == "complex"
+    assert summary["target_sets"]["val"]["metrics"]["targets"] == 1.0
+
+    bad_mode = runner.invoke(
+        app,
+        [
+            "fold",
+            "eval",
+            "--mode",
+            "invalid",
+            "--model",
+            str(ckpt),
+            "--data",
+            str(cplx_path),
+            "--out",
+            str(tmp_path / "bad_out"),
+        ],
+    )
+    assert bad_mode.exit_code != 0 and "mode" in plain(bad_mode.output).lower()
 
 
 def test_training_memory_sweep_script_help() -> None:

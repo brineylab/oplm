@@ -220,9 +220,19 @@ def test_all_padding_row_is_finite() -> None:
             atom_mask=torch.stack([f.atom_mask[0], torch.zeros(A, dtype=torch.bool)]),
             asym_id=f.asym_id.expand(2, L),
         )
-    for name in ("plddt", "pae", "pde", "ptm", "iptm", "pair_chains_iptm", "complex_plddt"):
+    for name in (
+        "plddt",
+        "pae",
+        "pde",
+        "ptm",
+        "iptm",
+        "pair_chains_iptm",
+        "complex_plddt",
+        "complex_iplddt",
+    ):
         assert torch.isfinite(getattr(out, name)).all(), name
     assert out.ptm[1] == 0.0 and out.complex_plddt[1] == 0.0
+    assert out.complex_iplddt[1] == 0.0 and out.has_clash[1].item() is False
 
 
 def test_symmetrized_distogram() -> None:
@@ -248,8 +258,12 @@ def test_outputs_stay_fp32_under_outer_autocast() -> None:
         _, _, autocast = _run(head, cfg, chains, 2)
     for field in fields(ConfidenceOutput):
         got, want = getattr(autocast, field.name), getattr(plain, field.name)
-        assert got.dtype == torch.float32, field.name
-        torch.testing.assert_close(got, want, atol=1e-6, rtol=0), field.name
+        if field.name == "has_clash":
+            assert got.dtype == torch.bool, field.name
+            assert torch.equal(got, want), field.name
+        else:
+            assert got.dtype == torch.float32, field.name
+            torch.testing.assert_close(got, want, atol=1e-6, rtol=0), field.name
 
 
 def test_samples_are_scored_independently_and_keep_row_order() -> None:
@@ -464,6 +478,8 @@ def test_return_pair_logits_false_matches_scores_and_releases_sole_owner_z(
         "iptm",
         "pair_chains_iptm",
         "complex_plddt",
+        "complex_iplddt",
+        "has_clash",
     ):
         torch.testing.assert_close(
             getattr(slim_out, name), getattr(full_out, name), rtol=1e-5, atol=1e-5
@@ -600,3 +616,55 @@ def test_confidence_supports_24_atoms_per_token_slot_23() -> None:
     plddt_logits, _ = head._atom_readouts(single, a2t)
     assert plddt_logits[0, 23, 7] > 0
     assert plddt_logits[0, 22, 7] == 0
+
+
+def test_confidence_head_populates_has_clash_and_complex_iplddt() -> None:
+    cfg = _cfg()
+    torch.manual_seed(0)
+    head = ConfidenceHead(cfg).eval()
+    f = featurize([ChainSpec("MKV", "A"), ChainSpec("GG", "B")])
+    L, A = f.num_tokens, f.num_atoms
+    coords = torch.zeros(1, A, 3)
+    coords[0, :24] = torch.tensor([0.0, 0.0, 0.0])
+    coords[0, 24:] = torch.tensor([0.5, 0.0, 0.0])
+    with torch.no_grad():
+        out = head(
+            s_inputs=torch.randn(1, L, cfg.single_inputs_width),
+            z=torch.randn(1, L, L, cfg.pair_width),
+            relpos=torch.zeros(1, L, L, cfg.pair_width),
+            coords=coords,
+            distogram_atom_idx=f.distogram_atom_idx,
+            token_mask=f.token_mask,
+            atom_to_token=f.atom_to_token,
+            atom_mask=f.atom_mask,
+            asym_id=f.asym_id,
+            ref_element=f.ref_element,
+        )
+    assert out.has_clash.dtype == torch.bool and out.has_clash.tolist() == [True]
+    assert out.complex_iplddt.shape == (1,) and torch.isfinite(out.complex_iplddt).all()
+
+    # Bonding the clashing atoms removes the clash flag.
+    bond_a = torch.zeros(1, 24 * 8, dtype=torch.long)
+    bond_b = torch.zeros(1, 24 * 8, dtype=torch.long)
+    k = 0
+    for i in range(24):
+        for j in range(24, 32):
+            bond_a[0, k], bond_b[0, k] = i, j
+            k += 1
+    with torch.no_grad():
+        out_bonded = head(
+            s_inputs=torch.randn(1, L, cfg.single_inputs_width),
+            z=torch.randn(1, L, L, cfg.pair_width),
+            relpos=torch.zeros(1, L, L, cfg.pair_width),
+            coords=coords,
+            distogram_atom_idx=f.distogram_atom_idx,
+            token_mask=f.token_mask,
+            atom_to_token=f.atom_to_token,
+            atom_mask=f.atom_mask,
+            asym_id=f.asym_id,
+            ref_element=f.ref_element,
+            atom_bonds_src=bond_a,
+            atom_bonds_dst=bond_b,
+            atom_bonds_mask=torch.ones(1, k, dtype=torch.bool),
+        )
+    assert out_bonded.has_clash.tolist() == [False]

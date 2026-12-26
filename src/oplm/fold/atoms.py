@@ -26,6 +26,7 @@ from torch.utils.checkpoint import checkpoint
 
 from oplm.fold.attention import sliding_window_attention
 from oplm.fold.ffn import make_fold_ffn, make_fold_norm, map_rows
+from oplm.fold.interactions import InteractionConstraintEmbedder, interaction_constraint_rows
 from oplm.fold.pair import RelativePositionEncoding, token_bond_rows
 
 if TYPE_CHECKING:
@@ -457,6 +458,11 @@ class InputsEmbedder(nn.Module):
             config.pair_width, r_max=config.relpos_r_max, s_max=config.relpos_s_max
         )
         self.token_bonds_proj = nn.Linear(1, config.pair_width, bias=False)
+        self.interaction_embedder = (
+            InteractionConstraintEmbedder(config.pair_width)
+            if config.interaction_constraints_enabled
+            else None
+        )
         self.gradient_checkpointing = False
 
     def rope(self, features: FoldFeatures) -> tuple[Tensor, Tensor]:
@@ -515,9 +521,15 @@ class InputsEmbedder(nn.Module):
                 bonds = token_bond_rows(
                     f.token_bonds_src, f.token_bonds_dst, f.token_bonds_mask, n_tok, sl
                 )
-                return out + self.token_bonds_proj(bonds.to(self.token_bonds_proj.weight.dtype)).to(
+                out = out + self.token_bonds_proj(bonds.to(self.token_bonds_proj.weight.dtype)).to(
                     out.dtype
                 )
+                if self.interaction_embedder is not None:
+                    c_rows = interaction_constraint_rows(
+                        f.interactions, f.asym_id, n_tok, sl, token_mask=f.token_mask
+                    )
+                    out = out + self.interaction_embedder(c_rows).to(out.dtype)
+                return out
 
             return map_rows(rows, n_tok, cfg.inference_chunk_size)
 

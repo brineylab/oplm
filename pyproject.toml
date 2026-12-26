@@ -73,6 +73,14 @@ fold = [
     # mmCIF output (oplm.fold.predict.write_mmcif).
     "gemmi>=0.7",
 ]
+fold-chem = [
+    # Optional RDKit dependency for SMILES conformer generation and CCD fallback coords.
+    "rdkit",
+]
+fold-eval = [
+    # Optional DockQ dependency for multimer complex evaluation.
+    "DockQ",
+]
 esmc = [
     # Temporary frozen ESM-C stand-in for pilot fold runs before an OPLM checkpoint is ready
     # (oplm.fold.esmc; docs/FOLD.md, *Model and prediction*). Needs Python >= 3.12 and

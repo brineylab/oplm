@@ -35,6 +35,7 @@ from oplm.fold.attention import (
     sliding_window_block_mask,
 )
 from oplm.fold.ffn import Transition, make_fold_ffn, make_fold_norm, map_rows
+from oplm.fold.moe import modality_1d_groups, moe_checkpoint_context
 from oplm.fold.trunk import cuda_bf16_autocast, fp32_autocast_off
 
 if TYPE_CHECKING:
@@ -156,10 +157,12 @@ class DiffusionBlock(nn.Module):
         self.pair_bias_proj = nn.Linear(p, config.diffusion_heads, bias=False)
         self.attn_gate = _output_gate(w)
         self.post_attention_layernorm = AdaptiveLayerNorm(w, w, norm_type=config.norm_type, eps=eps)
+        self._mlp_is_moe = config.diffusion_ffn_type == "moe"
         self.mlp = make_fold_ffn(
             w,
             config.diffusion_transition_multiplier * w,
             ffn_type=config.diffusion_ffn_type,
+            moe_kwargs=config.moe_kwargs(num_groups=4) if self._mlp_is_moe else None,
         )
         self.mlp_gate = _output_gate(w)
 
@@ -176,6 +179,7 @@ class DiffusionBlock(nn.Module):
         block_mask: BlockMask | None = None,
         *,
         pair_bias: Tensor | None = None,
+        mol_type: Tensor | None = None,
     ) -> Tensor:
         if pair_bias is None:
             if z is None:
@@ -187,7 +191,12 @@ class DiffusionBlock(nn.Module):
         attn = self.self_attn(x, bias, token_mask, block_mask) * token_mask[..., None].to(a.dtype)
         a = a + torch.sigmoid(self.attn_gate(s)) * attn
         x = self.post_attention_layernorm(a, s)
-        return a + torch.sigmoid(self.mlp_gate(s)) * self.mlp(x)
+        if self._mlp_is_moe:
+            group_ids = modality_1d_groups(mol_type) if mol_type is not None else None
+            mlp_out = self.mlp(x, group_ids=group_ids, valid_mask=token_mask)
+        else:
+            mlp_out = self.mlp(x)
+        return a + torch.sigmoid(self.mlp_gate(s)) * mlp_out
 
 
 class DiffusionTransformer(nn.Module):
@@ -243,6 +252,7 @@ class DiffusionTransformer(nn.Module):
         block_mask: BlockMask | None = None,
         *,
         pair_biases: Tensor | None = None,
+        mol_type: Tensor | None = None,
     ) -> Tensor:
         use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
         for idx, layer in enumerate(self.layers):
@@ -256,11 +266,27 @@ class DiffusionTransformer(nn.Module):
                     pb_in: Tensor | None,
                     blk: nn.Module = layer,
                 ) -> Tensor:
-                    return blk(a_in, s_in, z_in, token_mask, block_mask, pair_bias=pb_in)
+                    return blk(
+                        a_in,
+                        s_in,
+                        z_in,
+                        token_mask,
+                        block_mask,
+                        pair_bias=pb_in,
+                        mol_type=mol_type,
+                    )
 
-                a = checkpoint(_block, a, s, z, pb, use_reentrant=False)
+                a = checkpoint(
+                    _block,
+                    a,
+                    s,
+                    z,
+                    pb,
+                    use_reentrant=False,
+                    context_fn=moe_checkpoint_context,
+                )
             else:
-                a = layer(a, s, z, token_mask, block_mask, pair_bias=pb)
+                a = layer(a, s, z, token_mask, block_mask, pair_bias=pb, mol_type=mol_type)
         return a
 
 
@@ -351,6 +377,7 @@ class DenoiserInputs:
     atom_to_token: Tensor
     token_mask: Tensor  # (B·S, L) bool
     s_trunk: Tensor | None = None  # (B·S, L, single_width) for pairformer trunks
+    mol_type: Tensor | None = None  # (B·S, L) modality IDs for MoE routing
     token_block_mask: BlockMask | None = None
     atom_block_mask: BlockMask | None = None
 
@@ -438,6 +465,9 @@ class StructureHead(nn.Module):
         self.sigma_data = config.sigma_data
         eps, nt = config.layer_norm_eps, config.norm_type
         diff_atom_w = config.resolved_diffusion_atom_width
+        atom_ffn_type = (
+            "swiglu" if config.diffusion_ffn_type == "moe" else config.diffusion_ffn_type
+        )
         self.conditioning = DiffusionConditioning(config)
         self.coords_linear = nn.Linear(3, diff_atom_w, bias=False)
         self.atom_encoder = AtomEncoder(
@@ -448,7 +478,7 @@ class StructureHead(nn.Module):
             atom_width=diff_atom_w,
             atom_attn_dtype=config.atom_attn_dtype,
             ffn_hidden=config.atom_ffn_hidden_size,
-            ffn_type=config.diffusion_ffn_type,
+            ffn_type=atom_ffn_type,
             norm_type=nt,
         )
         self.single_to_token = nn.Linear(config.token_width, config.token_width, bias=False)
@@ -472,7 +502,7 @@ class StructureHead(nn.Module):
             atom_width=diff_atom_w,
             atom_attn_dtype=config.atom_attn_dtype,
             ffn_hidden=config.atom_ffn_hidden_size,
-            ffn_type=config.diffusion_ffn_type,
+            ffn_type=atom_ffn_type,
             norm_type=nt,
         )
 
@@ -489,6 +519,7 @@ class StructureHead(nn.Module):
         token_mask: Tensor,
         num_samples: int,
         s_trunk: Tensor | None = None,
+        mol_type: Tensor | None = None,
         ref_pos: Tensor | None = None,
         ref_space_uid: Tensor | None = None,
     ) -> DenoiserInputs:
@@ -534,6 +565,7 @@ class StructureHead(nn.Module):
                 atom_to_token=atom_to_token,
                 token_mask=token_mask,
                 s_trunk=s_trunk if cfg.trunk_block_type == "pairformer" else None,
+                mol_type=mol_type,
                 token_block_mask=pair_bias_block_mask(token_mask) if flex else None,
                 atom_block_mask=(
                     sliding_window_block_mask(atom_mask, cfg.atom_window // 2) if flex else None
@@ -569,6 +601,7 @@ class StructureHead(nn.Module):
                 atom_to_token=rep(inp.atom_to_token),
                 token_mask=token_mask_s,
                 s_trunk=None if inp.s_trunk is None else rep(inp.s_trunk),
+                mol_type=None if inp.mol_type is None else rep(inp.mol_type),
                 token_block_mask=pair_bias_block_mask(token_mask_s) if flex else None,
                 atom_block_mask=(
                     sliding_window_block_mask(atom_mask_s, self.config.atom_window // 2)
@@ -614,6 +647,7 @@ class StructureHead(nn.Module):
                     inp.token_mask,
                     inp.token_block_mask,
                     pair_biases=inp.pair_biases,
+                    mol_type=inp.mol_type,
                 )
             else:
                 assert self.edr_norm is not None and self.edr_proj is not None
@@ -634,6 +668,7 @@ class StructureHead(nn.Module):
                                     inp.token_mask,
                                     inp.token_block_mask,
                                     pair_biases=inp.pair_biases,
+                                    mol_type=inp.mol_type,
                                 )
                                 previous = torch.where(high, out_p, torch.zeros_like(out_p))
                 # Unconditional final pass keeps edr_norm/edr_proj connected under DDP even when
@@ -645,6 +680,7 @@ class StructureHead(nn.Module):
                     inp.token_mask,
                     inp.token_block_mask,
                     pair_biases=inp.pair_biases,
+                    mol_type=inp.mol_type,
                 )
             a = self.token_norm(a)
             r_update = self.atom_decoder(

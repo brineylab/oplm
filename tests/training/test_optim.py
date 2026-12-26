@@ -1094,3 +1094,43 @@ def test_fold_headwise_muon_validates_head_divisibility() -> None:
 
     with pytest.raises(ValueError, match="heads=3"):
         partition_optimizer_params(_FakeFold(), TrainConfig(optimizer="muon", muon_per_head=True))
+
+
+def test_fold_moe_muon_partition_routes_experts_to_muon_and_routers_to_adamw() -> None:
+    """Fold MoE expert weights land on Muon while routers stay on AdamW with full coverage."""
+    from oplm.fold.modeling_fold import OplmForFolding
+    from oplm.fold.moe import GeometricMoE
+    from tests.fold.helpers import tiny_fold_config
+
+    model = OplmForFolding(
+        tiny_fold_config(
+            trunk_block_type="pairformer",
+            pair_ffn_type="moe",
+            single_ffn_type="moe",
+            diffusion_ffn_type="moe",
+            moe_num_shared=1,
+            moe_num_routed=4,
+            moe_top_k=2,
+        )
+    )
+    id_to_name = {id(p): n for n, p in model.named_parameters()}
+    groups = partition_optimizer_params(model, TrainConfig(optimizer="muon"))
+    muon_ids = {id(p) for p in _muon_params(groups)}
+    adamw_ids = {id(p) for g in groups.adamw_groups for p in g.params}
+    all_grouped = [
+        *_muon_params(groups),
+        *groups.adamw_decay_params,
+        *groups.adamw_no_decay_params,
+    ]
+    trainable_ids = {id(p) for p in model.parameters() if p.requires_grad}
+    assert len(all_grouped) == len(set(id(p) for p in all_grouped))
+    assert {id(p) for p in all_grouped} == trainable_ids
+
+    moes = [(n, m) for n, m in model.named_modules() if isinstance(m, GeometricMoE)]
+    assert len(moes) == 3
+    for name, moe in moes:
+        assert id(moe.router.weight) in adamw_ids, name
+        assert id(moe.router.weight) not in muon_ids, name
+        for expert in (*moe.shared_experts, *moe.experts):
+            for proj in (expert.gate_up_proj.weight, expert.down_proj.weight):
+                assert id(proj) in muon_ids, f"{id_to_name[id(proj)]} missing from Muon"

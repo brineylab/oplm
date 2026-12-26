@@ -74,6 +74,8 @@ def test_training_forward_returns_loss_metrics_and_counts(batch: FoldBatch) -> N
         "pae",
         "resolved",
         "bond",
+        "interaction_site",
+        "interaction_contact",
         "loops",
         "sigma_mean",
     }

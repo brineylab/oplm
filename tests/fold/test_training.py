@@ -798,10 +798,123 @@ def test_build_dataloader_explicit_pad_tokens_to_multiple(
     assert cfg.fold is not None
     cfg.fold.crop_size = 10
     cfg.fold.atom_bucket_multiple = 64
+
     cfg.fold.pad_tokens_to_multiple = 16
     batch = next(iter(FoldTask().build_dataloader(cfg)))
     assert batch.features.token_mask.shape[1] == 16
     assert batch.features.atom_mask.shape[1] % 64 == 0
+
+
+def test_init_from_permits_moe_bias_overrides_and_rejects_moe_shape_changes(
+    tmp_path: Path,
+) -> None:
+    base_model = {
+        **TINY_FOLD_MODEL,
+        "trunk_block_type": "pairformer",
+        "pair_ffn_type": "moe",
+        "single_ffn_type": "moe",
+        "diffusion_ffn_type": "moe",
+        "moe_num_routed": 4,
+        "moe_top_k": 2,
+    }
+    source = OplmForFolding(build_fold_config(FoldRunConfig(model=base_model), lm=tiny_lm()))
+    source.save_pretrained(tmp_path / "hf")
+
+    target = build_fold_config(
+        FoldRunConfig(
+            model={
+                **base_model,
+                "moe_diversity_floor": 2.5,
+                "moe_bias_lr_global": 5e-3,
+                "moe_bias_lr_group": 2e-4,
+                "moe_bias_leak": 0.95,
+                "moe_bias_clip": 0.1,
+            }
+        ),
+        lm=tiny_lm(),
+    )
+    loaded = load_initial_head(tmp_path / "hf", target)
+    assert loaded.config.moe_diversity_floor == 2.5
+    assert loaded.config.moe_bias_lr_global == 5e-3
+    assert loaded.config.moe_bias_lr_group == 2e-4
+    assert loaded.config.moe_bias_leak == 0.95
+    assert loaded.config.moe_bias_clip == 0.1
+    assert loaded.folding_trunk.layers[0].pair_transition.mlp.bias_lr_global == 5e-3
+    assert loaded.folding_trunk.layers[0].pair_transition.mlp.diversity_floor == 2.5
+    for k, v in source.state_dict().items():
+        assert torch.equal(v, loaded.state_dict()[k]), k
+
+    changed_routed = build_fold_config(
+        FoldRunConfig(model={**base_model, "moe_num_routed": 6}), lm=tiny_lm()
+    )
+    with pytest.raises(ValueError, match="moe_num_routed"):
+        load_initial_head(tmp_path / "hf", changed_routed)
+
+
+def test_fold_run_config_interaction_validation() -> None:
+    cfg = FoldRunConfig(
+        loss_interaction_site=0.5,
+        loss_interaction_contact=0.25,
+        interaction_none_prob=0.4,
+        interaction_single_site_prob=0.3,
+        interaction_random_site_prob=0.2,
+        interaction_contact_prob=0.1,
+    )
+    assert cfg.loss_interaction_site == 0.5
+    assert cfg.loss_interaction_contact == 0.25
+    with pytest.raises(ValueError, match="loss_interaction_site"):
+        FoldRunConfig(loss_interaction_site=-0.1)
+    with pytest.raises(ValueError, match="loss_interaction_contact"):
+        FoldRunConfig(loss_interaction_contact=float("nan"))
+    with pytest.raises(ValueError, match="interaction_none_prob"):
+        FoldRunConfig(interaction_none_prob=-0.1)
+    with pytest.raises(ValueError, match="sum to 1"):
+        FoldRunConfig(
+            interaction_none_prob=0.5,
+            interaction_single_site_prob=0.2,
+            interaction_random_site_prob=0.2,
+            interaction_contact_prob=0.2,
+        )
+
+
+def test_trainer_two_steps_with_interaction_constraints_enabled(
+    tmp_path: Path, parsed, lm_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from oplm.training.trainer import Trainer
+
+    configure_accelerator_device("cpu", monkeypatch)
+    shard_dir = tmp_path / "ic_shards"
+    shard_dir.mkdir()
+    mc = _make_all_atom_multimer(
+        parsed("1crn").select_tokens(np.arange(6)), entry_id="ic_demo", n_rna=2
+    )
+    pq.write_table(
+        rows_to_table([complex_to_row(mc)]),
+        shard_dir / "shard-00000.parquet",
+        row_group_size=1,
+    )
+    cfg = tiny_fold_run_cfg(
+        tmp_path / "ic_run", shard_dir, lm_dir, max_steps=2, batch_size=1, lr=1e-3
+    )
+    assert cfg.fold is not None and cfg.fold.model is not None
+    cfg.fold.crop_size = 32
+    cfg.fold.diffusion_samples = 2
+    cfg.fold.confidence_rollout_steps = 1
+    cfg.fold.loss_interaction_site = 0.5
+    cfg.fold.loss_interaction_contact = 0.5
+    cfg.fold.interaction_none_prob = 0.0
+    cfg.fold.interaction_single_site_prob = 0.5
+    cfg.fold.interaction_random_site_prob = 0.0
+    cfg.fold.interaction_contact_prob = 0.5
+    cfg.fold.model = {**cfg.fold.model, "interaction_constraints_enabled": True}
+
+    cb = FullRecordingCallback()
+    Trainer(cfg, callbacks=[cb]).train()
+    assert len(cb.train_logs) == 2
+    for _, metrics in cb.train_logs:
+        assert math.isfinite(metrics["train/loss"])
+        assert "train/interaction_site" in metrics
+        assert "train/interaction_contact" in metrics
 
 
 def test_step_draws_rank_identical_edr_passes_and_uniform_loops(

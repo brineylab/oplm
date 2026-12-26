@@ -383,3 +383,69 @@ def test_two_rank_all_atom_multimer_ddp_step_with_bonds_and_homomers(
         assert all(val >= 0.0 for val in res[rank]["bond_losses"])
     assert res[0]["ids"] != res[1]["ids"]
     assert res[0]["loops"] == res[1]["loops"]
+
+
+def test_two_rank_moe_muon_ema_biases_stay_identical(tmp_path: Path, fixture_dataset: Path) -> None:
+    """Two-rank gloo DDP keeps MoE parameters, router biases, and EMA buffers rank-identical."""
+    import torch
+
+    lm_dir = tmp_path / "lm"
+    tiny_lm().save_pretrained(lm_dir)
+    cfg = tiny_fold_run_cfg(
+        tmp_path / "moe_ddp",
+        fixture_dataset,
+        lm_dir,
+        max_steps=2,
+        batch_size=1,
+        ema_decay=0.5,
+    )
+    cfg.train.optimizer = "muon"
+    assert cfg.fold is not None and cfg.fold.model is not None
+    cfg.fold.diffusion_samples = 2
+    cfg.fold.diffusion_microbatch = 1
+    cfg.fold.confidence_rollout_steps = 1
+    cfg.fold.model = {
+        **cfg.fold.model,
+        "trunk_block_type": "pairformer",
+        "pair_ffn_type": "moe",
+        "single_ffn_type": "moe",
+        "diffusion_ffn_type": "moe",
+        "interaction_constraints_enabled": True,
+        "moe_num_shared": 1,
+        "moe_num_routed": 4,
+        "moe_top_k": 2,
+        "moe_diversity_floor": 4.0,
+        "moe_bias_lr_global": 0.02,
+        "moe_bias_lr_group": 0.01,
+    }
+    out_dir = tmp_path / "moe_ddp_result"
+    res = _launch(cfg, out_dir)
+    for rank in (0, 1):
+        assert res[rank]["is_ddp"] and res[rank]["world_size"] == 2
+        assert res[rank]["all_losses_finite"]
+        assert res[rank]["ema_n_averaged"] == 2
+    assert res[0]["ids"] != res[1]["ids"]
+    assert res[0]["loops"] == res[1]["loops"]
+
+    s0 = torch.load(out_dir / "rank0_state.pt", weights_only=True)
+    s1 = torch.load(out_dir / "rank1_state.pt", weights_only=True)
+    assert s0["biases"] and set(s0["biases"]) == set(s1["biases"])
+    assert set(s0["params"]) == set(s1["params"])
+    assert s0["ema_biases"] is not None and s1["ema_biases"] is not None
+    assert s0["ema_params"] is not None and s1["ema_params"] is not None
+
+    for key in s0["params"]:
+        torch.testing.assert_close(s0["params"][key], s1["params"][key], msg=f"param {key}")
+    for key in s0["ema_params"]:
+        torch.testing.assert_close(
+            s0["ema_params"][key], s1["ema_params"][key], msg=f"ema param {key}"
+        )
+    for key in s0["biases"]:
+        assert s0["biases"][key].abs().max().item() > 0.0, f"{key} did not update"
+        torch.testing.assert_close(s0["biases"][key], s1["biases"][key], msg=f"bias {key}")
+        torch.testing.assert_close(
+            s0["ema_biases"][key], s1["ema_biases"][key], msg=f"ema bias {key}"
+        )
+        assert not torch.equal(s0["biases"][key], s0["ema_biases"][key]), (
+            f"{key} EMA buffer matched live buffer identically"
+        )

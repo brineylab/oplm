@@ -35,6 +35,7 @@ from oplm.fold.modeling_fold import (
     draw_num_loops,
     load_frozen_lm,
 )
+from oplm.fold.moe import sync_and_update_biases
 from oplm.training.initialization import resolve_initialization_source
 from oplm.training.task import StepResult
 
@@ -82,6 +83,11 @@ _STAGE_MUTABLE_FIELDS = (
     "inference_num_samples",
     "train_noise_log_mean",
     "train_noise_log_std",
+    "moe_diversity_floor",
+    "moe_bias_lr_global",
+    "moe_bias_lr_group",
+    "moe_bias_leak",
+    "moe_bias_clip",
 )
 _CONFIDENCE_ONLY_FIELDS = frozenset(
     {
@@ -209,9 +215,14 @@ def load_initial_head(source: Path | str, target: FoldConfig) -> OplmForFolding:
     saved = FoldConfig.from_pretrained(path, local_files_only=True)
     enable_edr = (not saved.edr_enabled) and target.edr_enabled
     enable_confidence = (not saved.confidence_enabled) and target.confidence_enabled
+    enable_interactions = (
+        not saved.interaction_constraints_enabled
+    ) and target.interaction_constraints_enabled
     mutable = set(_LM_RUN_FIELDS) | set(_STAGE_MUTABLE_FIELDS)
     if enable_edr:
         mutable.add("edr_enabled")
+    if enable_interactions:
+        mutable.add("interaction_constraints_enabled")
     if enable_confidence:
         mutable.add("confidence_enabled")
         mutable.update(_CONFIDENCE_ONLY_FIELDS)
@@ -231,6 +242,7 @@ def load_initial_head(source: Path | str, target: FoldConfig) -> OplmForFolding:
         )
     allowed_missing_prefixes: tuple[str, ...] = (
         *(("structure_head.edr_norm.", "structure_head.edr_proj.") if enable_edr else ()),
+        *(("input_embedder.interaction_embedder.",) if enable_interactions else ()),
         *(("confidence_head.",) if enable_confidence else ()),
     )
     # Apply stage-mutable and newly enabled fields before construction so submodules initialize
@@ -241,6 +253,7 @@ def load_initial_head(source: Path | str, target: FoldConfig) -> OplmForFolding:
         for name in _CONFIDENCE_ONLY_FIELDS:
             setattr(saved, name, getattr(target, name))
     saved.edr_enabled = target.edr_enabled
+    saved.interaction_constraints_enabled = target.interaction_constraints_enabled
     saved.confidence_enabled = target.confidence_enabled
     saved.lm_name_or_path = None
     state_dict = _load_state_dict(path)
@@ -339,6 +352,8 @@ class FoldTask:
                 confidence=run.loss_confidence,
                 pae=run.loss_pae,
                 bond=run.loss_bond,
+                interaction_site=run.loss_interaction_site,
+                interaction_contact=run.loss_interaction_contact,
                 interface_mse=run.interface_mse_weight,
                 protein_mse=run.protein_mse_weight,
                 dna_mse=run.dna_mse_weight,
@@ -347,6 +362,10 @@ class FoldTask:
             ),
             min_distillation_plddt=run.min_distillation_plddt,
             freeze_trunk=run.freeze_trunk,
+            interaction_none_prob=run.interaction_none_prob,
+            interaction_single_site_prob=run.interaction_single_site_prob,
+            interaction_random_site_prob=run.interaction_random_site_prob,
+            interaction_contact_prob=run.interaction_contact_prob,
         )
         self._seed = cfg.train.seed
         self._accum = cfg.train.gradient_accumulation_steps
@@ -465,6 +484,10 @@ class FoldTask:
         assert isinstance(out, FoldTrainOutput)
         self.last_batch_ids = list(batch.ids)
         return StepResult(loss=out.loss, tokens=out.tokens, samples=out.chains, metrics=out.metrics)
+
+    def after_optimizer_step(self, model: nn.Module, *, stepped: bool = True) -> dict[str, float]:
+        """All-reduce pending MoE routing counts and update router bias buffers."""
+        return sync_and_update_biases(_unwrap_model(model), stepped=stepped)
 
     def flops_per_token(self, cfg: OplmConfig) -> int | None:
         """No honest estimate: cost depends on crop, loops and samples."""

@@ -68,6 +68,7 @@ class TargetScore:
     lddt: float = math.nan
     plddt: float = math.nan
     ptm: float = math.nan
+    has_clash: float = 0.0
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -150,6 +151,7 @@ def score_target(
         )
         for name, value in score_result(target, result).items():
             setattr(row, name, value)
+        row.has_clash = float(result.has_clash)
     except Exception as exc:
         row.status, row.error = "failed", f"{type(exc).__name__}: {exc}"[:500]
         if torch.cuda.is_available():
@@ -159,9 +161,10 @@ def score_target(
 
 
 def summarize(scores: Sequence[TargetScore]) -> dict[str, float]:
-    """Means of ``METRICS`` over ``ok`` rows (NaN when none) plus ``targets`` and ``failed``."""
+    """Means of ``METRICS`` and ``clash_rate`` over ``ok`` rows plus ``targets`` and ``failed``."""
     ok = [s for s in scores if s.status == "ok"]
     out = {m: float(np.mean([getattr(s, m) for s in ok])) if ok else math.nan for m in METRICS}
+    out["clash_rate"] = float(np.mean([s.has_clash for s in ok])) if ok else math.nan
     out["targets"] = float(len(ok))
     out["failed"] = float(len(scores) - len(ok))
     return out

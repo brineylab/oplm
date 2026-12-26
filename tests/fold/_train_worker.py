@@ -72,6 +72,34 @@ def main(config_path: str, result_dir: str) -> None:
         "is_ddp": type(trainer.model).__name__ == "DistributedDataParallel",
     }
     # Trainer.train() already ran accelerator.end_training(), so no barrier/teardown here.
+    from oplm.fold.moe import GeometricMoE
+
+    unwrapped = trainer._unwrapped_model
+    has_moe = any(isinstance(m, GeometricMoE) for m in unwrapped.modules())
+    if has_moe:
+        state_payload = {
+            "params": {k: v.detach().cpu() for k, v in unwrapped.named_parameters()},
+            "biases": {
+                k: v.detach().cpu()
+                for k, v in unwrapped.named_buffers()
+                if k.endswith(("bias_global", "bias_group"))
+            },
+            "ema_params": (
+                None
+                if trainer._ema is None
+                else {k: v.detach().cpu() for k, v in trainer._ema.module.named_parameters()}
+            ),
+            "ema_biases": (
+                None
+                if trainer._ema is None
+                else {
+                    k: v.detach().cpu()
+                    for k, v in trainer._ema.module.named_buffers()
+                    if k.endswith(("bias_global", "bias_group"))
+                }
+            ),
+        }
+        torch.save(state_payload, Path(result_dir, f"rank{rank}_state.pt"))
     Path(result_dir, f"rank{rank}.json").write_text(json.dumps(payload))
 
 

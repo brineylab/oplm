@@ -102,11 +102,19 @@ class LossWeights:
     confidence: float = 1e-4
     pae: float = 1.0
     bond: float = 0.0
+    interaction_site: float = 0.0
+    interaction_contact: float = 0.0
     interface_mse: float = 0.0
     protein_mse: float = 1.0
     dna_mse: float = 5.0
     rna_mse: float = 5.0
     ligand_mse: float = 10.0
+
+    def __post_init__(self) -> None:
+        for name in ("interaction_site", "interaction_contact"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"LossWeights.{name} must be finite and >= 0; got {value!r}")
 
 
 def modality_atom_weights(

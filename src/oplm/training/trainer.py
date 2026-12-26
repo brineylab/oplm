@@ -16,7 +16,13 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 import torch.nn as nn
 
-from oplm.training.ema import EMA_HF_DIRNAME, EMA_SIDECAR_NAME, build_ema, sync_ema_buffers
+from oplm.training.ema import (
+    EMA_HF_DIRNAME,
+    EMA_SIDECAR_NAME,
+    build_ema,
+    sync_ema_buffers,
+    update_ema_parameters,
+)
 from oplm.training.signals import (
     DRAIN_EXIT_CODE,
     DrainSignal,
@@ -1211,11 +1217,25 @@ class Trainer:
                     continue
 
                 self.global_step += 1
+                stepped = not self.accelerator.optimizer_step_was_skipped
+                after_step = getattr(self.task, "after_optimizer_step", None)
+                if callable(after_step):
+                    post_metrics = after_step(self._unwrapped_model, stepped=stepped)
+                    if isinstance(post_metrics, dict):
+                        for key, value in post_metrics.items():
+                            self._window_metric_sums[key] = self._window_metric_sums.get(
+                                key, 0.0
+                            ) + float(value)
+                            self._window_metric_counts[key] = (
+                                self._window_metric_counts.get(key, 0) + 1
+                            )
                 # EMA: once per real optimizer step (never on accumulation micro-steps --
                 # we are past the sync_gradients gate -- and never on a step the fp16
-                # scaler skipped).
-                if self._ema is not None and not self.accelerator.optimizer_step_was_skipped:
-                    self._ema.update_parameters(self._unwrapped_model)
+                # scaler skipped). Runs after task.after_optimizer_step so EMA-averaged
+                # buffers (e.g. MoE router biases) observe this step's updated values.
+                if self._ema is not None and stepped:
+                    assert cfg.ema_decay is not None
+                    update_ema_parameters(self._ema, self._unwrapped_model, cfg.ema_decay)
                 with phase("sync"):
                     current_loss = (
                         float(step_loss_sum.item()) / self._active_grad_accum

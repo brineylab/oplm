@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 from torch import nn
@@ -11,7 +11,7 @@ from torch.nn import functional as F
 from oplm.model.norm import OplmLayerNorm, OplmRMSNorm
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from torch import Tensor
 
@@ -28,7 +28,7 @@ __all__ = [
 ]
 
 _VALID_NORM_TYPES = ("layernorm", "rmsnorm")
-_VALID_FFN_TYPES = ("swiglu", "geglu", "relu2")
+_VALID_FFN_TYPES = ("swiglu", "geglu", "relu2", "moe")
 _VALID_DROPOUT_MODES = ("row_shared", "line", "none")
 _VALID_LINE_AXES = ("row", "col")
 
@@ -111,13 +111,21 @@ class SquaredReLUMLP(nn.Module):
         return self.down_proj(F.relu(self.up_proj(x)).square())
 
 
-def make_fold_ffn(width: int, hidden: int, *, ffn_type: str = "swiglu") -> nn.Module:
+def make_fold_ffn(
+    width: int,
+    hidden: int,
+    *,
+    ffn_type: str = "swiglu",
+    moe_kwargs: Mapping[str, Any] | None = None,
+) -> nn.Module:
     """Construct the fold FFN selected by ``ffn_type``.
 
     Args:
         width: Input and output channel width.
         hidden: Intermediate hidden width.
-        ffn_type: One of ``"swiglu"``, ``"geglu"``, or ``"relu2"``.
+        ffn_type: One of ``"swiglu"``, ``"geglu"``, ``"relu2"``, or ``"moe"``.
+        moe_kwargs: Optional keyword arguments forwarded to
+            :class:`~oplm.fold.moe.GeometricMoE` when ``ffn_type == "moe"``.
 
     Raises:
         ValueError: If ``ffn_type`` is not recognized.
@@ -128,6 +136,10 @@ def make_fold_ffn(width: int, hidden: int, *, ffn_type: str = "swiglu") -> nn.Mo
         return GatedMLP(width, hidden, activation="gelu")
     if ffn_type == "relu2":
         return SquaredReLUMLP(width, hidden)
+    if ffn_type == "moe":
+        from oplm.fold.moe import GeometricMoE
+
+        return GeometricMoE(width, hidden, **(moe_kwargs or {}))
     raise ValueError(f"Unknown ffn_type {ffn_type!r}; expected one of {_VALID_FFN_TYPES}.")
 
 
@@ -147,6 +159,7 @@ class Transition(nn.Module):
         norm_type: str = "layernorm",
         eps: float = 1e-5,
         row_chunk_size: int | None = None,
+        moe_kwargs: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__()
         if expansion < 1:
@@ -154,11 +167,38 @@ class Transition(nn.Module):
         if row_chunk_size is not None and row_chunk_size < 1:
             raise ValueError(f"row_chunk_size must be >= 1 or None; got {row_chunk_size!r}")
         self.norm = make_fold_norm(width, norm_type=norm_type, eps=eps)
-        self.mlp = make_fold_ffn(width, expansion * width, ffn_type=ffn_type)
+        self.is_moe = ffn_type == "moe"
+        self.mlp = make_fold_ffn(width, expansion * width, ffn_type=ffn_type, moe_kwargs=moe_kwargs)
         self.row_chunk_size = row_chunk_size
 
-    def forward(self, x: Tensor) -> Tensor:
-        return map_rows(lambda sl: self.mlp(self.norm(x[:, sl])), x.shape[1], self.row_chunk_size)
+    def forward(
+        self,
+        x: Tensor,
+        *,
+        mol_type: Tensor | None = None,
+        asym_id: Tensor | None = None,
+        valid_mask: Tensor | None = None,
+    ) -> Tensor:
+        if not self.is_moe:
+            return map_rows(
+                lambda sl: self.mlp(self.norm(x[:, sl])), x.shape[1], self.row_chunk_size
+            )
+        from oplm.fold.moe import modality_1d_groups, modality_2d_groups
+
+        def _rows(sl: slice) -> Tensor:
+            h = self.norm(x[:, sl])
+            if x.ndim == 4:
+                group_ids = (
+                    modality_2d_groups(mol_type, asym_id, sl)
+                    if mol_type is not None and asym_id is not None
+                    else None
+                )
+            else:
+                group_ids = modality_1d_groups(mol_type[:, sl]) if mol_type is not None else None
+            mask_sl = valid_mask[:, sl].bool() if valid_mask is not None else None
+            return self.mlp(h, group_ids=group_ids, valid_mask=mask_sl)
+
+        return map_rows(_rows, x.shape[1], self.row_chunk_size)
 
 
 class RowSharedDropout(nn.Module):
