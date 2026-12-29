@@ -37,7 +37,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.utils.checkpoint import checkpoint
 from transformers import AutoConfig, AutoModel, PreTrainedModel
 
 from oplm.fold.atoms import InputsEmbedder
@@ -82,8 +81,9 @@ from oplm.fold.losses import (
     resolved_loss,
     smooth_lddt,
 )
-from oplm.fold.moe import moe_checkpoint_context
+from oplm.fold.moe import moe_checkpoint
 from oplm.fold.permutation import align_chain_permutations
+from oplm.fold.triattn import build_triattn_kv_lengths
 from oplm.fold.trunk import (
     PairStack,
     Recurrence,
@@ -549,6 +549,9 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             sliding_window_block_mask(f.atom_mask, cfg.atom_window // 2) if flex else None
         )
         pair_mask = f.token_mask[:, :, None].float() * f.token_mask[:, None, :].float()
+        triattn_kv_lengths = (
+            build_triattn_kv_lengths(f.token_mask) if self.folding_trunk.is_pairformer else None
+        )
 
         trunk_grad = torch.no_grad() if freeze else contextlib.nullcontext()
         with trunk_grad:
@@ -604,6 +607,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     token_mask=f.token_mask,
                     mol_type=f.mol_type,
                     asym_id=f.asym_id,
+                    triattn_kv_lengths=triattn_kv_lengths,
                     num_loops=loops,
                     grad_loops=cfg.recurrence_grad_loops
                     if (self.training and not freeze)
@@ -844,12 +848,11 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                             return self.structure_head.denoise(x, tt, inp)
 
                     pred = (
-                        checkpoint(
+                        moe_checkpoint(
                             run,
                             x_noisy[index],
                             sigma[index],
-                            use_reentrant=False,
-                            context_fn=moe_checkpoint_context,
+                            has_moe=cfg.diffusion_ffn_type == "moe",
                         )
                         if use_ckpt
                         else run(x_noisy[index], sigma[index])

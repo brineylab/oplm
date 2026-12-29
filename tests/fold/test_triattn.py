@@ -188,3 +188,43 @@ def test_resolve_triattn_path_and_mocked_cueq_dispatch(monkeypatch: pytest.Monke
         torch.bool,
         8**-0.5,
     )
+
+
+def test_build_triattn_kv_lengths_and_cueq_kv_lengths_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from oplm.fold.triattn import build_triattn_kv_lengths
+
+    token_mask = torch.tensor(
+        [[True, True, True, False, False], [True, False, False, False, False]]
+    )
+    kv_len = build_triattn_kv_lengths(token_mask)
+    assert kv_len.shape == (2, 5, 1, 1, 1)
+    assert kv_len.dtype == torch.int32
+    assert kv_len[:, :, 0, 0, 0].tolist() == [[3, 3, 3, 0, 0], [1, 0, 0, 0, 0]]
+
+    captured: dict[str, object] = {}
+
+    def fake_cueq(q, k, v, bias, mask=None, scale=None, *, kv_lengths=None):
+        captured["mask"] = mask
+        captured["kv_lengths"] = kv_lengths
+        captured["bias_dtype"] = bias.dtype
+        return torch.ones_like(q)
+
+    monkeypatch.setattr(triattn_mod, "_cueq_triattn", fake_cueq)
+    monkeypatch.setattr(triattn_mod, "_cueq_supports_kv_lengths", True)
+    monkeypatch.setattr(triattn_mod, "resolve_triattn_path", lambda *a, **kw: "cueq")
+
+    m = TriangleAttention(32, head_dim=8, num_heads=2, orientation="starting", backend="auto")
+    z = torch.randn(2, 5, 5, 32)
+    out = m(z, kv_lengths=kv_len)
+    assert out.shape == (2, 5, 5, 32)
+    assert captured["mask"] is None
+    assert isinstance(captured["kv_lengths"], torch.Tensor)
+    assert torch.equal(captured["kv_lengths"], kv_len)
+    # Padded rows (kv_lengths == 0) are explicitly zeroed
+    assert torch.equal(out[0, 3:], torch.zeros_like(out[0, 3:]))
+    assert torch.equal(out[1, 1:], torch.zeros_like(out[1, 1:]))
+
+    with pytest.raises(ValueError, match="kv_lengths"):
+        m(z, kv_lengths=torch.ones(2, 4, 1, 1, 1, dtype=torch.int32))

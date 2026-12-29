@@ -232,7 +232,7 @@ class FoldConfig(PretrainedConfig):
         self.relpos_s_max = int(relpos_s_max)
         self.trunk_blocks = int(trunk_blocks)
         self.lm_encoder_blocks = int(lm_encoder_blocks)
-        self.coda_blocks = int(coda_blocks)
+        self.coda_blocks = coda_blocks
         self.transition_expansion = int(transition_expansion)
         self.pair_dropout = float(pair_dropout)
         self.trunk_dropout = float(trunk_dropout)
@@ -437,7 +437,6 @@ class FoldConfig(PretrainedConfig):
             "tri_attn_head_dim",
             "trunk_blocks",
             "lm_encoder_blocks",
-            "coda_blocks",
             "transition_expansion",
             "recurrence_min_loops",
             "recurrence_max_loops",
@@ -461,6 +460,13 @@ class FoldConfig(PretrainedConfig):
         ):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be >= 1; got {getattr(self, name)!r}.")
+        if (
+            isinstance(self.coda_blocks, bool)
+            or not isinstance(self.coda_blocks, int)
+            or self.coda_blocks < 0
+        ):
+            raise ValueError(f"coda_blocks must be >= 0; got {self.coda_blocks!r}.")
+        self.coda_blocks = int(self.coda_blocks)
         if self.recurrence_max_loops < self.recurrence_min_loops:
             raise ValueError("recurrence_max_loops must be >= recurrence_min_loops.")
         for name in ("pair_dropout", "trunk_dropout", "lm_input_mask_fraction"):

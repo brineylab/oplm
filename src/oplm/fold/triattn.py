@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from importlib import import_module
 from typing import TYPE_CHECKING, Literal
 
@@ -19,6 +20,7 @@ __all__ = [
     "Orientation",
     "TriAttnPath",
     "TriangleAttention",
+    "build_triattn_kv_lengths",
     "cueq_triattn_available",
     "resolve_triattn_path",
 ]
@@ -33,8 +35,23 @@ _CUEQ_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 try:
     _cueq_triattn = import_module("cuequivariance_torch").triangle_attention
+    _cueq_supports_kv_lengths = "kv_lengths" in inspect.signature(_cueq_triattn).parameters
 except (ImportError, AttributeError):  # optional `fold` extra: absent, or lacking the symbol
     _cueq_triattn = None
+    _cueq_supports_kv_lengths = False
+
+
+def build_triattn_kv_lengths(token_mask: Tensor) -> Tensor:
+    """Build ``(B, L, 1, 1, 1)`` int32 ``kv_lengths`` for a right-padded ``token_mask (B, L)``.
+
+    Valid rows receive the sequence's valid token count and padded rows receive ``0``, matching
+    ``cuequivariance_torch.mask_to_kv_lengths`` for right-padded sequence masks while allocating
+    ``O(B * L)`` instead of scanning a ``(B, L, L)`` boolean mask.
+    """
+    tm = token_mask.to(torch.bool)
+    valid_len = tm.sum(dim=-1, dtype=torch.int32)
+    row_len = torch.where(tm, valid_len[:, None], torch.zeros_like(valid_len[:, None]))
+    return row_len[:, :, None, None, None].contiguous()
 
 
 def cueq_triattn_available() -> bool:
@@ -152,6 +169,7 @@ class TriangleAttention(nn.Module):
         sl: slice,
         *,
         path: TriAttnPath,
+        kv_lengths: Tensor | None = None,
     ) -> Tensor:
         zn_sl = self.norm(z[:, sl])
         b, n_sl, length, _ = zn_sl.shape
@@ -163,17 +181,30 @@ class TriangleAttention(nn.Module):
 
         if path == "cueq":
             assert _cueq_triattn is not None
-            cueq_mask = None if key_mask is None else key_mask.contiguous()
-            attn = _cueq_triattn(
-                q.contiguous(),
-                k.contiguous(),
-                v.contiguous(),
-                bias,
-                mask=cueq_mask,
-                scale=self.scale,
-            )
-            if key_mask is not None:
-                attn = attn * key_mask.any(dim=-1, keepdim=True).to(attn.dtype)
+            if kv_lengths is not None and _cueq_supports_kv_lengths:
+                kv_sl = kv_lengths[:, sl].contiguous()
+                attn = _cueq_triattn(
+                    q.contiguous(),
+                    k.contiguous(),
+                    v.contiguous(),
+                    bias,
+                    mask=None,
+                    scale=self.scale,
+                    kv_lengths=kv_sl,
+                )
+                attn = attn * (kv_sl > 0).to(attn.dtype)
+            else:
+                cueq_mask = None if key_mask is None else key_mask.contiguous()
+                attn = _cueq_triattn(
+                    q.contiguous(),
+                    k.contiguous(),
+                    v.contiguous(),
+                    bias.float(),
+                    mask=cueq_mask,
+                    scale=self.scale,
+                )
+                if key_mask is not None:
+                    attn = attn * key_mask.any(dim=-1, keepdim=True).to(attn.dtype)
         else:
             attn = _reference_triangle_attention(q, k, v, bias, key_mask, scale=self.scale)
 
@@ -181,7 +212,13 @@ class TriangleAttention(nn.Module):
         gated = merged * torch.sigmoid(self.gate_proj(zn_sl))
         return self.out_proj(gated)
 
-    def forward(self, z: Tensor, mask: Tensor | None = None) -> Tensor:
+    def forward(
+        self,
+        z: Tensor,
+        mask: Tensor | None = None,
+        *,
+        kv_lengths: Tensor | None = None,
+    ) -> Tensor:
         if z.ndim != 4 or z.shape[1] != z.shape[2]:
             raise ValueError(
                 f"TriangleAttention expects square pair input (B, L, L, C), got {tuple(z.shape)}"
@@ -196,11 +233,19 @@ class TriangleAttention(nn.Module):
                 )
             mask_work = mask.transpose(1, 2) if self.orientation == "ending" else mask
             mask_bool = mask_work.to(torch.bool)
+        if kv_lengths is not None:
+            expected_kv = (z.shape[0], z.shape[1], 1, 1, 1)
+            if tuple(kv_lengths.shape) != expected_kv:
+                raise ValueError(
+                    f"kv_lengths must have shape {expected_kv}, got {tuple(kv_lengths.shape)}"
+                )
 
         path = resolve_triattn_path(z_work, backend=self.backend, head_dim=self.head_dim)
         bias = self._compute_bias(z_work)
         out = map_rows(
-            lambda sl: self._attend_slice(z_work, mask_bool, bias, sl, path=path),
+            lambda sl: self._attend_slice(
+                z_work, mask_bool, bias, sl, path=path, kv_lengths=kv_lengths
+            ),
             z_work.shape[1],
             self.row_chunk_size,
         )

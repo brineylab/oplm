@@ -618,3 +618,39 @@ def test_fold_moe_trainer_updates_ema_biases_and_resumes(
     assert resumed.global_step == 2 and int(resumed._ema.n_averaged) == 2
     resumed.train()
     assert resumed.global_step == 3 and int(resumed._ema.n_averaged) == 3
+
+
+def test_moe_checkpoint_helper_compiles_without_double_counting() -> None:
+    from oplm.fold.moe import moe_checkpoint
+
+    torch.manual_seed(0)
+    moe = GeometricMoE(width=16, ffn_hidden=32, num_shared=1, num_routed=4, top_k=2, num_groups=4)
+
+    class _CkptWrapper(nn.Module):
+        def __init__(self, inner: GeometricMoE) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+            return moe_checkpoint(
+                lambda t: self.inner(t, valid_mask=mask),
+                x,
+                has_moe=True,
+            )
+
+    mask = torch.ones(2, 5, dtype=torch.bool)
+    mask[:, 4:] = False  # 2 * 4 = 8 valid tokens -> 16 counts per forward
+
+    # Eager check (detects recompute without installing TorchDispatchMode)
+    x = torch.randn(2, 5, 16, requires_grad=True)
+    _CkptWrapper(moe)(x, mask).sum().backward()
+    assert int(moe._pending_counts_global.sum().item()) == 2 * 4 * 2
+    sync_and_update_biases(moe, stepped=False)
+
+    # Compiled checks (aot_eager and inductor; both stay 1x even if inner code graph-breaks)
+    for backend in ("aot_eager", "inductor"):
+        compiled = torch.compile(_CkptWrapper(moe), backend=backend)
+        x2 = torch.randn(2, 5, 16, requires_grad=True)
+        compiled(x2, mask).sum().backward()
+        assert int(moe._pending_counts_global.sum().item()) == 2 * 4 * 2
+        sync_and_update_biases(moe, stepped=False)
