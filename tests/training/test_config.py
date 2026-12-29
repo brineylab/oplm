@@ -284,6 +284,42 @@ def test_dataclass_fallbacks_are_conservative() -> None:
     assert model.attn_output_gate == "none"
     assert model.value_residual == "none"
     assert model.canon_enabled is False
+    assert (model.rope_fraction, model.rope_dim, model.nope_dim) == (1.0, model.head_dim, 0)
+
+
+def test_partial_rope_cli_overrides_resolve_cleanly() -> None:
+    """Standalone model.{nope_dim,rope_dim,rope_fraction} overrides resolve cleanly (#153)."""
+    cfg_nope = load_config(["model.nope_dim=32"])
+    assert (cfg_nope.model.rope_dim, cfg_nope.model.nope_dim, cfg_nope.model.rope_fraction) == (
+        32,
+        32,
+        0.5,
+    )
+
+    cfg_rope = load_config(["model.rope_dim=16"])
+    assert (cfg_rope.model.rope_dim, cfg_rope.model.nope_dim, cfg_rope.model.rope_fraction) == (
+        16,
+        48,
+        0.25,
+    )
+
+    cfg_frac = load_config(
+        ["model.rope_fraction=0.5", "model.hidden_size=512", "model.num_attention_heads=4"]
+    )
+    assert (cfg_frac.model.head_dim, cfg_frac.model.rope_dim, cfg_frac.model.nope_dim) == (
+        128,
+        64,
+        64,
+    )
+    assert cfg_frac.model.rope_fraction == 0.5
+
+    # Explicit nope_dim=0 still pins full RoPE even when rope_fraction < 1.0.
+    cfg_pin = load_config(["model.rope_fraction=0.5", "model.nope_dim=0"])
+    assert (cfg_pin.model.rope_dim, cfg_pin.model.nope_dim, cfg_pin.model.rope_fraction) == (
+        64,
+        0,
+        1.0,
+    )
 
 
 def test_canon_residual_cli_override_applies() -> None:

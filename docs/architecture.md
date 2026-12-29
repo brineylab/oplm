@@ -22,7 +22,7 @@ with its type and default in [config.md](config.md). This document explains what
 | Residual gate | none | `residual_gate` |
 | Attention output gate | sigmoid, post-SDPA | `attn_output_gate` |
 | Value residual | learnable, one scalar per layer after the first | `value_residual` |
-| Attention | standard multi-head, no GQA, full RoPE (`theta` 10000), bidirectional | `rope_theta`, `rope_dim`, `nope_dim` |
+| Attention | standard multi-head, no GQA, full RoPE (`theta` 10000), bidirectional | `rope_theta`, `rope_fraction`, `rope_dim`, `nope_dim` |
 | Feed-forward | SwiGLU, no bias, width `round_up(8/3 * hidden_size, 256)` | `ffn_activation`, `ffn_bias`, `intermediate_size` |
 | Canon | on at positions A, B, C, D, kernel size 7, residual | `canon_enabled`, `canon_positions`, `canon_kernel_sizes`, `canon_residual` |
 | Embeddings and head | untied; two-layer MLM head with GELU | `tie_word_embeddings`, `mlm_head_activation` |
@@ -165,10 +165,11 @@ V. The `cos`/`sin` tables are buffers up to `max_position_embeddings` and extend
 inputs. There is no YaRN or NTK extrapolation, so lengths beyond `max_position_embeddings` are
 best-effort.
 
-Partial RoPE and NoPE (arXiv:2502.14837): when `nope_dim > 0`, `head_dim = rope_dim + nope_dim`, RoPE
-rotates only the first `rope_dim` channels, and the rest are position-invariant. The default is full
-RoPE (`nope_dim=0`). `rope_dim + nope_dim == head_dim` and even `rope_dim` are enforced at config
-time. Partial RoPE is available, not recommended.
+Partial RoPE and NoPE (arXiv:2502.14837): when `nope_dim > 0` (or `rope_fraction < 1.0`),
+`head_dim = rope_dim + nope_dim`, RoPE rotates only the first `rope_dim` channels, and the rest are
+position-invariant. The default is full RoPE (`rope_fraction=1.0`, `nope_dim=0`). Setting
+`rope_fraction`, `rope_dim`, or `nope_dim` standalone derives the others; `rope_dim + nope_dim ==
+head_dim` and even `rope_dim` are enforced at config time.
 
 ## Feed-forward
 
