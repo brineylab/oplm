@@ -35,7 +35,7 @@ from oplm.fold.attention import (
     sliding_window_block_mask,
 )
 from oplm.fold.ffn import Transition, make_fold_ffn, make_fold_norm, map_rows
-from oplm.fold.moe import modality_1d_groups, moe_checkpoint_context
+from oplm.fold.moe import modality_1d_groups, moe_checkpoint
 from oplm.fold.trunk import cuda_bf16_autocast, fp32_autocast_off
 
 if TYPE_CHECKING:
@@ -277,18 +277,7 @@ class DiffusionTransformer(nn.Module):
                         mol_type=mol_type,
                     )
 
-                if self.has_moe:
-                    a = checkpoint(
-                        _block,
-                        a,
-                        s,
-                        z,
-                        pb,
-                        use_reentrant=False,
-                        context_fn=moe_checkpoint_context,
-                    )
-                else:
-                    a = checkpoint(_block, a, s, z, pb, use_reentrant=False)
+                a = moe_checkpoint(_block, a, s, z, pb, has_moe=self.has_moe)
             else:
                 a = layer(a, s, z, token_mask, block_mask, pair_bias=pb, mol_type=mol_type)
         return a

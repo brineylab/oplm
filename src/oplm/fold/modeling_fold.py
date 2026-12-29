@@ -37,7 +37,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.utils.checkpoint import checkpoint
 from transformers import AutoConfig, AutoModel, PreTrainedModel
 
 from oplm.fold.atoms import InputsEmbedder
@@ -82,7 +81,7 @@ from oplm.fold.losses import (
     resolved_loss,
     smooth_lddt,
 )
-from oplm.fold.moe import moe_checkpoint_context
+from oplm.fold.moe import moe_checkpoint
 from oplm.fold.permutation import align_chain_permutations
 from oplm.fold.triattn import build_triattn_kv_lengths
 from oplm.fold.trunk import (
@@ -848,18 +847,16 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                         def run(x: Tensor, tt: Tensor, inp: DenoiserInputs = inp) -> Tensor:
                             return self.structure_head.denoise(x, tt, inp)
 
-                    if use_ckpt and cfg.diffusion_ffn_type == "moe":
-                        pred = checkpoint(
+                    pred = (
+                        moe_checkpoint(
                             run,
                             x_noisy[index],
                             sigma[index],
-                            use_reentrant=False,
-                            context_fn=moe_checkpoint_context,
+                            has_moe=cfg.diffusion_ffn_type == "moe",
                         )
-                    elif use_ckpt:
-                        pred = checkpoint(run, x_noisy[index], sigma[index], use_reentrant=False)
-                    else:
-                        pred = run(x_noisy[index], sigma[index])
+                        if use_ckpt
+                        else run(x_noisy[index], sigma[index])
+                    )
                     x_den = x_den.index_put((index,), pred)
                 if has_homomers:
                     t_perm_coords, t_perm_res, t_perm_plddt = align_chain_permutations(

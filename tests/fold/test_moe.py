@@ -620,12 +620,8 @@ def test_fold_moe_trainer_updates_ema_biases_and_resumes(
     assert resumed.global_step == 3 and int(resumed._ema.n_averaged) == 3
 
 
-def test_moe_checkpoint_context_returns_torch_dispatch_modes_and_compiles() -> None:
-    from torch.utils._python_dispatch import TorchDispatchMode
-
-    fwd_ctx, bwd_ctx = moe_checkpoint_context()
-    assert isinstance(fwd_ctx, TorchDispatchMode)
-    assert isinstance(bwd_ctx, TorchDispatchMode)
+def test_moe_checkpoint_helper_compiles_without_double_counting() -> None:
+    from oplm.fold.moe import moe_checkpoint
 
     torch.manual_seed(0)
     moe = GeometricMoE(width=16, ffn_hidden=32, num_shared=1, num_routed=4, top_k=2, num_groups=4)
@@ -635,16 +631,26 @@ def test_moe_checkpoint_context_returns_torch_dispatch_modes_and_compiles() -> N
             super().__init__()
             self.inner = inner
 
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return checkpoint(
-                lambda t: self.inner(t),
+        def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+            return moe_checkpoint(
+                lambda t: self.inner(t, valid_mask=mask),
                 x,
-                use_reentrant=False,
-                context_fn=moe_checkpoint_context,
+                has_moe=True,
             )
 
-    compiled = torch.compile(_CkptWrapper(moe), backend="aot_eager")
+    mask = torch.ones(2, 5, dtype=torch.bool)
+    mask[:, 4:] = False  # 2 * 4 = 8 valid tokens -> 16 counts per forward
+
+    # Eager check (detects recompute without installing TorchDispatchMode)
     x = torch.randn(2, 5, 16, requires_grad=True)
-    y = compiled(x)
-    y.sum().backward()
-    assert int(moe._pending_counts_global.sum().item()) == 2 * 5 * 2
+    _CkptWrapper(moe)(x, mask).sum().backward()
+    assert int(moe._pending_counts_global.sum().item()) == 2 * 4 * 2
+    sync_and_update_biases(moe, stepped=False)
+
+    # Compiled checks (aot_eager and inductor; both stay 1x even if inner code graph-breaks)
+    for backend in ("aot_eager", "inductor"):
+        compiled = torch.compile(_CkptWrapper(moe), backend=backend)
+        x2 = torch.randn(2, 5, 16, requires_grad=True)
+        compiled(x2, mask).sum().backward()
+        assert int(moe._pending_counts_global.sum().item()) == 2 * 4 * 2
+        sync_and_update_biases(moe, stepped=False)

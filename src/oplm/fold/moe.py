@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING, Any, cast
@@ -10,13 +11,14 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
-from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils.checkpoint import checkpoint
 
 from oplm.fold.ffn import GatedMLP
 from oplm.fold.trunk import fp32_autocast_off
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from contextlib import AbstractContextManager
     from types import TracebackType
     from typing import Self
 
@@ -27,6 +29,7 @@ __all__ = [
     "is_moe_recomputing",
     "modality_1d_groups",
     "modality_2d_groups",
+    "moe_checkpoint",
     "moe_checkpoint_context",
     "sync_and_update_biases",
 ]
@@ -37,32 +40,14 @@ NUM_2D_MODALITY_GROUPS = 14
 _oplm_moe_recompute: ContextVar[bool] = ContextVar("_oplm_moe_recompute", default=False)
 
 
-class _ForwardNoopMode(TorchDispatchMode):
-    """No-op dispatch mode for the forward pass of non-reentrant checkpointing.
-
-    ``torch.compile`` requires ``context_fn`` passed to :func:`torch.utils.checkpoint.checkpoint`
-    to return a pair of :class:`TorchDispatchMode` instances.
-    """
-
-    def __torch_dispatch__(
-        self,
-        func: Any,
-        types: Any,
-        args: tuple[Any, ...] = (),
-        kwargs: dict[str, Any] | None = None,
-    ) -> Any:
-        return func(*args, **(kwargs or {}))
-
-
-class _RecomputeGuard(TorchDispatchMode):
+class _RecomputeGuard:
     """Marks the recomputation pass of non-reentrant activation checkpointing."""
 
     def __init__(self) -> None:
         self._tokens: list[Token[bool]] = []
 
-    def __enter__(self) -> Self:
+    def __enter__(self) -> None:
         self._tokens.append(_oplm_moe_recompute.set(True))
-        return super().__enter__()
 
     def __exit__(
         self,
@@ -70,34 +55,51 @@ class _RecomputeGuard(TorchDispatchMode):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        try:
-            super().__exit__(exc_type, exc_val, exc_tb)
-        finally:
-            _oplm_moe_recompute.reset(self._tokens.pop())
-
-    def __torch_dispatch__(
-        self,
-        func: Any,
-        types: Any,
-        args: tuple[Any, ...] = (),
-        kwargs: dict[str, Any] | None = None,
-    ) -> Any:
-        return func(*args, **(kwargs or {}))
+        _oplm_moe_recompute.reset(self._tokens.pop())
 
 
-def moe_checkpoint_context() -> tuple[TorchDispatchMode, TorchDispatchMode]:
-    """Return ``(forward_ctx, recompute_ctx)`` for ``checkpoint(..., context_fn=...)``.
+def moe_checkpoint_context() -> tuple[AbstractContextManager[None], AbstractContextManager[None]]:
+    """Return ``(forward_ctx, recompute_ctx)`` for eager ``checkpoint(..., context_fn=...)``.
 
-    Both entries are :class:`TorchDispatchMode` subclasses so ``torch.compile`` accepts the
-    ``context_fn`` alongside eager execution, while suppressing MoE routing-stat accumulation
-    during activation-checkpoint replay.
+    Suppresses MoE routing-stat accumulation during activation-checkpoint replay so
+    each token is counted once per micro-batch rather than twice.
     """
-    return (_ForwardNoopMode(), _RecomputeGuard())
+    return (contextlib.nullcontext(), _RecomputeGuard())
+
+
+def moe_checkpoint(fn: Callable[..., Any], *args: Any, has_moe: bool = True) -> Any:
+    """Run non-reentrant activation checkpointing with MoE replay-count protection.
+
+    On PyTorch builds exposing ``torch._C._current_graph_task_id`` (PyTorch 2.x),
+    :func:`is_moe_recomputing` detects eager checkpoint recomputation directly without
+    passing ``context_fn`` (avoiding ``TorchDispatchMode`` incompatibilities with
+    ``torch.compile`` and ``flex_attention``). Falls back to ``context_fn`` only in
+    eager mode if ``_current_graph_task_id`` is unavailable.
+    """
+    if (
+        has_moe
+        and not torch.compiler.is_compiling()
+        and getattr(torch._C, "_current_graph_task_id", None) is None
+    ):
+        return checkpoint(fn, *args, use_reentrant=False, context_fn=moe_checkpoint_context)
+    return checkpoint(fn, *args, use_reentrant=False)
 
 
 def is_moe_recomputing() -> bool:
-    """Return True inside a checkpoint replay guarded by :func:`moe_checkpoint_context`."""
-    return _oplm_moe_recompute.get()
+    """Return True during activation-checkpoint recomputation.
+
+    Under ``torch.compile``, AOTAutograd partitions ``no_grad`` routing-stat updates into
+    the forward graph only, so returning ``False`` while tracing avoids graph breaks while
+    keeping counts exact. In eager execution (including eager fallback after a graph break),
+    checkpoint recomputation runs inside an active autograd backward graph task
+    (``torch._C._current_graph_task_id() >= 0``).
+    """
+    if torch.compiler.is_compiling():
+        return False
+    if _oplm_moe_recompute.get():
+        return True
+    graph_task_id = getattr(torch._C, "_current_graph_task_id", None)
+    return bool(graph_task_id is not None and graph_task_id() >= 0)
 
 
 def modality_1d_groups(mol_type: Tensor) -> Tensor:
@@ -172,8 +174,9 @@ def _pack_routed_tokens(
     slot_perm = torch.argsort(flat_experts, stable=True)
     perm = slot_perm // top_k
     x_sorted = x_flat.index_select(0, perm)
-    counts = torch.bincount(flat_experts, minlength=num_routed)
-    offs = counts.cumsum(0).to(dtype=torch.int32)
+    counts = torch.zeros(num_routed, dtype=torch.int32, device=flat_experts.device)
+    counts.scatter_add_(0, flat_experts, torch.ones_like(flat_experts, dtype=torch.int32))
+    offs = counts.cumsum(0, dtype=torch.int32)
     return x_sorted, perm, slot_perm, offs
 
 
@@ -317,22 +320,21 @@ class GeometricMoE(nn.Module):
         g_flat: Tensor,
         valid_mask: Tensor | None,
     ) -> None:
+        flat_e = top_idx.reshape(-1)
+        dtype = self._pending_counts_global.dtype
         if valid_mask is not None:
-            mask_flat = valid_mask.reshape(-1).to(dtype=torch.bool)
-            active_idx = top_idx[mask_flat]
-            active_g = g_flat[mask_flat]
+            weights = (
+                valid_mask.reshape(-1, 1)
+                .to(dtype=torch.bool)
+                .expand_as(top_idx)
+                .reshape(-1)
+                .to(dtype=dtype)
+            )
         else:
-            active_idx = top_idx
-            active_g = g_flat
-        if active_idx.numel() == 0:
-            return
-        flat_e = active_idx.reshape(-1)
-        ones = torch.ones_like(flat_e, dtype=self._pending_counts_global.dtype)
-        self._pending_counts_global.scatter_add_(0, flat_e, ones)
-        pair_idx = (
-            active_g.unsqueeze(1).expand_as(active_idx).reshape(-1) * self.num_routed + flat_e
-        )
-        self._pending_counts_group.view(-1).scatter_add_(0, pair_idx, ones)
+            weights = torch.ones_like(flat_e, dtype=dtype)
+        self._pending_counts_global.scatter_add_(0, flat_e, weights)
+        pair_idx = g_flat.unsqueeze(1).expand_as(top_idx).reshape(-1) * self.num_routed + flat_e
+        self._pending_counts_group.view(-1).scatter_add_(0, pair_idx, weights)
 
     def forward(
         self,

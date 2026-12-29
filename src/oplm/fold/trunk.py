@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any, overload
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.utils.checkpoint import checkpoint
 
 from oplm.fold.attention import AttentionBackend, pair_biased_attention
 from oplm.fold.configuration_fold import FoldConfig
@@ -522,11 +521,8 @@ class PairStack(nn.Module):
         triattn_kv_lengths: Tensor | None = None,
     ) -> Any:
         use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
-        ckpt_kwargs: dict[str, Any] = {}
-        if use_ckpt and self.has_moe:
-            from oplm.fold.moe import moe_checkpoint_context
-
-            ckpt_kwargs["context_fn"] = moe_checkpoint_context
+        if use_ckpt:
+            from oplm.fold.moe import moe_checkpoint
         if self.is_pairformer:
             if s is None:
                 raise ValueError("Pairformer PairStack requires single tensor `s`.")
@@ -546,7 +542,7 @@ class PairStack(nn.Module):
                             triattn_kv_lengths=triattn_kv_lengths,
                         )
 
-                    z, s = checkpoint(_pf_layer, z, s, use_reentrant=False, **ckpt_kwargs)
+                    z, s = moe_checkpoint(_pf_layer, z, s, has_moe=self.has_moe)
                 else:
                     z, s = layer(
                         z,
@@ -564,7 +560,7 @@ class PairStack(nn.Module):
                 def _po_layer(z_in: Tensor, blk: nn.Module = layer) -> Tensor:
                     return blk(z_in, pair_mask, mol_type=mol_type, asym_id=asym_id)
 
-                z = checkpoint(_po_layer, z, use_reentrant=False, **ckpt_kwargs)
+                z = moe_checkpoint(_po_layer, z, has_moe=self.has_moe)
             else:
                 z = layer(z, pair_mask, mol_type=mol_type, asym_id=asym_id)
         return z
@@ -709,11 +705,9 @@ class ContractiveRecurrence(nn.Module):
         a = a.to(z.dtype).view(1, 1, 1, -1)
         b_mat = b_mat.to(z.dtype)
         use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
-        ckpt_kwargs: dict[str, Any] = {}
-        if use_ckpt and getattr(trunk, "has_moe", False):
-            from oplm.fold.moe import moe_checkpoint_context
-
-            ckpt_kwargs["context_fn"] = moe_checkpoint_context
+        trunk_has_moe = bool(getattr(trunk, "has_moe", False))
+        if use_ckpt:
+            from oplm.fold.moe import moe_checkpoint
         s_prev: Tensor | None = (
             torch.zeros_like(s_init) if pairformer and s_init is not None else None
         )
@@ -770,7 +764,7 @@ class ContractiveRecurrence(nn.Module):
                                 triattn_kv_lengths=triattn_kv_lengths,
                             )
 
-                        z, s_prev = checkpoint(
+                        z, s_prev = moe_checkpoint(
                             _step0_pf,
                             z,
                             s_prev,
@@ -778,8 +772,7 @@ class ContractiveRecurrence(nn.Module):
                             s_init,
                             a,
                             b_mat,
-                            use_reentrant=False,
-                            **ckpt_kwargs,
+                            has_moe=trunk_has_moe,
                         )
                     else:
 
@@ -793,15 +786,7 @@ class ContractiveRecurrence(nn.Module):
                                 asym_id=asym_id,
                             )
 
-                        z = checkpoint(
-                            _step0,
-                            z,
-                            inj0,
-                            a,
-                            b_mat,
-                            use_reentrant=False,
-                            **ckpt_kwargs,
-                        )
+                        z = moe_checkpoint(_step0, z, inj0, a, b_mat, has_moe=trunk_has_moe)
                 elif pairformer:
                     assert s_init is not None and s_prev is not None
 
@@ -825,15 +810,14 @@ class ContractiveRecurrence(nn.Module):
                             triattn_kv_lengths=triattn_kv_lengths,
                         )
 
-                    z, s_prev = checkpoint(
+                    z, s_prev = moe_checkpoint(
                         _step_pf,
                         z,
                         s_prev,
                         s_init,
                         a,
                         b_mat,
-                        use_reentrant=False,
-                        **ckpt_kwargs,
+                        has_moe=trunk_has_moe,
                     )
                 else:
 
@@ -845,14 +829,7 @@ class ContractiveRecurrence(nn.Module):
                             asym_id=asym_id,
                         )
 
-                    z = checkpoint(
-                        _step,
-                        z,
-                        a,
-                        b_mat,
-                        use_reentrant=False,
-                        **ckpt_kwargs,
-                    )
+                    z = moe_checkpoint(_step, z, a, b_mat, has_moe=trunk_has_moe)
             else:
                 if t == no_grad_loops and no_grad_loops > 0:
                     z = z.detach()
@@ -971,11 +948,9 @@ class ResidualRecurrence(nn.Module):
 
         z_prev, cached_inj0 = _resolve_initial_z(self.init_state, inject, z0, no_grad_loops)
         use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
-        ckpt_kwargs: dict[str, Any] = {}
-        if use_ckpt and getattr(trunk, "has_moe", False):
-            from oplm.fold.moe import moe_checkpoint_context
-
-            ckpt_kwargs["context_fn"] = moe_checkpoint_context
+        trunk_has_moe = bool(getattr(trunk, "has_moe", False))
+        if use_ckpt:
+            from oplm.fold.moe import moe_checkpoint
         s_prev: Tensor | None = (
             torch.zeros_like(s_init) if pairformer and s_init is not None else None
         )
@@ -1025,14 +1000,8 @@ class ResidualRecurrence(nn.Module):
                                 triattn_kv_lengths=triattn_kv_lengths,
                             )
 
-                        z_prev, s_prev = checkpoint(
-                            _step0_pf,
-                            z_prev,
-                            s_prev,
-                            inj0,
-                            s_init,
-                            use_reentrant=False,
-                            **ckpt_kwargs,
+                        z_prev, s_prev = moe_checkpoint(
+                            _step0_pf, z_prev, s_prev, inj0, s_init, has_moe=trunk_has_moe
                         )
                     else:
 
@@ -1044,13 +1013,7 @@ class ResidualRecurrence(nn.Module):
                                 asym_id=asym_id,
                             )
 
-                        z_prev = checkpoint(
-                            _step0,
-                            z_prev,
-                            inj0,
-                            use_reentrant=False,
-                            **ckpt_kwargs,
-                        )
+                        z_prev = moe_checkpoint(_step0, z_prev, inj0, has_moe=trunk_has_moe)
                 elif pairformer:
                     assert s_init is not None and s_prev is not None
 
@@ -1067,13 +1030,8 @@ class ResidualRecurrence(nn.Module):
                             triattn_kv_lengths=triattn_kv_lengths,
                         )
 
-                    z_prev, s_prev = checkpoint(
-                        _step_pf,
-                        z_prev,
-                        s_prev,
-                        s_init,
-                        use_reentrant=False,
-                        **ckpt_kwargs,
+                    z_prev, s_prev = moe_checkpoint(
+                        _step_pf, z_prev, s_prev, s_init, has_moe=trunk_has_moe
                     )
                 else:
 
@@ -1085,12 +1043,7 @@ class ResidualRecurrence(nn.Module):
                             asym_id=asym_id,
                         )
 
-                    z_prev = checkpoint(
-                        _step,
-                        z_prev,
-                        use_reentrant=False,
-                        **ckpt_kwargs,
-                    )
+                    z_prev = moe_checkpoint(_step, z_prev, has_moe=trunk_has_moe)
             else:
                 if t == no_grad_loops and no_grad_loops > 0:
                     z_prev = z_prev.detach()
