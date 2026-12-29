@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
-import contextlib
 import math
 from contextvars import ContextVar, Token
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from oplm.fold.ffn import GatedMLP
 from oplm.fold.trunk import fp32_autocast_off
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from contextlib import AbstractContextManager
     from types import TracebackType
     from typing import Self
 
@@ -38,14 +37,32 @@ NUM_2D_MODALITY_GROUPS = 14
 _oplm_moe_recompute: ContextVar[bool] = ContextVar("_oplm_moe_recompute", default=False)
 
 
-class _RecomputeGuard:
+class _ForwardNoopMode(TorchDispatchMode):
+    """No-op dispatch mode for the forward pass of non-reentrant checkpointing.
+
+    ``torch.compile`` requires ``context_fn`` passed to :func:`torch.utils.checkpoint.checkpoint`
+    to return a pair of :class:`TorchDispatchMode` instances.
+    """
+
+    def __torch_dispatch__(
+        self,
+        func: Any,
+        types: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        return func(*args, **(kwargs or {}))
+
+
+class _RecomputeGuard(TorchDispatchMode):
     """Marks the recomputation pass of non-reentrant activation checkpointing."""
 
     def __init__(self) -> None:
         self._tokens: list[Token[bool]] = []
 
-    def __enter__(self) -> None:
+    def __enter__(self) -> Self:
         self._tokens.append(_oplm_moe_recompute.set(True))
+        return super().__enter__()
 
     def __exit__(
         self,
@@ -53,16 +70,29 @@ class _RecomputeGuard:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        _oplm_moe_recompute.reset(self._tokens.pop())
+        try:
+            super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            _oplm_moe_recompute.reset(self._tokens.pop())
+
+    def __torch_dispatch__(
+        self,
+        func: Any,
+        types: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        return func(*args, **(kwargs or {}))
 
 
-def moe_checkpoint_context() -> tuple[AbstractContextManager[None], AbstractContextManager[None]]:
+def moe_checkpoint_context() -> tuple[TorchDispatchMode, TorchDispatchMode]:
     """Return ``(forward_ctx, recompute_ctx)`` for ``checkpoint(..., context_fn=...)``.
 
-    Suppresses MoE routing-stat accumulation during activation-checkpoint replay so
-    each token is counted once per micro-batch rather than twice.
+    Both entries are :class:`TorchDispatchMode` subclasses so ``torch.compile`` accepts the
+    ``context_fn`` alongside eager execution, while suppressing MoE routing-stat accumulation
+    during activation-checkpoint replay.
     """
-    return (contextlib.nullcontext(), _RecomputeGuard())
+    return (_ForwardNoopMode(), _RecomputeGuard())
 
 
 def is_moe_recomputing() -> bool:

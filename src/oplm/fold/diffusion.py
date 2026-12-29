@@ -206,6 +206,7 @@ class DiffusionTransformer(nn.Module):
         super().__init__()
         self.heads = config.diffusion_heads
         self.row_chunk_size = config.inference_chunk_size
+        self.has_moe: bool = config.diffusion_ffn_type == "moe"
         self.gradient_checkpointing = False
         self.layers = nn.ModuleList(
             [DiffusionBlock(config) for _ in range(config.diffusion_blocks)]
@@ -276,15 +277,18 @@ class DiffusionTransformer(nn.Module):
                         mol_type=mol_type,
                     )
 
-                a = checkpoint(
-                    _block,
-                    a,
-                    s,
-                    z,
-                    pb,
-                    use_reentrant=False,
-                    context_fn=moe_checkpoint_context,
-                )
+                if self.has_moe:
+                    a = checkpoint(
+                        _block,
+                        a,
+                        s,
+                        z,
+                        pb,
+                        use_reentrant=False,
+                        context_fn=moe_checkpoint_context,
+                    )
+                else:
+                    a = checkpoint(_block, a, s, z, pb, use_reentrant=False)
             else:
                 a = layer(a, s, z, token_mask, block_mask, pair_bias=pb, mol_type=mol_type)
         return a

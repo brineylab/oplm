@@ -138,6 +138,7 @@ class PairOnlyBlock(nn.Module):
             moe_kwargs=moe_kwargs,
         )
         self.dropout = make_pair_dropout(dropout, dropout_mode, axis="row")
+        self.has_moe: bool = bool(self.pair_transition.is_moe)
 
     def forward(
         self,
@@ -314,6 +315,7 @@ class PairformerBlock(nn.Module):
             eps=eps,
             moe_kwargs=single_moe_kwargs,
         )
+        self.has_moe: bool = bool(self.pair_transition.is_moe or self.single_transition.is_moe)
 
     def forward(
         self,
@@ -324,11 +326,18 @@ class PairformerBlock(nn.Module):
         *,
         mol_type: Tensor | None = None,
         asym_id: Tensor | None = None,
+        triattn_kv_lengths: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         z = z + self.dropout_row(self.tri_mul_out(z, pair_mask))
         z = z + self.dropout_row(self.tri_mul_in(z, pair_mask))
-        z = z + self.dropout_row(self.tri_attn_start(z, pair_mask))
-        z = z + self.dropout_col(self.tri_attn_end(z, pair_mask))
+        if triattn_kv_lengths is not None:
+            z = z + self.dropout_row(
+                self.tri_attn_start(z, pair_mask, kv_lengths=triattn_kv_lengths)
+            )
+            z = z + self.dropout_col(self.tri_attn_end(z, pair_mask, kv_lengths=triattn_kv_lengths))
+        else:
+            z = z + self.dropout_row(self.tri_attn_start(z, pair_mask))
+            z = z + self.dropout_col(self.tri_attn_end(z, pair_mask))
         if getattr(self.pair_transition, "is_moe", False):
             z = z + self.pair_transition(
                 z, mol_type=mol_type, asym_id=asym_id, valid_mask=pair_mask
@@ -479,6 +488,7 @@ class PairStack(nn.Module):
             self.layers = nn.ModuleList(
                 [PairOnlyBlock(width_or_config, **block_kwargs) for _ in range(num_blocks)]
             )
+        self.has_moe: bool = any(bool(getattr(layer, "has_moe", False)) for layer in self.layers)
         self.gradient_checkpointing = False
 
     @classmethod
@@ -509,14 +519,19 @@ class PairStack(nn.Module):
         token_mask: Tensor | None = None,
         mol_type: Tensor | None = None,
         asym_id: Tensor | None = None,
+        triattn_kv_lengths: Tensor | None = None,
     ) -> Any:
         use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+        ckpt_kwargs: dict[str, Any] = {}
+        if use_ckpt and self.has_moe:
+            from oplm.fold.moe import moe_checkpoint_context
+
+            ckpt_kwargs["context_fn"] = moe_checkpoint_context
         if self.is_pairformer:
             if s is None:
                 raise ValueError("Pairformer PairStack requires single tensor `s`.")
             for layer in self.layers:
                 if use_ckpt:
-                    from oplm.fold.moe import moe_checkpoint_context
 
                     def _pf_layer(
                         z_in: Tensor, s_in: Tensor, blk: nn.Module = layer
@@ -528,22 +543,28 @@ class PairStack(nn.Module):
                             token_mask,
                             mol_type=mol_type,
                             asym_id=asym_id,
+                            triattn_kv_lengths=triattn_kv_lengths,
                         )
 
-                    z, s = checkpoint(
-                        _pf_layer, z, s, use_reentrant=False, context_fn=moe_checkpoint_context
-                    )
+                    z, s = checkpoint(_pf_layer, z, s, use_reentrant=False, **ckpt_kwargs)
                 else:
-                    z, s = layer(z, s, pair_mask, token_mask, mol_type=mol_type, asym_id=asym_id)
+                    z, s = layer(
+                        z,
+                        s,
+                        pair_mask,
+                        token_mask,
+                        mol_type=mol_type,
+                        asym_id=asym_id,
+                        triattn_kv_lengths=triattn_kv_lengths,
+                    )
             return z, s
         for layer in self.layers:
             if use_ckpt:
-                from oplm.fold.moe import moe_checkpoint_context
 
                 def _po_layer(z_in: Tensor, blk: nn.Module = layer) -> Tensor:
                     return blk(z_in, pair_mask, mol_type=mol_type, asym_id=asym_id)
 
-                z = checkpoint(_po_layer, z, use_reentrant=False, context_fn=moe_checkpoint_context)
+                z = checkpoint(_po_layer, z, use_reentrant=False, **ckpt_kwargs)
             else:
                 z = layer(z, pair_mask, mol_type=mol_type, asym_id=asym_id)
         return z
@@ -668,6 +689,7 @@ class ContractiveRecurrence(nn.Module):
         token_mask: Tensor | None = None,
         mol_type: Tensor | None = None,
         asym_id: Tensor | None = None,
+        triattn_kv_lengths: Tensor | None = None,
         num_loops: int = 1,
         grad_loops: int | None = None,
     ) -> tuple[Tensor, Tensor | None]:
@@ -687,8 +709,11 @@ class ContractiveRecurrence(nn.Module):
         a = a.to(z.dtype).view(1, 1, 1, -1)
         b_mat = b_mat.to(z.dtype)
         use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
-        if use_ckpt:
+        ckpt_kwargs: dict[str, Any] = {}
+        if use_ckpt and getattr(trunk, "has_moe", False):
             from oplm.fold.moe import moe_checkpoint_context
+
+            ckpt_kwargs["context_fn"] = moe_checkpoint_context
         s_prev: Tensor | None = (
             torch.zeros_like(s_init) if pairformer and s_init is not None else None
         )
@@ -710,6 +735,7 @@ class ContractiveRecurrence(nn.Module):
                             token_mask=token_mask,
                             mol_type=mol_type,
                             asym_id=asym_id,
+                            triattn_kv_lengths=triattn_kv_lengths,
                         )
                     else:
                         z = trunk(z, pair_mask, mol_type=mol_type, asym_id=asym_id)
@@ -741,6 +767,7 @@ class ContractiveRecurrence(nn.Module):
                                 token_mask=token_mask,
                                 mol_type=mol_type,
                                 asym_id=asym_id,
+                                triattn_kv_lengths=triattn_kv_lengths,
                             )
 
                         z, s_prev = checkpoint(
@@ -752,7 +779,7 @@ class ContractiveRecurrence(nn.Module):
                             a,
                             b_mat,
                             use_reentrant=False,
-                            context_fn=moe_checkpoint_context,
+                            **ckpt_kwargs,
                         )
                     else:
 
@@ -773,7 +800,7 @@ class ContractiveRecurrence(nn.Module):
                             a,
                             b_mat,
                             use_reentrant=False,
-                            context_fn=moe_checkpoint_context,
+                            **ckpt_kwargs,
                         )
                 elif pairformer:
                     assert s_init is not None and s_prev is not None
@@ -795,6 +822,7 @@ class ContractiveRecurrence(nn.Module):
                             token_mask=token_mask,
                             mol_type=mol_type,
                             asym_id=asym_id,
+                            triattn_kv_lengths=triattn_kv_lengths,
                         )
 
                     z, s_prev = checkpoint(
@@ -805,7 +833,7 @@ class ContractiveRecurrence(nn.Module):
                         a,
                         b_mat,
                         use_reentrant=False,
-                        context_fn=moe_checkpoint_context,
+                        **ckpt_kwargs,
                     )
                 else:
 
@@ -823,7 +851,7 @@ class ContractiveRecurrence(nn.Module):
                         a,
                         b_mat,
                         use_reentrant=False,
-                        context_fn=moe_checkpoint_context,
+                        **ckpt_kwargs,
                     )
             else:
                 if t == no_grad_loops and no_grad_loops > 0:
@@ -844,6 +872,7 @@ class ContractiveRecurrence(nn.Module):
                         token_mask=token_mask,
                         mol_type=mol_type,
                         asym_id=asym_id,
+                        triattn_kv_lengths=triattn_kv_lengths,
                     )
                 else:
                     z = trunk(z, pair_mask, mol_type=mol_type, asym_id=asym_id)
@@ -925,6 +954,7 @@ class ResidualRecurrence(nn.Module):
         token_mask: Tensor | None = None,
         mol_type: Tensor | None = None,
         asym_id: Tensor | None = None,
+        triattn_kv_lengths: Tensor | None = None,
         num_loops: int = 1,
         grad_loops: int | None = None,
     ) -> tuple[Tensor, Tensor | None]:
@@ -941,8 +971,11 @@ class ResidualRecurrence(nn.Module):
 
         z_prev, cached_inj0 = _resolve_initial_z(self.init_state, inject, z0, no_grad_loops)
         use_ckpt = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
-        if use_ckpt:
+        ckpt_kwargs: dict[str, Any] = {}
+        if use_ckpt and getattr(trunk, "has_moe", False):
             from oplm.fold.moe import moe_checkpoint_context
+
+            ckpt_kwargs["context_fn"] = moe_checkpoint_context
         s_prev: Tensor | None = (
             torch.zeros_like(s_init) if pairformer and s_init is not None else None
         )
@@ -964,6 +997,7 @@ class ResidualRecurrence(nn.Module):
                             token_mask=token_mask,
                             mol_type=mol_type,
                             asym_id=asym_id,
+                            triattn_kv_lengths=triattn_kv_lengths,
                         )
                     else:
                         z_prev = trunk(z_in_t, pair_mask, mol_type=mol_type, asym_id=asym_id)
@@ -988,6 +1022,7 @@ class ResidualRecurrence(nn.Module):
                                 token_mask=token_mask,
                                 mol_type=mol_type,
                                 asym_id=asym_id,
+                                triattn_kv_lengths=triattn_kv_lengths,
                             )
 
                         z_prev, s_prev = checkpoint(
@@ -997,7 +1032,7 @@ class ResidualRecurrence(nn.Module):
                             inj0,
                             s_init,
                             use_reentrant=False,
-                            context_fn=moe_checkpoint_context,
+                            **ckpt_kwargs,
                         )
                     else:
 
@@ -1014,7 +1049,7 @@ class ResidualRecurrence(nn.Module):
                             z_prev,
                             inj0,
                             use_reentrant=False,
-                            context_fn=moe_checkpoint_context,
+                            **ckpt_kwargs,
                         )
                 elif pairformer:
                     assert s_init is not None and s_prev is not None
@@ -1029,6 +1064,7 @@ class ResidualRecurrence(nn.Module):
                             token_mask=token_mask,
                             mol_type=mol_type,
                             asym_id=asym_id,
+                            triattn_kv_lengths=triattn_kv_lengths,
                         )
 
                     z_prev, s_prev = checkpoint(
@@ -1037,7 +1073,7 @@ class ResidualRecurrence(nn.Module):
                         s_prev,
                         s_init,
                         use_reentrant=False,
-                        context_fn=moe_checkpoint_context,
+                        **ckpt_kwargs,
                     )
                 else:
 
@@ -1053,7 +1089,7 @@ class ResidualRecurrence(nn.Module):
                         _step,
                         z_prev,
                         use_reentrant=False,
-                        context_fn=moe_checkpoint_context,
+                        **ckpt_kwargs,
                     )
             else:
                 if t == no_grad_loops and no_grad_loops > 0:
@@ -1074,6 +1110,7 @@ class ResidualRecurrence(nn.Module):
                         token_mask=token_mask,
                         mol_type=mol_type,
                         asym_id=asym_id,
+                        triattn_kv_lengths=triattn_kv_lengths,
                     )
                 else:
                     z_prev = trunk(z_in_t, pair_mask, mol_type=mol_type, asym_id=asym_id)
@@ -1113,6 +1150,7 @@ class NoRecurrence(nn.Module):
         token_mask: Tensor | None = None,
         mol_type: Tensor | None = None,
         asym_id: Tensor | None = None,
+        triattn_kv_lengths: Tensor | None = None,
         num_loops: int = 1,
         grad_loops: int | None = None,
     ) -> tuple[Tensor, Tensor | None]:
@@ -1130,6 +1168,7 @@ class NoRecurrence(nn.Module):
                 token_mask=token_mask,
                 mol_type=mol_type,
                 asym_id=asym_id,
+                triattn_kv_lengths=triattn_kv_lengths,
             )
             return z_out, s_out
         return trunk(z_in, pair_mask, mol_type=mol_type, asym_id=asym_id), None

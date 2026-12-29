@@ -25,6 +25,7 @@ from oplm.fold.atoms import intra_token_index, scatter_atom_to_token_mean
 from oplm.fold.clash import compute_complex_iplddt, compute_has_clash
 from oplm.fold.ffn import make_fold_norm
 from oplm.fold.pair import distance_bins
+from oplm.fold.triattn import build_triattn_kv_lengths
 from oplm.fold.trunk import (
     PairStack,
     cuda_bf16_autocast,
@@ -360,6 +361,7 @@ class ConfidenceHead(nn.Module):
             coords.float(), 1, distogram_atom_idx[..., None].expand(-1, -1, 3)
         )
         pair_mask = token_mask[:, :, None].float() * token_mask[:, None, :].float()
+        triattn_kv_lengths = build_triattn_kv_lengths(token_mask) if self.is_pairformer else None
         chunk = self.input_embedder.row_chunk_size
         n_tok = base.shape[1]
         s_conf: Tensor | None = None
@@ -383,7 +385,11 @@ class ConfidenceHead(nn.Module):
                     assert self.s_init_proj is not None and s_inputs is not None
                     s_init = self.s_init_proj(s_inputs.float()).to(trunk_in.dtype)
                     delta, s_conf = self.folding_trunk(
-                        trunk_in, pair_mask, s=s_init, token_mask=token_mask
+                        trunk_in,
+                        pair_mask,
+                        s=s_init,
+                        token_mask=token_mask,
+                        triattn_kv_lengths=triattn_kv_lengths,
                     )
                 else:
                     delta = self.folding_trunk(trunk_in, pair_mask)
@@ -412,7 +418,11 @@ class ConfidenceHead(nn.Module):
                     assert self.s_init_proj is not None and s_inputs is not None
                     s_init = self.s_init_proj(s_inputs.float()).to(trunk_in.dtype)
                     delta, s_conf = self.folding_trunk(
-                        trunk_in, pair_mask, s=s_init, token_mask=token_mask
+                        trunk_in,
+                        pair_mask,
+                        s=s_init,
+                        token_mask=token_mask,
+                        triattn_kv_lengths=triattn_kv_lengths,
                     )
                 else:
                     delta = self.folding_trunk(trunk_in, pair_mask)

@@ -618,3 +618,33 @@ def test_fold_moe_trainer_updates_ema_biases_and_resumes(
     assert resumed.global_step == 2 and int(resumed._ema.n_averaged) == 2
     resumed.train()
     assert resumed.global_step == 3 and int(resumed._ema.n_averaged) == 3
+
+
+def test_moe_checkpoint_context_returns_torch_dispatch_modes_and_compiles() -> None:
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    fwd_ctx, bwd_ctx = moe_checkpoint_context()
+    assert isinstance(fwd_ctx, TorchDispatchMode)
+    assert isinstance(bwd_ctx, TorchDispatchMode)
+
+    torch.manual_seed(0)
+    moe = GeometricMoE(width=16, ffn_hidden=32, num_shared=1, num_routed=4, top_k=2, num_groups=4)
+
+    class _CkptWrapper(nn.Module):
+        def __init__(self, inner: GeometricMoE) -> None:
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return checkpoint(
+                lambda t: self.inner(t),
+                x,
+                use_reentrant=False,
+                context_fn=moe_checkpoint_context,
+            )
+
+    compiled = torch.compile(_CkptWrapper(moe), backend="aot_eager")
+    x = torch.randn(2, 5, 16, requires_grad=True)
+    y = compiled(x)
+    y.sum().backward()
+    assert int(moe._pending_counts_global.sum().item()) == 2 * 5 * 2

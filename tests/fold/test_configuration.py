@@ -257,3 +257,11 @@ def test_moe_config_defaults_helper_and_round_trip(tmp_path) -> None:  # noqa: A
         "bias_leak": 0.95,
         "bias_clip": 0.1,
     }
+
+
+def test_coda_blocks_allows_zero_and_rejects_negative_or_bool() -> None:
+    cfg = FoldConfig(recurrence_type="residual", coda_blocks=0)
+    assert cfg.coda_blocks == 0
+    for bad in (-1, False, True):
+        with pytest.raises(ValueError, match="coda_blocks"):
+            FoldConfig(coda_blocks=bad)
