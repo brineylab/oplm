@@ -87,6 +87,69 @@ def test_rope_dim_defaults_to_head_dim_with_zero_nope():
     cfg = OplmConfig(hidden_size=512, num_attention_heads=8)
     assert cfg.rope_dim == cfg.head_dim
     assert cfg.nope_dim == 0
+    assert cfg.rope_fraction == 1.0
+
+
+def test_nope_dim_only_derives_rope_dim():
+    """Setting nope_dim without rope_dim derives rope_dim = head_dim - nope_dim (#153)."""
+    cfg = OplmConfig(hidden_size=512, num_attention_heads=8, nope_dim=32)
+    assert cfg.rope_dim == 32
+    assert cfg.nope_dim == 32
+    assert cfg.rope_fraction == 0.5
+
+
+def test_rope_dim_only_derives_nope_dim():
+    cfg = OplmConfig(hidden_size=512, num_attention_heads=8, rope_dim=16)
+    assert cfg.rope_dim == 16
+    assert cfg.nope_dim == 48
+    assert cfg.rope_fraction == 0.25
+
+
+@pytest.mark.parametrize(
+    "hidden_size,heads,fraction,expected_rope,expected_nope",
+    [
+        (512, 8, 1.0, 64, 0),
+        (512, 8, 0.75, 48, 16),
+        (512, 8, 0.5, 32, 32),
+        (512, 8, 0.25, 16, 48),
+        (512, 8, 0.0, 0, 64),
+        (512, 4, 0.5, 64, 64),  # head_dim=128
+        (256, 8, 0.5, 16, 16),  # head_dim=32
+        (512, 8, 0.33, 22, 42),  # rounds 21.12 to nearest even integer
+    ],
+)
+def test_rope_fraction_derives_even_rope_and_nope_dims(
+    hidden_size: int,
+    heads: int,
+    fraction: float,
+    expected_rope: int,
+    expected_nope: int,
+):
+    cfg = OplmConfig(hidden_size=hidden_size, num_attention_heads=heads, rope_fraction=fraction)
+    assert cfg.rope_dim == expected_rope
+    assert cfg.nope_dim == expected_nope
+    assert cfg.rope_fraction == pytest.approx(expected_rope / cfg.head_dim)
+
+
+def test_explicit_rope_or_nope_dim_overrides_rope_fraction():
+    cfg_nope = OplmConfig(hidden_size=512, num_attention_heads=8, rope_fraction=0.5, nope_dim=0)
+    assert (cfg_nope.rope_dim, cfg_nope.nope_dim, cfg_nope.rope_fraction) == (64, 0, 1.0)
+
+    cfg_rope = OplmConfig(hidden_size=512, num_attention_heads=8, rope_fraction=1.0, rope_dim=32)
+    assert (cfg_rope.rope_dim, cfg_rope.nope_dim, cfg_rope.rope_fraction) == (32, 32, 0.5)
+
+
+def test_rope_config_round_trip_dict():
+    cfg = OplmConfig(hidden_size=512, num_attention_heads=8, rope_fraction=0.5)
+    reloaded = OplmConfig(**cfg.to_dict())
+    assert (reloaded.rope_dim, reloaded.nope_dim, reloaded.rope_fraction) == (32, 32, 0.5)
+
+    # Legacy checkpoint dict omitting rope_fraction reloads identically.
+    legacy = cfg.to_dict()
+    legacy.pop("rope_fraction")
+    reloaded_legacy = OplmConfig(**legacy)
+    assert (reloaded_legacy.rope_dim, reloaded_legacy.nope_dim) == (32, 32)
+    assert reloaded_legacy.rope_fraction == 0.5
 
 
 def test_explicit_overrides_take_precedence_over_derivations():
@@ -102,6 +165,7 @@ def test_explicit_overrides_take_precedence_over_derivations():
     assert cfg.intermediate_size == 2048
     assert cfg.rope_dim == 32
     assert cfg.nope_dim == 32
+    assert cfg.rope_fraction == 0.5
 
 
 # ---------------------------------------------------------------------------
@@ -150,6 +214,26 @@ def test_rejects_negative_rope_dim():
             rope_dim=-2,
             nope_dim=66,
         )
+
+
+@pytest.mark.parametrize(
+    "bad_nope,match",
+    [(-2, "nope_dim must be >= 0"), (66, "rope_dim must be >= 0"), (33, "rope_dim must be even")],
+)
+def test_rejects_invalid_nope_dim_alone(bad_nope: int, match: str):
+    with pytest.raises(ValueError, match=match):
+        OplmConfig(hidden_size=512, num_attention_heads=8, nope_dim=bad_nope)
+
+
+@pytest.mark.parametrize("bad_frac", [-0.1, 1.1, float("nan"), float("inf")])
+def test_rejects_invalid_rope_fraction(bad_frac: float):
+    with pytest.raises(ValueError, match="rope_fraction must be a finite float"):
+        OplmConfig(hidden_size=512, num_attention_heads=8, rope_fraction=bad_frac)
+
+
+def test_rejects_odd_head_dim_with_full_rope():
+    with pytest.raises(ValueError, match="rope_dim must be even"):
+        OplmConfig(hidden_size=9, num_attention_heads=1)
 
 
 @pytest.mark.parametrize(

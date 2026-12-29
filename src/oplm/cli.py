@@ -49,7 +49,7 @@ OverridesArg = Annotated[
     list[str] | None,
     typer.Argument(
         metavar="[KEY=VALUE]...",
-        help="Config overrides, e.g. train.max_steps=500000 model.nope_dim=512",
+        help="Config overrides, e.g. train.max_steps=500000 model.rope_fraction=0.5",
     ),
 ]
 

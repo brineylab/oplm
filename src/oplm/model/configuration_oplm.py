@@ -85,8 +85,9 @@ class OplmConfig(PretrainedConfig):
         intermediate_size: int | None = None,
         max_position_embeddings: int = 1024,
         rope_theta: float = 10000.0,
+        rope_fraction: float | None = None,
         rope_dim: int | None = None,
-        nope_dim: int = 0,
+        nope_dim: int | None = None,
         norm_type: str = "layernorm",
         norm_eps: float = 1e-6,
         norm_strategy: str = "pre",
@@ -161,8 +162,9 @@ class OplmConfig(PretrainedConfig):
         )
         self.max_position_embeddings = int(max_position_embeddings)
         self.rope_theta = float(rope_theta)
+        self.rope_fraction = rope_fraction if rope_fraction is None else float(rope_fraction)
         self.rope_dim = rope_dim if rope_dim is None else int(rope_dim)
-        self.nope_dim = int(nope_dim)
+        self.nope_dim = nope_dim if nope_dim is None else int(nope_dim)
         self.norm_type = norm_type
         self.norm_eps = float(norm_eps)
         self.norm_strategy = norm_strategy
@@ -246,10 +248,27 @@ class OplmConfig(PretrainedConfig):
                 self.hidden_size, self.ffn_activation
             )
 
-        if self.rope_dim is None:
-            # Default to full RoPE on every head channel.
-            self.rope_dim = self.head_dim
-            self.nope_dim = 0
+        if self.rope_fraction is not None and (
+            not math.isfinite(self.rope_fraction) or not (0.0 <= self.rope_fraction <= 1.0)
+        ):
+            raise ValueError(
+                f"rope_fraction must be a finite float in [0.0, 1.0]; got {self.rope_fraction}."
+            )
+
+        if self.rope_dim is None and self.nope_dim is None:
+            if self.rope_fraction is None or self.rope_fraction == 1.0:
+                self.rope_dim = self.head_dim
+            elif self.rope_fraction == 0.0:
+                self.rope_dim = 0
+            else:
+                max_even = self.head_dim - (self.head_dim % 2)
+                self.rope_dim = min(max_even, 2 * round(self.head_dim * self.rope_fraction / 2))
+            self.nope_dim = self.head_dim - self.rope_dim
+        elif self.rope_dim is None:
+            assert self.nope_dim is not None
+            self.rope_dim = self.head_dim - self.nope_dim
+        elif self.nope_dim is None:
+            self.nope_dim = self.head_dim - self.rope_dim
 
     @staticmethod
     def _derive_intermediate_size(hidden_size: int, ffn_activation: str) -> int:
@@ -300,6 +319,7 @@ class OplmConfig(PretrainedConfig):
                 f"({self.num_attention_heads}) must equal hidden_size ({self.hidden_size})."
             )
 
+        assert self.rope_dim is not None and self.nope_dim is not None
         if self.rope_dim < 0:
             raise ValueError(f"rope_dim must be >= 0; got {self.rope_dim}.")
         if self.nope_dim < 0:
@@ -314,6 +334,8 @@ class OplmConfig(PretrainedConfig):
                 f"rope_dim must be even (each RoPE rotation consumes a channel pair); "
                 f"got {self.rope_dim}."
             )
+        if self.head_dim > 0:
+            self.rope_fraction = self.rope_dim / self.head_dim
 
         if self.norm_type not in _VALID_NORM_TYPES:
             raise ValueError(

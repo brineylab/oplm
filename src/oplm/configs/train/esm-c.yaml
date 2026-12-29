@@ -33,8 +33,9 @@ model:
   loop_step_conditioning: none
 
   rope_theta: 10000.0
+  rope_fraction: 1.0
   rope_dim: null
-  nope_dim: 0
+  nope_dim: null
 
   norm_type: layernorm
   norm_eps: 1.0e-5 # torch.nn.LayerNorm default, as in ESM-C

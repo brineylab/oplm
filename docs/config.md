@@ -160,8 +160,9 @@ extra parameters.
 | Override | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `model.rope_theta` | `float` | `10000.0` | RoPE base frequency. |
-| `model.rope_dim` | `int \| null` | derived | Rotated channels per head. Defaults to `head_dim` (full RoPE). Must be even. |
-| `model.nope_dim` | `int` | `0` | Un-rotated (NoPE) channels per head. For partial RoPE set `rope_dim < head_dim` and `nope_dim = head_dim − rope_dim`. |
+| `model.rope_fraction` | `float \| null` | `1.0` | Fraction of `head_dim` rotated by RoPE, in `[0, 1]` (run default `1.0`; dataclass fallback `null` → `1.0`). Used to derive `rope_dim` (rounded to the nearest even integer) and `nope_dim` when both are `null`. After resolution, stores `rope_dim / head_dim`. |
+| `model.rope_dim` | `int \| null` | derived | Rotated channels per head. When omitted, resolves to `head_dim − nope_dim` (if `nope_dim` is set) or from `rope_fraction`. Must be even. |
+| `model.nope_dim` | `int \| null` | derived | Un-rotated (NoPE) channels per head. When omitted, resolves to `head_dim − rope_dim` (if `rope_dim` is set) or from `rope_fraction`. Setting either `model.nope_dim=32` or `model.rope_fraction=0.5` works standalone. |
 
 ### Normalization
 
@@ -276,12 +277,13 @@ When omitted, derived fields resolve from the core dimensions:
 
 - `head_dim = hidden_size // num_attention_heads`
 - `intermediate_size = round_up_to(8/3 · hidden_size, 256)`
-- `rope_dim = head_dim`, `nope_dim = 0` (full RoPE)
+- `rope_dim` and `nope_dim`: if either is set, the other resolves as `head_dim − other`; if both are omitted, `rope_dim` derives from `rope_fraction` (default `1.0` → full RoPE, rounded to the nearest even integer) and `nope_dim = head_dim − rope_dim`
 
 Config construction raises `ValueError` if any of these fail:
 
 - `num_attention_heads > 0` and `hidden_size % num_attention_heads == 0`
 - `head_dim · num_attention_heads == hidden_size`
+- `rope_fraction`, when set, is finite and in `[0, 1]`
 - `rope_dim + nope_dim == head_dim`, both `≥ 0`, and `rope_dim` even
 - enum fields (`norm_type`, `norm_strategy`, `qk_norm_mode`, `residual_scaling`,
   `residual_gate`, `attn_output_gate`, `value_residual`, `ffn_activation`,
