@@ -233,8 +233,9 @@ def test_download_raw_sources_writes_summary_and_skips_when_success_present(
         "--delete",
         "--port=33444",
         "rsync.rcsb.org::ftp_data/structures/divided/mmCIF/",
-        str(raw_dir / "mmCIF"),
+        str(raw_dir / "mmcif"),
     ]
+    assert summary["mmcif_dir"] == str(raw_dir / "mmcif")
     seen_urls = {url for url, _ in http_calls}
     assert "https://files.wwpdb.org/pub/pdb/data/monomers/components.cif.gz" in seen_urls
     assert "https://opig.stats.ox.ac.uk/webapps/sabdab-sabpred/sabdab/summary/all/" in seen_urls
@@ -330,13 +331,27 @@ def test_casp15_16_converter_deduplicates_t2_and_loads_via_load_targets(
     )
 
     folded_domain = _make_compact_domain_pdb(seq_60, 11, 50, extended=False)
+    # Inject HETATM water at flanking res 5, insertion-coded res 10A and 11A (before real 11),
+    # and a mismatched residue name (GLY where seq has ALA) at flanking res 9.
+    decoys = (
+        "\n".join(
+            [
+                "HETATM 9001  O   HOH A   5       1.000   2.000   3.000  1.00 20.00           O",
+                "ATOM   9002  CA  ALA A  10A      4.000   5.000   6.000  1.00 20.00           C",
+                "ATOM   9003  CA  ALA A  11A     99.000  99.000  99.000  1.00 20.00           C",
+                "ATOM   9004  CA  GLY A   9       7.000   8.000   9.000  1.00 20.00           C",
+            ]
+        )
+        + "\n"
+    ).encode("utf-8")
+    folded_domain_with_decoys = decoys + folded_domain
     extended_domain = _make_compact_domain_pdb(seq_60, 11, 50, extended=True)
     short_domain = _make_compact_domain_pdb(seq_short, 1, 40, extended=False)
 
     _write_tar_gz(
         casp_dir / _CASP15_TAR_NAME,
         {
-            "T1104-D1.pdb": folded_domain,
+            "T1104-D1.pdb": folded_domain_with_decoys,
             "T1104-D1-D2.pdb": folded_domain,  # combined unit -> excluded
             "T1105-D1.pdb": short_domain,  # length < 50 -> excluded
         },
@@ -372,6 +387,10 @@ def test_casp15_16_converter_deduplicates_t2_and_loads_via_load_targets(
         assert np.any(target.resolved[modeled])
         assert not np.any(target.resolved[flanking])
         np.testing.assert_array_equal(target.coords[flanking], 0.0)
+        # Residue 11 (0-based index 10) must not pick up decoy 11A coordinates (99, 99, 99)
+        ca_11 = int(target.ca_index[10])
+        assert bool(target.resolved[ca_11])
+        np.testing.assert_allclose(target.coords[ca_11], [0.0, 0.0, 0.0], atol=1e-5)
 
 
 def test_run_parse_wwpdb_chunked_and_resumable(tmp_path: Path) -> None:
@@ -455,6 +474,35 @@ def test_run_parse_wwpdb_chunked_and_resumable(tmp_path: Path) -> None:
     )
     assert s0_again["parsed"] == 2
     assert s0_again["resumed_skip"] is True
+
+    # Missing mmcif_dir must raise FileNotFoundError without writing _SUCCESS
+    missing_out = tmp_path / "parsed_missing"
+    with pytest.raises(FileNotFoundError, match="mmCIF directory not found"):
+        run_parse_wwpdb(tmp_path / "does_not_exist", ccd_path, missing_out)
+    assert not (missing_out / "_SUCCESS").exists()
+    assert not (missing_out / "parse_summary.json").exists()
+
+    # Retry without _SUCCESS and force=False must clear stale chunk-0 shards only
+    retry_out = tmp_path / "parsed_retry"
+    retry_out.mkdir()
+    stale_part_c0 = retry_out / "part-00000-00099.parquet"
+    stale_meta_c0 = retry_out / "meta-00000-00099.parquet"
+    other_part_c1 = retry_out / "part-00001-00099.parquet"
+    stale_part_c0.write_bytes(b"stale")
+    stale_meta_c0.write_bytes(b"stale")
+    other_part_c1.write_bytes(b"other-chunk")
+    run_parse_wwpdb(
+        mmcif_dir,
+        ccd_path,
+        retry_out,
+        num_chunks=2,
+        chunk_index=0,
+        rows_per_part=10,
+        force=False,
+    )
+    assert not stale_part_c0.exists()
+    assert not stale_meta_c0.exists()
+    assert other_part_c1.exists()
 
     # Single-chunk multiprocessing run writes parse_summary.json and _SUCCESS
     single_out = tmp_path / "parsed_single"

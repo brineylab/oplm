@@ -182,14 +182,17 @@ def run_parse_wwpdb(
             return {**existing, "resumed_skip": True}
         return {"chunk_index": chunk_index, "num_chunks": num_chunks, "resumed_skip": True}
 
+    if not mmcif_dir.is_dir():
+        raise FileNotFoundError(f"mmCIF directory not found: {mmcif_dir}")
+
     if force:
         success_path.unlink(missing_ok=True)
-        for pattern in (
-            f"part-{chunk_index:05d}-*.parquet",
-            f"meta-{chunk_index:05d}-*.parquet",
-        ):
-            for stale in out_dir.glob(pattern):
-                stale.unlink(missing_ok=True)
+    for pattern in (
+        f"part-{chunk_index:05d}-*.parquet",
+        f"meta-{chunk_index:05d}-*.parquet",
+    ):
+        for stale in out_dir.glob(pattern):
+            stale.unlink(missing_ok=True)
 
     chunk_files = _discover_mmcif_files(mmcif_dir)[chunk_index::num_chunks]
     skip_counts: dict[str, int] = {}

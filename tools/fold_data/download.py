@@ -133,7 +133,7 @@ def download_raw_sources(
             _download_file(url, dest)
             files[f"casp/{filename}"] = _file_record(dest, url)
 
-    mmcif_dir = raw_dir / "mmCIF"
+    mmcif_dir = raw_dir / "mmcif"
     if not skip_mmcif:
         mmcif_dir.mkdir(parents=True, exist_ok=True)
         subprocess.run(

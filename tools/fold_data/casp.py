@@ -171,10 +171,16 @@ def _build_domain_row(
     obs_by_res_idx: dict[int, dict[str, tuple[float, float, float]]] = {}
     for chain in st[0]:
         for res in chain:
+            if res.het_flag == "H":
+                continue
+            if str(res.seqid.icode).strip():
+                continue
             if res.seqid.num is None:
                 continue
             res_idx = int(res.seqid.num) - 1
             if not (0 <= res_idx < len(seq)):
+                continue
+            if res.name.strip().upper() != PROTEIN_1TO3[seq[res_idx]]:
                 continue
             atoms = _resolve_pdb_residue_atoms(res)
             if atoms:
