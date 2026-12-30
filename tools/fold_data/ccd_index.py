@@ -165,6 +165,7 @@ def find_heavy_atom_automorphisms(
     bonds: Sequence[tuple[int, int, int]],
     *,
     max_perms: int = 256,
+    max_nodes: int = 50_000,
     fixed_atoms: Collection[int] = (),
 ) -> list[tuple[int, ...]]:
     """Find bond-order-preserving heavy-atom graph automorphisms.
@@ -174,6 +175,8 @@ def find_heavy_atom_automorphisms(
         charges: Formal charges for each heavy atom.
         bonds: Undirected ``(src, dst, bond_order)`` edges between heavy atoms.
         max_perms: Maximum number of automorphisms to collect before stopping.
+        max_nodes: Maximum backtracking search nodes before aborting with the identity
+            permutation.
         fixed_atoms: Atom indices that must map to themselves.
 
     Returns:
@@ -187,6 +190,8 @@ def find_heavy_atom_automorphisms(
         )
     if max_perms < 1:
         raise ValueError(f"max_perms must be >= 1; got {max_perms}")
+    if max_nodes < 1:
+        raise ValueError(f"max_nodes must be >= 1; got {max_nodes}")
     fixed_set = set(fixed_atoms)
     for idx in fixed_set:
         if not (0 <= idx < n_atoms):
@@ -255,17 +260,43 @@ def find_heavy_atom_automorphisms(
     mapping = [-1] * n_atoms
     inv_mapping = [-1] * n_atoms
     perms: list[tuple[int, ...]] = []
+    nodes = 0
+    exhausted = False
 
     def _backtrack(depth: int) -> None:
-        if len(perms) >= max_perms:
+        nonlocal nodes, exhausted
+        if exhausted or len(perms) >= max_perms:
+            return
+        nodes += 1
+        if nodes > max_nodes:
+            exhausted = True
             return
         if depth == n_atoms:
             perms.append(tuple(mapping))
             return
         u = order[depth]
         u_adj = adj[u]
-        for cand in candidates_by_u[depth]:
-            if inv_mapping[cand] != -1:
+        color_u = colors[u]
+        best_nbr_adj: dict[int, int] | None = None
+        for nbr in u_adj:
+            mapped_nbr = mapping[nbr]
+            if mapped_nbr != -1:
+                nbr_adj = adj[mapped_nbr]
+                if best_nbr_adj is None or len(nbr_adj) < len(best_nbr_adj):
+                    best_nbr_adj = nbr_adj
+        if best_nbr_adj is not None:
+            if len(best_nbr_adj) < len(candidates_by_u[depth]):
+                cand_iter: Sequence[int] = (
+                    (u, *(cand for cand in best_nbr_adj if cand != u))
+                    if u in best_nbr_adj
+                    else tuple(best_nbr_adj)
+                )
+            else:
+                cand_iter = [cand for cand in candidates_by_u[depth] if cand in best_nbr_adj]
+        else:
+            cand_iter = candidates_by_u[depth]
+        for cand in cand_iter:
+            if inv_mapping[cand] != -1 or colors[cand] != color_u:
                 continue
             cand_adj = adj[cand]
             ok = True
@@ -288,10 +319,12 @@ def find_heavy_atom_automorphisms(
             _backtrack(depth + 1)
             mapping[u] = -1
             inv_mapping[cand] = -1
-            if len(perms) >= max_perms:
+            if exhausted or len(perms) >= max_perms:
                 return
 
     _backtrack(0)
+    if exhausted:
+        return [tuple(range(n_atoms))]
     return perms
 
 

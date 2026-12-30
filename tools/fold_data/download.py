@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import shutil
 import subprocess
 import urllib.request
@@ -34,12 +35,14 @@ CASP_URLS: dict[str, str] = {
 }
 
 
-def _download_file(url: str, dest: Path) -> None:
+def _download_file(url: str, dest: Path, timeout: float = 120.0) -> None:
     """Download ``url`` to ``dest`` atomically via a ``.tmp`` sibling file."""
+    if not math.isfinite(timeout) or timeout <= 0.0:
+        raise ValueError(f"timeout must be finite and > 0; got {timeout}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(f"{dest.name}.tmp")
     try:
-        with urllib.request.urlopen(url) as resp, tmp.open("wb") as out:
+        with urllib.request.urlopen(url, timeout=timeout) as resp, tmp.open("wb") as out:
             shutil.copyfileobj(resp, out)
         tmp.replace(dest)
     except BaseException:

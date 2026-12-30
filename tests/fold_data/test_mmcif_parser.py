@@ -2518,3 +2518,218 @@ c1 covale H ASN 1 ND2 H 1 ? 1_555 G NAG . C1 G 50 ? 1_555
     assert isinstance(res3, ParsedAssembly)
     # With max_chains=3, nearest contacting G pulls its host H atomically.
     assert {ch.chain_id for ch in res3.complex.chains} == {"A", "G", "H"}
+
+
+def test_aabb_prefilter_skips_distant_chains_and_chunks_pts_b(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tools.fold_data.mmcif_parser as mp
+
+    conformers = ReferenceConformers.load()
+    ccd_lookup = _mini_ccd_lookup()
+
+    def _make_chain(
+        chain_id: str,
+        pts: np.ndarray,
+        *,
+        mol_type: MolType = MolType.PROTEIN,
+        ccd_entry: CCDEntry | None = None,
+    ) -> mp._ChainBuild:
+        comp = mp._Component(
+            chain_id=chain_id,
+            chain_idx=0,
+            res_index=0,
+            comp_id=ccd_entry.code if ccd_entry is not None else "GLY",
+            orig_label_asym_id=chain_id,
+            copy_key=(0, 0),
+            label_seq=1 if mol_type != MolType.LIGAND else None,
+            auth_seq=1,
+            ins_code="",
+            mol_type=mol_type,
+            is_atom_tokenized=ccd_entry is not None,
+            is_unknown=False,
+            is_saccharide=False,
+            seq_char="G" if mol_type == MolType.PROTEIN else "",
+            template=None if ccd_entry is not None else conformers["GLY"],
+            ccd_entry=ccd_entry,
+            obs_atoms={
+                (ccd_entry.atom_names[0].upper() if ccd_entry is not None else "CA"): (
+                    mp._ResolvedAtom(
+                        name=ccd_entry.atom_names[0] if ccd_entry is not None else "CA",
+                        element=ccd_entry.atom_elements[0] if ccd_entry is not None else 6,
+                        coords=(float(pts[0, 0]), float(pts[0, 1]), float(pts[0, 2])),
+                        occ=1.0,
+                        resolved=True,
+                        altloc="",
+                    )
+                )
+            },
+            atom_coords=pts.astype(np.float32),
+            atom_resolved=np.ones(pts.shape[0], dtype=np.bool_),
+        )
+        return mp._ChainBuild(
+            chain_id=chain_id,
+            orig_label_asym_id=chain_id,
+            orig_author_chain_id=chain_id,
+            copy_key=(0, 0),
+            mol_type=mol_type,
+            entity_type="non-polymer" if mol_type == MolType.LIGAND else "polymer",
+            sequence="G" if mol_type == MolType.PROTEIN else "",
+            entity_key=chain_id,
+            has_modres=False,
+            components=[comp],
+            resolved_coords=pts.astype(np.float32),
+            num_tokens=pts.shape[0],
+        )
+
+    zn_entry = CCDEntry(
+        code="ZN",
+        chem_type="NON-POLYMER",
+        is_saccharide=False,
+        parent_comp_id=None,
+        smiles="[Zn+2]",
+        valid=True,
+        atom_names=("ZN",),
+        atom_elements=(30,),
+        atom_charges=(2,),
+        leaving_flags=(False,),
+        bonds_src=(),
+        bonds_dst=(),
+        bonds_order=(),
+        ref_pos=(0.0, 0.0, 0.0),
+        fp_bytes=bytes(256),
+        sym_perms=None,
+        sym_n_perms=1,
+    )
+
+    # Track calls to _min_dist_to_target and _pair_distance_stats.
+    real_min_dist = mp._min_dist_to_target
+    real_pair_stats = mp._pair_distance_stats
+    min_dist_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    pair_stats_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def spy_min_dist(pts_a: np.ndarray, pts_b: np.ndarray) -> np.ndarray:
+        min_dist_calls.append((pts_a.shape, pts_b.shape))
+        return real_min_dist(pts_a, pts_b)
+
+    def spy_pair_stats(pts_a: np.ndarray, pts_b: np.ndarray, cutoff: float) -> tuple[int, float]:
+        pair_stats_calls.append((pts_a.shape, pts_b.shape))
+        return real_pair_stats(pts_a, pts_b, cutoff)
+
+    # Verify chunk_b slicing works identically across > 4096 target atoms.
+    rng = np.random.default_rng(7)
+    pts_query = rng.normal(0.0, 5.0, size=(3, 3)).astype(np.float32)
+    pts_big = rng.normal(0.0, 10.0, size=(4500, 3)).astype(np.float32)
+    expected_min = np.min(
+        np.linalg.norm(
+            pts_query.astype(np.float64)[:, None, :] - pts_big.astype(np.float64)[None, :, :],
+            axis=-1,
+        ),
+        axis=1,
+    )
+    np.testing.assert_allclose(real_min_dist(pts_query, pts_big), expected_min, rtol=1e-12)
+
+    monkeypatch.setattr(mp, "_min_dist_to_target", spy_min_dist)
+    monkeypatch.setattr(mp, "_pair_distance_stats", spy_pair_stats)
+
+    # 1. _filter_uncoordinated_metals skips distant non-metal chains via AABB.
+    ch_a = _make_chain("A", np.array([[0.0, 0.0, 0.0]], dtype=np.float32))
+    ch_far = _make_chain("F", np.array([[200.0, 0.0, 0.0]], dtype=np.float32))
+    zn_near = _make_chain(
+        "Z1",
+        np.array([[2.1, 0.0, 0.0]], dtype=np.float32),
+        mol_type=MolType.LIGAND,
+        ccd_entry=zn_entry,
+    )
+    zn_far = _make_chain(
+        "Z2",
+        np.array([[100.0, 0.0, 0.0]], dtype=np.float32),
+        mol_type=MolType.LIGAND,
+        ccd_entry=zn_entry,
+    )
+    kept_metals = mp._filter_uncoordinated_metals([ch_a, ch_far, zn_near, zn_far])
+    assert [ch.chain_id for ch in kept_metals] == ["A", "F", "Z1"]
+    assert len(min_dist_calls) == 1
+
+    # 2. _has_clash_artifact skips distant chain pairs via AABB and still catches close clashes.
+    min_dist_calls.clear()
+    ch_b_far = _make_chain("B", np.array([[50.0, 0.0, 0.0]], dtype=np.float32))
+    ch_c_far = _make_chain("C", np.array([[100.0, 0.0, 0.0]], dtype=np.float32))
+    assert not mp._has_clash_artifact([ch_a, ch_b_far, ch_c_far], frozenset())
+    assert min_dist_calls == []
+    ch_clash = _make_chain("D", np.array([[0.5, 0.0, 0.0]], dtype=np.float32))
+    assert mp._has_clash_artifact([ch_a, ch_b_far, ch_clash], frozenset())
+    assert len(min_dist_calls) == 1
+
+    # 3. _cap_giant_assembly skips distant chain pairs while preserving contact selection.
+    ch_close = _make_chain("B", np.array([[2.5, 0.0, 0.0]], dtype=np.float32))
+    capped = mp._cap_giant_assembly([ch_a, ch_close, ch_c_far], [], max_chains=2, max_tokens=10)
+    assert {ch.chain_id for ch in capped} == {"A", "B"}
+    assert len(pair_stats_calls) == 1
+
+    # 4. Full parse_mmcif_entry final contact scan skips distant chains (A vs C, B vs C).
+    pair_stats_calls.clear()
+    lines: list[str] = []
+    serial = 1
+    for cid, x0 in (("A", 0.0), ("B", 3.0), ("C", 150.0)):
+        for ri in range(1, 5):
+            for aname, sym, dx in (
+                ("N", "N", 0.0),
+                ("CA", "C", 0.5),
+                ("C", "C", 1.0),
+                ("O", "O", 1.5),
+            ):
+                lines.append(
+                    _atom_site_line(
+                        serial,
+                        symbol=sym,
+                        atom_id=aname,
+                        comp_id="GLY",
+                        label_asym_id=cid,
+                        entity_id=1,
+                        label_seq_id=ri,
+                        xyz=(x0 + dx, ri * 3.8, 0.0),
+                        auth_seq_id=ri,
+                    )
+                )
+                serial += 1
+    cif = f"""\
+data_9AAB
+_entry.id 9AAB
+_exptl.method 'X-RAY DIFFRACTION'
+_refine.ls_d_res_high 2.0
+_pdbx_audit_revision_history.ordinal 1
+_pdbx_audit_revision_history.revision_date 2023-09-01
+loop_
+_entity.id
+_entity.type
+1 polymer
+loop_
+_entity_poly.entity_id
+_entity_poly.type
+1 'polypeptide(L)'
+loop_
+_entity_poly_seq.entity_id
+_entity_poly_seq.num
+_entity_poly_seq.mon_id
+1 1 GLY
+1 2 GLY
+1 3 GLY
+1 4 GLY
+loop_
+_struct_asym.id
+_struct_asym.entity_id
+A 1
+B 1
+C 1
+{_ATOM_SITE_HEADER}
+{chr(10).join(lines)}
+"""
+    res = parse_mmcif_entry(
+        _write_cif(tmp_path / "9aab.cif", cif), ccd_lookup, conformers=conformers
+    )
+    assert isinstance(res, ParsedAssembly)
+    assert list(zip(res.meta.contacting_pairs_a, res.meta.contacting_pairs_b, strict=True)) == [
+        ("A", "B")
+    ]
+    assert len(pair_stats_calls) == 1

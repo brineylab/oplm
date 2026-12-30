@@ -162,6 +162,13 @@ def main():
         cov = float(get_flag(args, "-c", "0.5"))
         cov_mode = int(get_flag(args, "--cov-mode", "2"))
         dbtype = int(get_flag(args, "--dbtype", "1"))
+        search_type = get_flag(args, "--search-type")
+        if dbtype == 2 and search_type != "3":
+            sys.stderr.write(f"expected --search-type 3 for dbtype 2, got {search_type}\\n")
+            sys.exit(2)
+        if dbtype != 2 and search_type is not None:
+            sys.stderr.write(f"unexpected --search-type {search_type} for dbtype {dbtype}\\n")
+            sys.exit(2)
         min_kmer_len = 20 if dbtype == 2 else 15
         queries = read_fasta(q_fa)
         targets = read_fasta(t_fa)

@@ -300,14 +300,27 @@ def test_download_raw_sources_atomic_cleanup_on_failure(
         def read(self, size: int = -1) -> bytes:
             raise OSError("network dropped")
 
-    monkeypatch.setattr(download.urllib.request, "urlopen", lambda url: _BoomResponse())
+    seen_timeouts: list[float | None] = []
+
+    def fake_urlopen(url: str, timeout: float | None = None) -> _BoomResponse:
+        seen_timeouts.append(timeout)
+        return _BoomResponse()
+
+    monkeypatch.setattr(download.urllib.request, "urlopen", fake_urlopen)
     raw_dir = tmp_path / "raw_fail"
     with pytest.raises(OSError, match="network dropped"):
         download.download_raw_sources(raw_dir, skip_mmcif=True)
 
+    assert len(seen_timeouts) == 1
+    assert seen_timeouts[0] is not None and seen_timeouts[0] > 0.0
     assert not (raw_dir / "components.cif.gz").exists()
     assert not (raw_dir / "components.cif.gz.tmp").exists()
     assert not (raw_dir / "_SUCCESS").exists()
+
+    with pytest.raises(ValueError, match="timeout"):
+        download._download_file("https://example.invalid/x", raw_dir / "x", timeout=0.0)
+    with pytest.raises(ValueError, match="timeout"):
+        download._download_file("https://example.invalid/x", raw_dir / "x", timeout=-5.0)
 
 
 def test_casp15_16_converter_deduplicates_t2_and_loads_via_load_targets(

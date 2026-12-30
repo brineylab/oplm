@@ -658,6 +658,8 @@ def run_cluster_and_split(
     *,
     cutoff_date: str = "2021-09-30",
     eval_end_date: str | None = None,
+    eval_max_resolution_xray: float = 3.5,
+    eval_max_resolution_em: float = 4.0,
     valid_cap: int = 200,
     seed: int = 42,
     mmseqs: str = "mmseqs",
@@ -673,6 +675,14 @@ def run_cluster_and_split(
     """
     if valid_cap < 0:
         raise ValueError(f"valid_cap must be >= 0; got {valid_cap}")
+    if not math.isfinite(eval_max_resolution_xray) or eval_max_resolution_xray <= 0.0:
+        raise ValueError(
+            f"eval_max_resolution_xray must be finite and > 0; got {eval_max_resolution_xray}"
+        )
+    if not math.isfinite(eval_max_resolution_em) or eval_max_resolution_em <= 0.0:
+        raise ValueError(
+            f"eval_max_resolution_em must be finite and > 0; got {eval_max_resolution_em}"
+        )
 
     split_dir.mkdir(parents=True, exist_ok=True)
     summary_path = split_dir / "split_summary.json"
@@ -697,6 +707,7 @@ def run_cluster_and_split(
     eval_metas: list[dict[str, Any]] = []
     skipped_no_date = 0
     skipped_after_eval_end = 0
+    skipped_eval_resolution = 0
     for meta in all_metas:
         rdate = meta["release_date"]
         if not rdate:
@@ -708,6 +719,16 @@ def run_cluster_and_split(
         elif eval_end_date is not None and rdate_str > eval_end_date:
             skipped_after_eval_end += 1
         else:
+            res = meta["resolution"]
+            method = str(meta["method"] or "").upper()
+            max_res = (
+                eval_max_resolution_em
+                if "ELECTRON MICROSCOPY" in method
+                else eval_max_resolution_xray
+            )
+            if res is None or not math.isfinite(float(res)) or float(res) > max_res:
+                skipped_eval_resolution += 1
+                continue
             eval_metas.append(meta)
 
     with tempfile.TemporaryDirectory(prefix=".tmp_split_", dir=split_dir) as tmp_root_str:
@@ -1025,6 +1046,8 @@ def run_cluster_and_split(
                         ag_cid for ag_cid in kept_ags if chains[ag_cid][0] == int(MolType.PROTEIN)
                     ]
                     na_ags = [ag_cid for ag_cid in kept_ags if _is_na(chains[ag_cid][0])]
+                    if not prot_ags:
+                        continue
                     if any(chains[ag_cid][1] in ag_hits_70 for ag_cid in prot_ags):
                         continue
                     if any(chains[ag_cid][1] in na_hits_80 for ag_cid in na_ags):
@@ -1433,6 +1456,7 @@ def run_cluster_and_split(
         "total_input_assemblies": len(all_metas),
         "skipped_no_date": skipped_no_date,
         "skipped_after_eval_end": skipped_after_eval_end,
+        "skipped_eval_resolution": skipped_eval_resolution,
         "cohort_counts": cohort_counts,
         "reverse_screen_leaked": 0,
     }

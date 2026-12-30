@@ -387,7 +387,9 @@ stacked and `lm_rows` is offset only on tokens with `token_mask & (lm_positions 
 `python -m tools.fold_data` (`tools/fold_data/cli.py`) curates raw wwPDB mmCIF archives into
 verified `STRUCTURE_SCHEMA` v2 shards across eight subcommands: `download`, `index-ccd`,
 `parse-wwpdb`, `cluster-and-split`, `write-shards`, `verify`, `screen-distill`, and `run-all`
-(which runs the first six in sequence with `_SUCCESS` resume markers).
+(which runs the first five stages — `download`, `index-ccd`, `parse-wwpdb`, `cluster-and-split`,
+and `write-shards` — with `_SUCCESS` resume markers and always runs `verify` at the end; `verify`
+writes no `_SUCCESS` marker).
 
 - **Temporal split and anti-leakage screening (`cluster-and-split`, `screen-distill`).**
   `--cutoff-date` defaults to `2021-09-30` (inclusive for `train/`; later entries feed eval unless

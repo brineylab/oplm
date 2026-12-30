@@ -414,6 +414,14 @@ def test_automorphisms_benzene_phosphate_and_fixed_atoms() -> None:
         find_heavy_atom_automorphisms([6, 6], [0], [])
     with pytest.raises(ValueError, match="max_perms"):
         find_heavy_atom_automorphisms([6], [0], [], max_perms=0)
+    with pytest.raises(ValueError, match="max_nodes"):
+        find_heavy_atom_automorphisms([6], [0], [], max_nodes=0)
+
+    # Exhausting max_nodes on a highly symmetric graph aborts cleanly with identity only.
+    k10_exhausted = find_heavy_atom_automorphisms(
+        k10_elem, k10_chg, k10_bonds, max_perms=256, max_nodes=20
+    )
+    assert k10_exhausted == [tuple(range(10))]
 
 
 def test_fingerprint_and_tanimoto_bounds() -> None:

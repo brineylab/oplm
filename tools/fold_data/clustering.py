@@ -44,10 +44,10 @@ def _reset_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
-def _group_by_sequence(seqs: Mapping[str, str]) -> dict[str, list[str]]:
+def _group_by_sequence(seqs: Mapping[str, str], dbtype: int) -> dict[str, list[str]]:
     grouped: dict[str, list[str]] = defaultdict(list)
     for seq_id in sorted(seqs):
-        cleaned = _clean_seq(seqs[seq_id])
+        cleaned = _norm_for_cmp(_clean_seq(seqs[seq_id]), dbtype)
         grouped[cleaned].append(seq_id)
     return grouped
 
@@ -87,7 +87,7 @@ def cluster_sequences(
         raise ValueError(f"min_len_mmseqs must be >= 1; got {min_len_mmseqs}")
 
     _reset_dir(workdir)
-    grouped = _group_by_sequence(seqs)
+    grouped = _group_by_sequence(seqs, dbtype)
     result: dict[str, str] = {}
 
     long_groups: list[tuple[str, list[str]]] = []
@@ -423,8 +423,8 @@ def find_homologous_hits(
         raise ValueError(f"min_len_mmseqs must be >= 1; got {min_len_mmseqs}")
 
     _reset_dir(workdir)
-    q_grouped = _group_by_sequence(query_seqs)
-    t_grouped = _group_by_sequence(target_seqs)
+    q_grouped = _group_by_sequence(query_seqs, dbtype)
+    t_grouped = _group_by_sequence(target_seqs, dbtype)
 
     short_q_cutoff = (
         max(min_len_mmseqs - 1, _MAX_NA_PYTHON_FALLBACK_LEN) if dbtype == 2 else min_len_mmseqs - 1
@@ -453,32 +453,32 @@ def find_homologous_hits(
         _write_fasta(q_fa, list(q_int_to_seq.items()))
         _write_fasta(t_fa, list(t_int_to_seq.items()))
 
-        run_mmseqs_cmd(
-            mmseqs,
-            [
-                "easy-search",
-                str(q_fa),
-                str(t_fa),
-                str(out_tsv),
-                str(tmp_dir),
-                "--min-seq-id",
-                f"{min_seq_id}",
-                "-c",
-                f"{_QUERY_COV_THRESHOLD}",
-                "--cov-mode",
-                "2",
-                "-s",
-                "7.5",
-                "--max-seqs",
-                "10000",
-                "--dbtype",
-                str(dbtype),
-                "--threads",
-                str(threads),
-                "--format-output",
-                "query,target,fident,qcov",
-            ],
-        )
+        search_args = [
+            "easy-search",
+            str(q_fa),
+            str(t_fa),
+            str(out_tsv),
+            str(tmp_dir),
+            "--min-seq-id",
+            f"{min_seq_id}",
+            "-c",
+            f"{_QUERY_COV_THRESHOLD}",
+            "--cov-mode",
+            "2",
+            "-s",
+            "7.5",
+            "--max-seqs",
+            "10000",
+            "--dbtype",
+            str(dbtype),
+            "--threads",
+            str(threads),
+            "--format-output",
+            "query,target,fident,qcov",
+        ]
+        if dbtype == 2:
+            search_args.extend(["--search-type", "3"])
+        run_mmseqs_cmd(mmseqs, search_args)
 
         if out_tsv.is_file():
             with out_tsv.open("r", encoding="utf-8") as fh:

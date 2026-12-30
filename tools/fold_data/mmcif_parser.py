@@ -60,6 +60,7 @@ _LONG_RANGE_CB_CUTOFF = 8.0
 _MIN_POLYMER_RESOLVED_RESIDUES = 4
 _FRAME_SIN_THRESHOLD = 1e-3
 _DIST_CHUNK = 512
+_DIST_CHUNK_B = 4096
 
 _OPER_GROUP_RE = re.compile(r"\(([^)]+)\)")
 _SYMBOL_TO_Z: dict[str, int] = {sym.upper(): z for z, sym in enumerate(ELEMENT_SYMBOLS) if z > 0}
@@ -1010,6 +1011,25 @@ def _raw_resolved_coords_for_comp(comp: _Component) -> np.ndarray:
     return np.asarray(pts, dtype=np.float32) if pts else np.zeros((0, 3), dtype=np.float32)
 
 
+def _chain_aabb(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    if pts.shape[0] == 0:
+        return None
+    pts64 = pts.astype(np.float64, copy=False)
+    return np.min(pts64, axis=0), np.max(pts64, axis=0)
+
+
+def _aabbs_overlap(
+    box_a: tuple[np.ndarray, np.ndarray] | None,
+    box_b: tuple[np.ndarray, np.ndarray] | None,
+    cutoff: float,
+) -> bool:
+    if box_a is None or box_b is None:
+        return False
+    min_a, max_a = box_a
+    min_b, max_b = box_b
+    return not bool((min_a - cutoff > max_b).any() or (min_b - cutoff > max_a).any())
+
+
 def _min_dist_to_target(pts_a: np.ndarray, pts_b: np.ndarray) -> np.ndarray:
     """For each point in ``pts_a``, return its minimum Euclidean distance to ``pts_b``."""
     out = np.full(pts_a.shape[0], np.inf, dtype=np.float64)
@@ -1017,11 +1037,15 @@ def _min_dist_to_target(pts_a: np.ndarray, pts_b: np.ndarray) -> np.ndarray:
         return out
     a64 = pts_a.astype(np.float64, copy=False)
     b64 = pts_b.astype(np.float64, copy=False)
-    for start in range(0, a64.shape[0], _DIST_CHUNK):
-        chunk = a64[start : start + _DIST_CHUNK]
-        diff = chunk[:, None, :] - b64[None, :, :]
-        dist2 = np.sum(diff * diff, axis=-1)
-        out[start : start + _DIST_CHUNK] = np.sqrt(np.min(dist2, axis=1))
+    for start_a in range(0, a64.shape[0], _DIST_CHUNK):
+        chunk_a = a64[start_a : start_a + _DIST_CHUNK]
+        min_d2 = np.full(chunk_a.shape[0], np.inf, dtype=np.float64)
+        for start_b in range(0, b64.shape[0], _DIST_CHUNK_B):
+            chunk_b = b64[start_b : start_b + _DIST_CHUNK_B]
+            diff = chunk_a[:, None, :] - chunk_b[None, :, :]
+            dist2 = np.sum(diff * diff, axis=-1)
+            np.minimum(min_d2, np.min(dist2, axis=1), out=min_d2)
+        out[start_a : start_a + _DIST_CHUNK] = np.sqrt(min_d2)
     return out
 
 
@@ -1038,38 +1062,50 @@ def _pair_distance_stats(
     min_d2 = float("inf")
     a64 = pts_a.astype(np.float64, copy=False)
     b64 = pts_b.astype(np.float64, copy=False)
-    for start in range(0, a64.shape[0], _DIST_CHUNK):
-        chunk = a64[start : start + _DIST_CHUNK]
-        diff = chunk[:, None, :] - b64[None, :, :]
-        dist2 = np.sum(diff * diff, axis=-1)
-        count += int(np.sum(dist2 < cutoff2))
-        chunk_min = float(np.min(dist2))
-        if chunk_min < min_d2:
-            min_d2 = chunk_min
+    for start_a in range(0, a64.shape[0], _DIST_CHUNK):
+        chunk_a = a64[start_a : start_a + _DIST_CHUNK]
+        for start_b in range(0, b64.shape[0], _DIST_CHUNK_B):
+            chunk_b = b64[start_b : start_b + _DIST_CHUNK_B]
+            diff = chunk_a[:, None, :] - chunk_b[None, :, :]
+            dist2 = np.sum(diff * diff, axis=-1)
+            count += int(np.sum(dist2 < cutoff2))
+            chunk_min = float(np.min(dist2))
+            if chunk_min < min_d2:
+                min_d2 = chunk_min
     return count, math.sqrt(min_d2) if math.isfinite(min_d2) else float("inf")
 
 
 def _filter_uncoordinated_metals(chains: list[_ChainBuild]) -> list[_ChainBuild]:
-    anchor_chunks: list[np.ndarray] = []
+    non_metal_entries: list[tuple[np.ndarray, tuple[np.ndarray, np.ndarray]]] = []
     for ch in chains:
         if _is_coord_metal_chain(ch):
             continue
-        for comp in ch.components:
-            pts = _raw_resolved_coords_for_comp(comp)
-            if pts.shape[0] > 0:
-                anchor_chunks.append(pts)
-    if not anchor_chunks:
+        chunks = [_raw_resolved_coords_for_comp(comp) for comp in ch.components]
+        non_empty = [c for c in chunks if c.shape[0] > 0]
+        if non_empty:
+            pts = np.concatenate(non_empty, axis=0)
+            box = _chain_aabb(pts)
+            if box is not None:
+                non_metal_entries.append((pts, box))
+    if not non_metal_entries:
         return [ch for ch in chains if not _is_coord_metal_chain(ch)]
-    anchors = np.concatenate(anchor_chunks, axis=0)
     kept: list[_ChainBuild] = []
     for ch in chains:
         if not _is_coord_metal_chain(ch):
             kept.append(ch)
             continue
         pts = _raw_resolved_coords_for_comp(ch.components[0])
-        if pts.shape[0] == 0:
+        metal_box = _chain_aabb(pts)
+        if metal_box is None:
             continue
-        if float(np.min(_min_dist_to_target(pts, anchors))) < _COORD_METAL_CUTOFF:
+        coordinated = False
+        for anchor_pts, anchor_box in non_metal_entries:
+            if not _aabbs_overlap(metal_box, anchor_box, _COORD_METAL_CUTOFF):
+                continue
+            if float(np.min(_min_dist_to_target(pts, anchor_pts))) < _COORD_METAL_CUTOFF:
+                coordinated = True
+                break
+        if coordinated:
             kept.append(ch)
     return kept
 
@@ -1239,15 +1275,18 @@ def _has_clash_artifact(
     chains: Sequence[_ChainBuild],
     covalent_chain_pairs: AbstractSet[tuple[str, str]],
 ) -> bool:
+    aabbs = [_chain_aabb(ch.resolved_coords) for ch in chains]
     for i in range(len(chains)):
         ch_a = chains[i]
         pts_a = ch_a.resolved_coords
-        if pts_a.shape[0] == 0:
+        box_a = aabbs[i]
+        if box_a is None:
             continue
         for j in range(i + 1, len(chains)):
             ch_b = chains[j]
             pts_b = ch_b.resolved_coords
-            if pts_b.shape[0] == 0:
+            box_b = aabbs[j]
+            if box_b is None or not _aabbs_overlap(box_a, box_b, _CLASH_CUTOFF):
                 continue
             pair = (
                 (ch_a.chain_id, ch_b.chain_id)
@@ -1385,10 +1424,13 @@ def _cap_giant_assembly(
         return bundle
 
     n = len(chains)
+    aabbs = [_chain_aabb(ch.resolved_coords) for ch in chains]
     contacts = np.zeros((n, n), dtype=np.int32)
     min_dists = np.full((n, n), np.inf, dtype=np.float64)
     for i in range(n):
         for j in range(i + 1, n):
+            if not _aabbs_overlap(aabbs[i], aabbs[j], _CONTACT_CUTOFF):
+                continue
             cnt, md = _pair_distance_stats(
                 chains[i].resolved_coords, chains[j].resolved_coords, _CONTACT_CUTOFF
             )
@@ -2119,10 +2161,13 @@ def parse_mmcif_entry(
     )
 
     # Cross-chain heavy-atom contacts (< 5.0 A)
+    chain_aabbs = [_chain_aabb(ch.resolved_coords) for ch in chains]
     contact_counts: dict[tuple[str, str], int] = {}
     contact_min_dists: dict[tuple[str, str], float] = {}
     for i in range(len(chains)):
         for j in range(i + 1, len(chains)):
+            if not _aabbs_overlap(chain_aabbs[i], chain_aabbs[j], _CONTACT_CUTOFF):
+                continue
             cnt, md = _pair_distance_stats(
                 chains[i].resolved_coords, chains[j].resolved_coords, _CONTACT_CUTOFF
             )

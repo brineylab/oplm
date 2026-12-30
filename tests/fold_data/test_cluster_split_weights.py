@@ -6,7 +6,8 @@ import hashlib
 import json
 import stat
 import sys
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -22,9 +23,6 @@ from tools.fold_data.splits import run_cluster_and_split, screen_against_eval_db
 from tools.fold_data.weights import compute_af3_sampling_weights
 
 from oplm.fold.data.vocab import MolType
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 _FAKE_MMSEQS_SCRIPT = """#!__PYTHON__
 import sys
@@ -184,6 +182,13 @@ def main():
         cov = float(get_flag(args, "-c", "0.5"))
         cov_mode = int(get_flag(args, "--cov-mode", "2"))
         dbtype = int(get_flag(args, "--dbtype", "1"))
+        search_type = get_flag(args, "--search-type")
+        if dbtype == 2 and search_type != "3":
+            sys.stderr.write(f"expected --search-type 3 for dbtype 2, got {search_type}\\n")
+            sys.exit(2)
+        if dbtype != 2 and search_type is not None:
+            sys.stderr.write(f"unexpected --search-type {search_type} for dbtype {dbtype}\\n")
+            sys.exit(2)
         min_kmer_len = 20 if dbtype == 2 else 15
         queries = read_fasta(q_fa)
         targets = read_fasta(t_fa)
@@ -281,7 +286,8 @@ def _make_meta(
     assembly_id: str,
     *,
     release_date: str,
-    resolution: float = 2.0,
+    resolution: float | None = 2.0,
+    method: str = "X-RAY DIFFRACTION",
     chains: list[dict[str, Any]],
     contacts: list[tuple[str, str, int]] = (),
     is_sabdab: bool = False,
@@ -343,7 +349,7 @@ def _make_meta(
         "part_row": 0,
         "release_date": release_date,
         "resolution": resolution,
-        "method": "X-RAY DIFFRACTION",
+        "method": method,
         "num_chains": len(chains),
         "num_tokens": num_tokens,
         "num_atoms": num_atoms,
@@ -1446,3 +1452,164 @@ def test_abag_forward_vh_fallback_and_transitive_glycan_keep_chains(
     by_id = {r["id"]: r for r in pq.read_table(split_dir / "assignments.parquet").to_pylist()}
     assert "eab_leaked_vh" not in by_id
     assert by_id["eab_glycan_tree"]["ab_ag_keep_chains"] == ["G", "H", "L", "N1", "N2"]
+
+
+def test_eval_resolution_filter_and_carb_only_sabdab_rejection(
+    tmp_path: Path, fake_mmseqs: str
+) -> None:
+    ccd_path = tmp_path / "ccd_index.parquet"
+    _write_ccd_index(ccd_path, [("NAG", True, [1, 2])])
+
+    parsed_dir = tmp_path / "res_parsed"
+    split_dir = tmp_path / "res_split"
+    rows = [
+        _make_meta(
+            "tx_train",
+            release_date="2020-01-01",
+            resolution=4.2,
+            chains=[{"id": "A", "mol_type": MolType.PROTEIN, "seq": _make_seq(800, 80)}],
+        ),
+        # 3.8 A X-ray post-cutoff -> excluded (> 3.5 A)
+        _make_meta(
+            "ex_xray_38",
+            release_date="2022-01-01",
+            resolution=3.8,
+            method="X-RAY DIFFRACTION",
+            chains=[{"id": "A", "mol_type": MolType.PROTEIN, "seq": _make_seq(801, 80)}],
+        ),
+        # 3.8 A cryo-EM post-cutoff -> accepted (<= 4.0 A)
+        _make_meta(
+            "ex_em_38",
+            release_date="2022-01-02",
+            resolution=3.8,
+            method="ELECTRON MICROSCOPY",
+            chains=[{"id": "A", "mol_type": MolType.PROTEIN, "seq": _make_seq(802, 80)}],
+        ),
+        # 4.2 A cryo-EM post-cutoff -> excluded (> 4.0 A)
+        _make_meta(
+            "ex_em_42",
+            release_date="2022-01-03",
+            resolution=4.2,
+            method="ELECTRON MICROSCOPY",
+            chains=[{"id": "A", "mol_type": MolType.PROTEIN, "seq": _make_seq(803, 80)}],
+        ),
+        # Missing resolution post-cutoff -> excluded
+        _make_meta(
+            "ex_null_res",
+            release_date="2022-01-04",
+            resolution=None,
+            method="ELECTRON MICROSCOPY",
+            chains=[{"id": "A", "mol_type": MolType.PROTEIN, "seq": _make_seq(804, 80)}],
+        ),
+        # Carbohydrate-only SAbDab antigen (NAG ligand) -> rejected from ab_ag & prot_prot
+        _make_meta(
+            "eab_carb_only",
+            release_date="2022-01-05",
+            resolution=2.0,
+            chains=[
+                {
+                    "id": "H",
+                    "mol_type": MolType.PROTEIN,
+                    "seq": _make_vh_with_cdrh3(805, "CARGGFFY"),
+                },
+                {"id": "L", "mol_type": MolType.PROTEIN, "seq": _make_seq(806, 100)},
+                {
+                    "id": "N",
+                    "mol_type": MolType.LIGAND,
+                    "ccd": "NAG",
+                    "heavy_atoms": 14,
+                    "is_saccharide": True,
+                },
+            ],
+            contacts=[("H", "L", 20), ("H", "N", 10)],
+            is_sabdab=True,
+            sabdab_pairs=[("H", "L", "N", "CARGGFFY")],
+        ),
+    ]
+    _write_meta_parquet(parsed_dir / "meta-00000.parquet", rows)
+
+    summary = run_cluster_and_split(parsed_dir, ccd_path, split_dir, mmseqs=fake_mmseqs)
+    assert summary["skipped_eval_resolution"] == 3
+    by_id = {r["id"]: r for r in pq.read_table(split_dir / "assignments.parquet").to_pylist()}
+    assert "tx_train" in by_id
+    assert "ex_em_38" in by_id
+    assert "ex_xray_38" not in by_id
+    assert "ex_em_42" not in by_id
+    assert "ex_null_res" not in by_id
+    assert "eab_carb_only" not in by_id
+
+
+def test_na_u_to_t_normalization_and_search_type_3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Short (< 10 nt) RNA and DNA oligos normalize U -> T and cluster together.
+    short_clusters = cluster_sequences(
+        {"rna_8": "AUGCAUGC", "dna_8": "ATGCATGC", "other": "GGGGGGGG"},
+        tmp_path / "clu_short_na",
+        min_seq_id=0.8,
+        dbtype=2,
+        min_len_mmseqs=10,
+    )
+    assert short_clusters["rna_8"] == short_clusters["dna_8"]
+    assert short_clusters["other"] != short_clusters["rna_8"]
+
+    # Capture mmseqs invocations and FASTA contents for both easy-cluster and easy-search.
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(mmseqs: str, args: list[str]) -> None:
+        cmd = args[0]
+        fastas: dict[str, str] = {}
+        if cmd == "easy-cluster":
+            fa = Path(args[1])
+            fastas["input"] = fa.read_text(encoding="utf-8")
+            prefix = Path(args[2])
+            out = prefix.parent / f"{prefix.name}_cluster.tsv"
+            ids = [
+                line[1:].strip() for line in fastas["input"].splitlines() if line.startswith(">")
+            ]
+            out.write_text("".join(f"{ids[0]}\t{sid}\n" for sid in ids), encoding="utf-8")
+        elif cmd == "easy-search":
+            q_fa = Path(args[1])
+            t_fa = Path(args[2])
+            fastas["query"] = q_fa.read_text(encoding="utf-8")
+            fastas["target"] = t_fa.read_text(encoding="utf-8")
+            Path(args[3]).write_text("q0\tt0\t1.0\t1.0\n", encoding="utf-8")
+        calls.append((list(args), fastas))
+
+    monkeypatch.setattr("tools.fold_data.clustering.run_mmseqs_cmd", fake_run)
+
+    rna_a = "AUGCAUGCAUGCAUGCAUGCAUGC"
+    rna_b = "GGUUAAUUGGCCUUAAUUGGCCUU"
+    cluster_sequences(
+        {"a": rna_a, "b": rna_b},
+        tmp_path / "clu_long_rna",
+        min_seq_id=0.8,
+        dbtype=2,
+        min_len_mmseqs=10,
+    )
+    assert "U" not in calls[-1][1]["input"]
+    assert "T" in calls[-1][1]["input"]
+
+    find_homologous_hits(
+        {"q": rna_a},
+        {"t": rna_b},
+        tmp_path / "search_long_rna",
+        min_seq_id=0.8,
+        dbtype=2,
+        min_len_mmseqs=20,
+    )
+    na_args, na_fastas = calls[-1]
+    assert "U" not in na_fastas["query"] and "T" in na_fastas["query"]
+    assert "U" not in na_fastas["target"] and "T" in na_fastas["target"]
+    st_idx = na_args.index("--search-type")
+    assert na_args[st_idx + 1] == "3"
+
+    find_homologous_hits(
+        {"q": "M" * 20},
+        {"t": "M" * 20},
+        tmp_path / "search_prot",
+        min_seq_id=0.4,
+        dbtype=1,
+        min_len_mmseqs=15,
+    )
+    assert "--search-type" not in calls[-1][0]
