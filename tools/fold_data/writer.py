@@ -275,6 +275,10 @@ def write_final_shards(
         raise ValueError(f"train_rows_per_shard must be >= 1; got {train_rows_per_shard}")
     if eval_row_group_size < 1:
         raise ValueError(f"eval_row_group_size must be >= 1; got {eval_row_group_size}")
+    if seed < 0:
+        raise ValueError(f"seed must be >= 0; got {seed}")
+    if casp_dir is not None and not casp_dir.is_dir():
+        raise FileNotFoundError(f"CASP directory not found: {casp_dir}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     success_path = out_dir / "_SUCCESS"
@@ -304,6 +308,11 @@ def write_final_shards(
     (out_dir / "manifest.parquet").unlink(missing_ok=True)
     _reset_dir(out_dir / "train")
     _reset_dir(out_dir / "eval")
+    for stale in out_dir.glob(".tmp_buckets_*"):
+        if stale.is_dir() and not stale.is_symlink():
+            shutil.rmtree(stale)
+        else:
+            stale.unlink(missing_ok=True)
 
     train_dir = out_dir / "train"
     eval_dir = out_dir / "eval"
@@ -421,7 +430,7 @@ def write_final_shards(
         )
 
     casp_summary: dict[str, Any] | None = None
-    if casp_dir is not None and casp_dir.is_dir():
+    if casp_dir is not None:
         casp_summary = build_casp15_16_eval(casp_dir, eval_dir / "casp15_16")
         eval_counts["casp15_16"] = int(casp_summary["exported"])
 

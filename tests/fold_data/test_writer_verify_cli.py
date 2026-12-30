@@ -1188,3 +1188,103 @@ def test_cli_help_and_resumable_skip(tmp_path: Path) -> None:
     screen_report = json.loads(report_json.read_text(encoding="utf-8"))
     assert screen_report["excluded_ids"] == ["distill_leak"]
     assert screen_report["count"] == 1
+
+
+def test_write_final_shards_sweeps_stale_tmp_buckets_on_retry(tmp_path: Path) -> None:
+    """Stale .tmp_buckets_* left by a killed run is removed on retry and excluded from manifest."""
+    from tools.fold_data.writer import write_final_shards
+
+    paths, _ = _run_mini_pipeline(tmp_path)
+    out_dir = paths["out_dir"]
+    stale_dir = out_dir / ".tmp_buckets_stale"
+    stale_dir.mkdir()
+    stale_bucket = stale_dir / "bucket-00000.parquet"
+    pq.write_table(pa.table({"x": [1, 2, 3]}), stale_bucket)
+
+    write_final_shards(
+        paths["parsed_dir"],
+        paths["split_dir"],
+        out_dir,
+        n_buckets=4,
+        train_row_group_size=4,
+        train_rows_per_shard=5,
+        seed=42,
+        force=True,
+    )
+
+    assert not stale_dir.exists()
+    manifest_paths = {
+        row["path"] for row in pq.read_table(out_dir / "manifest.parquet").to_pylist()
+    }
+    assert not any(".tmp_buckets_" in p for p in manifest_paths)
+
+
+def test_write_final_shards_and_cli_reject_negative_seed(tmp_path: Path) -> None:
+    """Negative seed fails immediately in write_final_shards and is rejected by CLI options."""
+    from tools.fold_data.cli import app
+    from tools.fold_data.writer import write_final_shards
+
+    paths, _ = _run_mini_pipeline(tmp_path)
+    fresh_out = tmp_path / "neg_seed_out"
+    with pytest.raises(ValueError, match="seed"):
+        write_final_shards(
+            paths["parsed_dir"],
+            paths["split_dir"],
+            fresh_out,
+            seed=-1,
+        )
+    assert not fresh_out.exists()
+
+    runner = CliRunner()
+    for subcmd in (
+        ["write-shards", str(paths["parsed_dir"]), str(paths["split_dir"]), str(fresh_out)],
+        ["cluster-and-split", str(paths["parsed_dir"]), str(paths["ccd_parquet"]), str(fresh_out)],
+        ["run-all", str(paths["raw_dir"]), str(paths["work_dir"]), str(fresh_out)],
+    ):
+        res = runner.invoke(app, [*subcmd, "--seed", "-1"])
+        assert res.exit_code != 0, f"{subcmd[0]} accepted --seed -1"
+        assert "seed" in res.output.lower()
+
+
+def test_write_final_shards_and_run_all_reject_missing_casp_dir(tmp_path: Path) -> None:
+    """Explicit nonexistent casp_dir or --skip-download --include-casp raises FileNotFoundError."""
+    from tools.fold_data.cli import app
+    from tools.fold_data.writer import write_final_shards
+
+    paths, fake_mmseqs = _run_mini_pipeline(tmp_path)
+    missing_casp = tmp_path / "missing_casp"
+    guarded_out = tmp_path / "guarded_out"
+    guarded_out.mkdir()
+    sentinel = guarded_out / "keep.txt"
+    sentinel.write_text("intact", encoding="utf-8")
+
+    with pytest.raises(FileNotFoundError, match="CASP"):
+        write_final_shards(
+            paths["parsed_dir"],
+            paths["split_dir"],
+            guarded_out,
+            casp_dir=missing_casp,
+            force=True,
+        )
+    assert sentinel.read_text(encoding="utf-8") == "intact"
+    assert not (guarded_out / "_SUCCESS").exists()
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "run-all",
+            str(paths["raw_dir"]),
+            str(paths["work_dir"]),
+            str(guarded_out),
+            "--skip-download",
+            "--include-casp",
+            "--mmseqs",
+            fake_mmseqs,
+            "--force",
+        ],
+    )
+    assert res.exit_code != 0
+    assert isinstance(res.exception, FileNotFoundError)
+    assert sentinel.read_text(encoding="utf-8") == "intact"
+    assert not (guarded_out / "_SUCCESS").exists()

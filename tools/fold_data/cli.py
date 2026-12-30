@@ -183,7 +183,7 @@ def cluster_and_split(
     valid_cap: Annotated[
         int, typer.Option("--valid-cap", min=0, help="Max validation rows per large cohort")
     ] = 200,
-    seed: Annotated[int, typer.Option("--seed", help="Deterministic split seed")] = 42,
+    seed: Annotated[int, typer.Option("--seed", min=0, help="Deterministic split seed")] = 42,
     mmseqs: Annotated[str, typer.Option("--mmseqs", help="MMseqs2 executable")] = "mmseqs",
     threads: Annotated[int, typer.Option("--threads", min=1, help="MMseqs2 threads")] = 8,
     force: Annotated[bool, typer.Option("--force", help="Re-run even if _SUCCESS exists")] = False,
@@ -221,7 +221,7 @@ def write_shards(
     eval_row_group_size: Annotated[
         int, typer.Option("--eval-row-group-size", min=1, help="Rows per eval row group")
     ] = 256,
-    seed: Annotated[int, typer.Option("--seed", help="Deterministic shuffle seed")] = 42,
+    seed: Annotated[int, typer.Option("--seed", min=0, help="Deterministic shuffle seed")] = 42,
     casp_dir: Annotated[
         Path | None, typer.Option("--casp-dir", help="Optional CASP15/16 archive directory")
     ] = None,
@@ -371,7 +371,7 @@ def run_all(
     ] = 4.5,
     max_chains: Annotated[int, typer.Option("--max-chains", min=1, help="Max chains")] = 64,
     max_tokens: Annotated[int, typer.Option("--max-tokens", min=1, help="Max tokens")] = 5120,
-    seed: Annotated[int, typer.Option("--seed", help="Deterministic seed")] = 42,
+    seed: Annotated[int, typer.Option("--seed", min=0, help="Deterministic seed")] = 42,
     max_train_rows_check: Annotated[
         int, typer.Option("--max-train-rows-check", min=0, help="Max train rows to verify")
     ] = 128,
@@ -404,7 +404,12 @@ def run_all(
     default_sabdab = raw_dir / "sabdab_summary_all.tsv"
     resolved_sabdab = sabdab_tsv or (default_sabdab if default_sabdab.is_file() else None)
     default_casp = raw_dir / "casp"
-    resolved_casp = casp_dir or (default_casp if default_casp.is_dir() else None)
+    if casp_dir is not None:
+        resolved_casp: Path | None = casp_dir
+    elif include_casp or default_casp.is_dir():
+        resolved_casp = default_casp
+    else:
+        resolved_casp = None
 
     ccd_parquet = work_dir / "ccd_index.parquet"
     parsed_dir = work_dir / "parsed"
