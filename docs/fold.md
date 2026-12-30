@@ -232,8 +232,10 @@ inputs_token_width + num_res_types`, `417` by default), and `inference_chunk_siz
     reusing `interface_atom_mask`) and `has_clash` from pure-PyTorch upper-triangle tiled
     `compute_has_clash` (`tile = 1024`, fp32, `no_grad`). Heavy atoms (`ref_element > 1`) across
     distinct chains clash when `d < max(r_vdw_i + r_vdw_j - 1.5, 0)` (Bondi/Mantina/Alvarez vdW
-    radii) or `d < 1.03 Å` for S–S (`atomic_number == 16`) pairs, excluding undirected explicit
-    bonds in `atom_bonds_*` or `token_bonds_*`. `rank_samples()` ranks multi-chain predictions by
+    radii), `d < metal_min_dist` (`1.30 Å`) when either atom is a metal (`_METAL_ELEMENTS`), or
+    `d < 1.03 Å` for S–S (`atomic_number == 16`) pairs (S–S takes precedence), excluding undirected
+    explicit bonds in `atom_bonds_*` or `token_bonds_*`. `rank_samples()` ranks multi-chain
+    predictions by
     `0.8 * iptm + 0.2 * ptm - 100 * has_clash` and monomers by `ptm - 100 * has_clash`.
   - *Execution and mmCIF writing:* `fold()` and `fold_complex()` run eval-mode inference with
     deterministic `torch.Generator` seeding and `return_pair_logits=False` (skipping
@@ -257,9 +259,11 @@ oplm fold predict --input complex.yaml --ccd /path/to/ccd --samples 5 --model <c
 
 `oplm.fold.data` consumes **self-contained Parquet shard directories** (matching the rest of
 OPLM's data layer) rather than parsing raw mmCIF archives or maintaining sidecar index files.
-Dataset curation, homology clustering, filtering, and split assignment happen upstream outside
-`oplm`; each training or evaluation split is simply a directory of Parquet shards (or a single
-`.parquet` file) conforming to `STRUCTURE_SCHEMA`.
+wwPDB dataset curation, homology clustering, anti-leakage screening, split assignment, and shard
+writing live in `tools/fold_data/` (`python -m tools.fold_data`; see
+[*wwPDB v2 curation pipeline (`tools/fold_data`)*](#wwpdb-v2-curation-pipeline-toolsfold_data)).
+Each training or evaluation split is a directory of Parquet shards (or a single `.parquet` file)
+conforming to `STRUCTURE_SCHEMA`.
 
 ### `STRUCTURE_SCHEMA` v2 (`oplm.fold.data.complex`)
 
@@ -312,15 +316,25 @@ round-trip Parquet rows; `atom_names()` decodes `atom_name_chars` back to string
 ### Runtime (`StructureDataset`, cropping, featurization, collation)
 
 `StructureDataset(path, crop_size=384, contiguous_prob=0.2, spatial_prob=0.4, interface_prob=0.4,
-atoms_per_token_budget=24, max_chain_length=1024, ...)` subclasses `ShardedProteinDataset`:
-rank/worker striping, per-epoch shuffling, `InterleavedDataset` source mixing, and the data-exact
-resume contract (`set_resume_skip`, `_iter_pass`) are inherited. `__init__` reads Parquet footers
-only (zero row-group reads or column scans), scaling instantly to large shard collections.
+atoms_per_token_budget=24, max_chain_length=1024, use_sampling_weights=True, ...)` subclasses
+`ShardedProteinDataset`: rank/worker striping, per-epoch shuffling, `InterleavedDataset` source
+mixing, and the data-exact resume contract (`set_resume_skip`, `_iter_pass`) are inherited.
+`__init__` reads Parquet footers only (zero row-group reads or column scans) and builds a per-shard
+column projection reading only present `STRUCTURE_SCHEMA` columns plus `sampling_weight` when
+`use_sampling_weights=True` (wired from `fold.use_sampling_weights`) and present, skipping offline
+provenance columns.
 
-`_read_unit` reads one Parquet row group via `pq.ParquetFile(...).read_row_group(rg_idx)` and
-converts rows via `table_row_to_complex` (Arrow/NumPy buffer slicing, no Python row-dict loops). A
-generator seeded from `(seed, epoch, shard, row)` crops the full complex with `crop_complex`
-(`oplm.fold.data.crop`) and calls `featurize_complex(..., full_complex=complex)`. `crop_complex`
+`_read_unit` reads one Parquet row group via
+`pq.ParquetFile(...).read_row_group(rg_idx, columns=...)` and converts rows via
+`table_row_to_complex` (Arrow/NumPy buffer slicing, no Python row-dict loops). When
+`use_sampling_weights=True` and a shard carries `sampling_weight`, weights are sanitized
+(non-finite and negative values become `0.0`; all-zero row groups fall back to uniform) and each
+slot performs exact-marginal within-row-group replacement sampling: it keeps itself with probability
+`p_keep = w / w.max()` and otherwise draws from the normalized within-row-group CDF under a
+distinct `_sampling_seed`. This stays 1-in/1-out (preserving DDP lockstep and `DataCursor`/`Reshard`
+exactness). A generator seeded per slot by `_example_seed(epoch_seed, shard, row)` crops the
+selected complex with `crop_complex` (`oplm.fold.data.crop`)—decorrelating repeated draws—and
+calls `featurize_complex(..., full_complex=complex)`. `crop_complex`
 draws one of three modes from `(contiguous_prob, spatial_prob, interface_prob)` normalized by their
 sum (defaults `0.2`, `0.4`, `0.4`):
 
@@ -367,6 +381,39 @@ stacked and `lm_rows` is offset only on tokens with `token_mask & (lm_positions 
 `atom_bonds_src`, `atom_bonds_dst`, `atom_bonds_mask`, 1D `is_distillation` `(B,)`,
 `sym_groups` (optional CSR `(groups, offsets)` ligand/glycan automorphism tuples or `None`), and
 `homomer_refs` (per-example `HomomerReference | None`).
+
+### wwPDB v2 curation pipeline (`tools/fold_data`)
+
+`python -m tools.fold_data` (`tools/fold_data/cli.py`) curates raw wwPDB mmCIF archives into
+verified `STRUCTURE_SCHEMA` v2 shards across eight subcommands: `download`, `index-ccd`,
+`parse-wwpdb`, `cluster-and-split`, `write-shards`, `verify`, `screen-distill`, and `run-all`
+(which runs the first five stages — `download`, `index-ccd`, `parse-wwpdb`, `cluster-and-split`,
+and `write-shards` — with `_SUCCESS` resume markers and always runs `verify` at the end; `verify`
+writes no `_SUCCESS` marker).
+
+- **Temporal split and anti-leakage screening (`cluster-and-split`, `screen-distill`).**
+  `--cutoff-date` defaults to `2021-09-30` (inclusive for `train/`; later entries feed eval unless
+  bounded by `--eval-end-date`). Cohort-scoped screening writes `eval_screen_db/` with six files:
+  `monomer_40.fasta`, `na_80.fasta`, `abag_antigens_70.fasta`, `abag_cdrh3_85.tsv`,
+  `prot_prot_interfaces.json`, and `prot_ligand_pairs.parquet` (matching protein identity `>= 40%`
+  and ligand Tanimoto `>= 0.85` or identical CCD). `run_cluster_and_split` reverse-screens `train`
+  against `eval_screen_db/` and fails on any leak; `screen-distill` reuses the same screen for
+  candidate distillation metadata shards.
+- **AF3 cluster weighting (`weights.py`).** Each `train/` row receives a `float32`
+  `sampling_weight` summed over its *unique* entity clusters (`alpha_protein=0.5`, `alpha_na=3.0`,
+  `alpha_ligand=1.0`) and unordered contacting interface clusters (`alpha_interface=2.0`), clipped
+  at `clip_quantile=0.99` and divided by that quantile into `(0, 1]`.
+- **SAbDab `ab_ag` handling.** Antibody–antigen assemblies are identified from
+  `sabdab_summary_all.tsv`, kept unsliced in `train/`, and sliced eval-only in `write-shards` via
+  `MolecularComplex.select_tokens` to one Fv/Fab plus its contacting antigen chain(s) and
+  transitively contacting ligand/glycan chains.
+- **Output layout (`writer.py`, `verify.py`).** Out-of-core bucket shuffling writes
+  `train/shard-*.parquet` (`STRUCTURE_SCHEMA`, present provenance columns `source_dataset`,
+  `release_date`, `resolution`, `method`, and `sampling_weight`),
+  `eval/{valid,test}_{monomer,prot_prot,ab_ag,na,prot_ligand}/` (appending `scored_ligand_chains`
+  on complex eval cohorts), optional `eval/casp15_16/`, `eval/eval_screen_db/`, `manifest.parquet`,
+  `summary.json`, and `_SUCCESS`. `verify` checks schemas, row invariants, live `StructureDataset`
+  / eval-loader reads, and manifest hashes.
 
 ## Losses and training
 
@@ -512,11 +559,16 @@ for an example). It shards targets across ranks, gathers metrics, and logs
 
 `oplm.fold.eval.complex_eval` scores pre-tokenized `STRUCTURE_SCHEMA` v2 complexes directly via
 `featurize_complex()` (zero `rdkit` or external CCD files). `load_complex_targets()` validates
-Parquet footers and streams row groups in two passes without calling `pq.read_table()`.
-`score_complex_target()` re-checks steric clashes with both `atom_bonds_*` and `token_bonds_*`,
-ranks samples by the clash-penalized score (`0.8 * iptm + 0.2 * ptm - 100 * has_clash` for
-multi-chain complexes, `ptm - 100 * has_clash` for monomers), and reports both Top-1 and Oracle
-(best across `num_samples`) aggregates:
+Parquet footers, streams row groups in two passes without calling `pq.read_table()`, and reads the
+optional `scored_ligand_chains` column when present (`None` scores all multi-atom ligands; `()`
+disables ligand scoring). `score_complex_target()` re-checks steric clashes via `compute_has_clash`
+(with both `atom_bonds_*` and `token_bonds_*`), ranks samples by the clash-penalized score
+(`0.8 * iptm + 0.2 * ptm - 100 * has_clash` for multi-chain complexes, `ptm - 100 * has_clash` for
+monomers), and reports both Top-1 and Oracle (best across `num_samples`) aggregates. Before ligand
+scoring, `score_complex_target()` skips monoatomic ions (`< 2` heavy atoms), filters against
+`scored_ligand_chains` when set, and—for homomers—aligns repeated chain copies via
+`build_homomer_reference` and `align_chain_permutations` (excluding unique non-polymer bystander
+atoms from the Kabsch anchor before restoring their resolved mask):
 
 - **BiSyRMSD (`bisy_rmsd`, `oracle_bisy_rmsd`)**: Kabsch-aligned on `< 10 Å` resolved polymer
   pocket heavy atoms, taking the minimum ligand heavy-atom RMSD (Å) across CSR `sym_atom_groups` /

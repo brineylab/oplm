@@ -60,7 +60,7 @@ src/oplm/                      # main package (src layout)
 ├── slurm/                     # Slurm job generation/submission + recovery drills (`slurm/recovery/`; docs/slurm.md)
 └── sweep/                     # μP learning-rate sweep phases & coord-check (`oplm sweep`; docs/mup-lr.md)
 configs/                       # checked-in run recipes (scaling.yaml, recovery_400M.yaml, fold/, evo/)
-tools/                         # cluster data-prep & Tier-2 eval tooling (`tools/evo_data/`, `tools/evo_eval/`)
+tools/                         # cluster data-prep & Tier-2 eval tooling (`tools/evo_data/`, `tools/evo_eval/`, `tools/fold_data/`)
 docs/                          # concise live docs + paper methods records (`docs/methods/`)
 tests/                         # pytest tests, mirrors src/ and tools/
 ```

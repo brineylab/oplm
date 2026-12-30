@@ -265,3 +265,40 @@ def test_compute_complex_iplddt() -> None:
     assert got_s[0].item() == 0.0 and got_s[1].item() == 0.0
     assert got_s[2].item() == pytest.approx(0.4, abs=1e-6)
     assert got_s[3].item() == pytest.approx(0.4, abs=1e-6)
+
+
+def test_metal_coordination_tolerance_and_severe_collapse() -> None:
+    asym_id = torch.tensor([[0, 1]])
+    atom_to_token = torch.tensor([[0, 1]])
+    atom_mask = torch.tensor([[True, True]])
+
+    for e_metal, e_donor, dist in (
+        (30, 7, 2.05),  # Zn-N
+        (20, 8, 2.28),  # Ca-O
+        (19, 8, 2.65),  # K-O
+        (26, 16, 2.25),  # Fe-S
+        (11, 8, 2.25),  # Na-O
+    ):
+        coords = torch.tensor([[[0.0, 0.0, 0.0], [dist, 0.0, 0.0]]])
+        assert compute_has_clash(
+            coords, asym_id, atom_to_token, atom_mask, torch.tensor([[e_metal, e_donor]])
+        ).tolist() == [False]
+        assert compute_has_clash(
+            coords, asym_id, atom_to_token, atom_mask, torch.tensor([[e_donor, e_metal]])
+        ).tolist() == [False]
+
+    collapse = torch.tensor([[[0.0, 0.0, 0.0], [1.10, 0.0, 0.0]]])
+    assert compute_has_clash(
+        collapse, asym_id, atom_to_token, atom_mask, torch.tensor([[30, 7]])
+    ).tolist() == [True]
+
+    for bad in (0.0, -0.5, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="metal_min_dist"):
+            compute_has_clash(
+                collapse,
+                asym_id,
+                atom_to_token,
+                atom_mask,
+                torch.tensor([[30, 7]]),
+                metal_min_dist=bad,  # ty: ignore[invalid-argument-type]
+            )
