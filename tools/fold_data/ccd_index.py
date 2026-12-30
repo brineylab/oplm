@@ -5,7 +5,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import math
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from typing import TYPE_CHECKING, Any
 
 import gemmi
@@ -18,6 +18,7 @@ from oplm.fold.clash import ELEMENT_SYMBOLS
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterator, Sequence
+    from concurrent.futures import Future
     from pathlib import Path
 
 _FP_BITS = 2048
@@ -299,15 +300,52 @@ def _hash_u64(payload: str) -> int:
     return int.from_bytes(digest, "big")
 
 
-def _rdkit_morgan_fingerprint_2048(smiles: str) -> bytes | None:
+def _rdkit_available() -> bool:
     try:
-        from rdkit import Chem
-        from rdkit.Chem import AllChem
+        import rdkit  # noqa: F401
     except ImportError:
+        return False
+    return True
+
+
+def _rdkit_mol_from_ccd_graph(
+    elements: Sequence[int],
+    charges: Sequence[int],
+    bonds: Sequence[tuple[int, int, int]],
+) -> Any | None:
+    from rdkit import Chem
+
+    n_atoms = len(elements)
+    if n_atoms == 0:
         return None
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
-        return None
+    rw = Chem.RWMol()
+    for z, chg in zip(elements, charges, strict=True):
+        atom = Chem.Atom(int(z))
+        atom.SetFormalCharge(int(chg))
+        rw.AddAtom(atom)
+    bond_types = {
+        1: Chem.BondType.SINGLE,
+        2: Chem.BondType.DOUBLE,
+        3: Chem.BondType.TRIPLE,
+        4: Chem.BondType.AROMATIC,
+    }
+    for src, dst, order in bonds:
+        rw.AddBond(int(src), int(dst), bond_types.get(int(order), Chem.BondType.SINGLE))
+    mol = rw.GetMol()
+    try:
+        Chem.SanitizeMol(mol)
+    except (RuntimeError, ValueError):
+        try:
+            mol.UpdatePropertyCache(strict=False)
+            Chem.SetAromaticity(mol)
+        except (RuntimeError, ValueError):
+            return None
+    return mol
+
+
+def _rdkit_morgan_from_mol(mol: Any) -> bytes:
+    from rdkit.Chem import AllChem
+
     try:
         from rdkit.Chem import rdFingerprintGenerator
 
@@ -321,6 +359,25 @@ def _rdkit_morgan_fingerprint_2048(smiles: str) -> bytes | None:
     return bytes(bits)
 
 
+def _rdkit_morgan_fingerprint_2048(
+    elements: Sequence[int],
+    charges: Sequence[int],
+    bonds: Sequence[tuple[int, int, int]],
+    smiles: str | None = None,
+) -> bytes:
+    from rdkit import Chem
+
+    mol = _rdkit_mol_from_ccd_graph(elements, charges, bonds)
+    if mol is None and smiles:
+        mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return bytes(_FP_BYTES)
+    try:
+        return _rdkit_morgan_from_mol(mol)
+    except (RuntimeError, ValueError):
+        return bytes(_FP_BYTES)
+
+
 def compute_fingerprint_2048(
     elements: Sequence[int],
     charges: Sequence[int],
@@ -329,14 +386,11 @@ def compute_fingerprint_2048(
 ) -> bytes:
     """Compute a packed 256-byte (2048-bit) radius-2 molecular fingerprint.
 
-    Uses RDKit Morgan ``r=2`` when ``rdkit`` is installed and ``smiles`` parses cleanly;
-    otherwise falls back to a deterministic pure-Python radius-2 circular hash bitset.
+    When ``rdkit`` is installed, always operates in the RDKit Morgan ``r=2`` bit space
+    (building the molecule from the CCD graph first, falling back to ``smiles``, or returning
+    all-zero bytes if both fail so uncorrelated bit spaces are never mixed). When ``rdkit`` is
+    not installed, uses a deterministic pure-Python BLAKE2b radius-2 circular hash bitset.
     """
-    if smiles:
-        rdkit_fp = _rdkit_morgan_fingerprint_2048(smiles)
-        if rdkit_fp is not None:
-            return rdkit_fp
-
     n_atoms = len(elements)
     if len(charges) != n_atoms:
         raise ValueError(
@@ -344,6 +398,9 @@ def compute_fingerprint_2048(
         )
     if n_atoms == 0:
         return bytes(_FP_BYTES)
+
+    if _rdkit_available():
+        return _rdkit_morgan_fingerprint_2048(elements, charges, bonds, smiles=smiles)
 
     adj = _build_adjacency(n_atoms, bonds)
     bits = bytearray(_FP_BYTES)
@@ -382,52 +439,20 @@ def tanimoto_from_bytes(fp_a: bytes, fp_b: bytes) -> float:
     return (a & b).bit_count() / union
 
 
-def _rdkit_coords_from_smiles(
-    smiles: str,
-    elements: Sequence[int],
-    bonds: Sequence[tuple[int, int, int]],
-) -> np.ndarray | None:
+def _embed_rdkit_mol(mol: Any, ccd_to_rd: Sequence[int]) -> np.ndarray | None:
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
     try:
-        from rdkit import Chem
-        from rdkit.Chem import AllChem
-    except ImportError:
-        return None
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
-        return None
-    mol = Chem.RemoveHs(mol)
-    n_heavy = len(elements)
-    if mol.GetNumAtoms() != n_heavy:
-        return None
-
-    if n_heavy == 1:
-        if mol.GetAtomWithIdx(0).GetAtomicNum() != elements[0]:
-            return None
-        ccd_to_rd = [0]
-    else:
-        query = Chem.RWMol()
-        for z in elements:
-            query.AddAtom(Chem.Atom(int(z)))
-        bond_types = {
-            1: Chem.BondType.SINGLE,
-            2: Chem.BondType.DOUBLE,
-            3: Chem.BondType.TRIPLE,
-            4: Chem.BondType.AROMATIC,
-        }
-        for src, dst, order in bonds:
-            query.AddBond(int(src), int(dst), bond_types.get(int(order), Chem.BondType.SINGLE))
-        match = mol.GetSubstructMatch(query.GetMol())
-        if len(match) != n_heavy:
-            return None
-        ccd_to_rd = list(match)
-
-    mol_h = Chem.AddHs(mol)
-    params = AllChem.ETKDGv3()
-    params.randomSeed = 0
-    if AllChem.EmbedMolecule(mol_h, params) != 0:
-        params.useRandomCoords = True
+        mol_h = Chem.AddHs(mol)
+        params = AllChem.ETKDGv3()
+        params.randomSeed = 0
         if AllChem.EmbedMolecule(mol_h, params) != 0:
-            return None
+            params.useRandomCoords = True
+            if AllChem.EmbedMolecule(mol_h, params) != 0:
+                return None
+    except (RuntimeError, ValueError):
+        return None
     try:
         if AllChem.MMFFHasAllMoleculeParams(mol_h):
             AllChem.MMFFOptimizeMolecule(mol_h)
@@ -437,13 +462,87 @@ def _rdkit_coords_from_smiles(
         pass
 
     conf = mol_h.GetConformer()
-    coords = np.empty((n_heavy, 3), dtype=np.float64)
+    coords = np.empty((len(ccd_to_rd), 3), dtype=np.float64)
     for ccd_idx, rd_idx in enumerate(ccd_to_rd):
         pos = conf.GetAtomPosition(rd_idx)
         coords[ccd_idx, 0] = pos.x
         coords[ccd_idx, 1] = pos.y
         coords[ccd_idx, 2] = pos.z
     return coords if np.isfinite(coords).all() else None
+
+
+def _match_smiles_to_ccd(
+    mol: Any,
+    elements: Sequence[int],
+    charges: Sequence[int],
+    bonds: Sequence[tuple[int, int, int]],
+) -> list[int] | None:
+    from rdkit import Chem
+    from rdkit.Chem import rdqueries
+
+    n_heavy = len(elements)
+    if mol.GetNumAtoms() != n_heavy:
+        return None
+    if n_heavy == 1:
+        atom = mol.GetAtomWithIdx(0)
+        if atom.GetAtomicNum() != elements[0] or atom.GetFormalCharge() != charges[0]:
+            return None
+        return [0]
+
+    bond_types = {
+        1: Chem.BondType.SINGLE,
+        2: Chem.BondType.DOUBLE,
+        3: Chem.BondType.TRIPLE,
+        4: Chem.BondType.AROMATIC,
+    }
+    for match_bond_order in (True, False):
+        if not match_bond_order and mol.GetNumBonds() != len(bonds):
+            return None
+        query = Chem.RWMol()
+        for z, chg in zip(elements, charges, strict=True):
+            qatom = rdqueries.AtomNumEqualsQueryAtom(int(z))
+            qatom.ExpandQuery(rdqueries.FormalChargeEqualsQueryAtom(int(chg)))
+            query.AddAtom(qatom)
+        for src, dst, order in bonds:
+            btype = (
+                bond_types.get(int(order), Chem.BondType.SINGLE)
+                if match_bond_order
+                else Chem.BondType.UNSPECIFIED
+            )
+            query.AddBond(int(src), int(dst), btype)
+        match = mol.GetSubstructMatch(query.GetMol())
+        if len(match) == n_heavy:
+            return list(match)
+    return None
+
+
+def _rdkit_coords_from_smiles(
+    elements: Sequence[int],
+    charges: Sequence[int],
+    bonds: Sequence[tuple[int, int, int]],
+    smiles: str | None = None,
+) -> np.ndarray | None:
+    if not _rdkit_available():
+        return None
+    from rdkit import Chem
+
+    n_heavy = len(elements)
+    mol_graph = _rdkit_mol_from_ccd_graph(elements, charges, bonds)
+    if mol_graph is not None:
+        coords = _embed_rdkit_mol(mol_graph, range(n_heavy))
+        if coords is not None:
+            return coords
+
+    if not smiles:
+        return None
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None
+    mol = Chem.RemoveHs(mol)
+    ccd_to_rd = _match_smiles_to_ccd(mol, elements, charges, bonds)
+    if ccd_to_rd is None:
+        return None
+    return _embed_rdkit_mol(mol, ccd_to_rd)
 
 
 def _open_cif_text(path: Path) -> Any:
@@ -585,8 +684,8 @@ def _parse_ccd_block(block_text: str) -> dict[str, Any] | None:
                 heavy_raw_indices,
                 n_raw,
             )
-        if coords is None and smiles:
-            coords = _rdkit_coords_from_smiles(smiles, atom_elements, bonds)
+        if coords is None:
+            coords = _rdkit_coords_from_smiles(atom_elements, atom_charges, bonds, smiles=smiles)
 
     if coords is not None and coords.shape == (n_heavy, 3) and np.isfinite(coords).all():
         centered = (coords - coords.mean(axis=0, keepdims=True)).astype(np.float32)
@@ -679,12 +778,19 @@ def build_ccd_index(
             if row is not None:
                 rows.append(row)
     else:
+        max_in_flight = 2 * workers
+        pending: set[Future[list[dict[str, Any]]]] = set()
         with ProcessPoolExecutor(max_workers=workers) as pool:
-            for batch_rows in pool.map(
-                _parse_block_batch,
-                _iter_block_batches(components_cif, _WORKER_BATCH_SIZE),
-            ):
-                rows.extend(batch_rows)
+            for batch in _iter_block_batches(components_cif, _WORKER_BATCH_SIZE):
+                pending.add(pool.submit(_parse_block_batch, batch))
+                if len(pending) >= max_in_flight:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        rows.extend(fut.result())
+            if pending:
+                done, _ = wait(pending)
+                for fut in done:
+                    rows.extend(fut.result())
 
     rows.sort(key=lambda r: r["code"])
     out_parquet.parent.mkdir(parents=True, exist_ok=True)

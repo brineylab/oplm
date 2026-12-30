@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import gzip
-from typing import TYPE_CHECKING
+import sys
+import types
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import tools.fold_data.ccd_index as ccd_index_mod
 from tools.fold_data.ccd_index import (
+    _match_smiles_to_ccd,
+    _rdkit_coords_from_smiles,
     build_ccd_index,
     compute_fingerprint_2048,
     find_heavy_atom_automorphisms,
@@ -515,3 +521,111 @@ def test_build_and_load_ccd_index_from_mini_components_cif(tmp_path: Path) -> No
     stats_mp = build_ccd_index(cif_plain, out_mp, workers=2)
     assert stats_mp == stats
     assert load_ccd_index(out_mp) == entries
+
+
+def test_build_ccd_index_multiprocessing_bounded_streaming(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blocks = [
+        f"data_M{i}\n"
+        f"_chem_comp.id M{i}\n"
+        "_chem_comp.type NON-POLYMER\n"
+        "_chem_comp_atom.atom_id C1\n"
+        "_chem_comp_atom.type_symbol C\n"
+        "_chem_comp_atom.charge 0\n"
+        "_chem_comp_atom.pdbx_leaving_atom_flag N\n"
+        "_chem_comp_atom.pdbx_model_Cartn_x_ideal 0.0\n"
+        "_chem_comp_atom.pdbx_model_Cartn_y_ideal 0.0\n"
+        "_chem_comp_atom.pdbx_model_Cartn_z_ideal 0.0\n"
+        for i in range(10)
+    ]
+    cif_path = tmp_path / "many.cif"
+    cif_path.write_text("\n".join(blocks), encoding="utf-8")
+
+    monkeypatch.setattr(ccd_index_mod, "_WORKER_BATCH_SIZE", 1)
+
+    max_in_flight = 0
+    in_flight = 0
+    submitted = 0
+    submitted_at_first_wait: int | None = None
+
+    class _SpyPool(ThreadPoolExecutor):
+        def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+            nonlocal in_flight, max_in_flight, submitted
+            submitted += 1
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            return super().submit(fn, *args, **kwargs)
+
+    real_wait = ccd_index_mod.wait
+
+    def _spy_wait(fs: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal in_flight, submitted_at_first_wait
+        if submitted_at_first_wait is None:
+            submitted_at_first_wait = submitted
+        done, not_done = real_wait(fs, *args, **kwargs)
+        in_flight -= len(done)
+        return done, not_done
+
+    monkeypatch.setattr(ccd_index_mod, "ProcessPoolExecutor", _SpyPool)
+    monkeypatch.setattr(ccd_index_mod, "wait", _spy_wait)
+
+    out_path = tmp_path / "many.parquet"
+    stats = build_ccd_index(cif_path, out_path, workers=2)
+    assert stats["total"] == 10
+    assert submitted == 10
+    assert submitted_at_first_wait == 4
+    assert max_in_flight <= 4
+    assert set(load_ccd_index(out_path)) == {f"M{i}" for i in range(10)}
+
+
+def test_fingerprint_no_blake2b_mixing_when_rdkit_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_rdkit = types.ModuleType("rdkit")
+    fake_chem = types.ModuleType("rdkit.Chem")
+    fake_chem.MolFromSmiles = lambda _smiles: None  # type: ignore[attr-defined]
+    fake_rdkit.Chem = fake_chem  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "rdkit", fake_rdkit)
+    monkeypatch.setitem(sys.modules, "rdkit.Chem", fake_chem)
+    monkeypatch.setattr(ccd_index_mod, "_rdkit_mol_from_ccd_graph", lambda *_a, **_kw: None)
+
+    fp = compute_fingerprint_2048([6, 8], [0, 0], [(0, 1, 2)], smiles="INVALID")
+    assert fp == bytes(256)
+
+
+def test_rdkit_fingerprint_and_coords_when_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    rdkit_chem = pytest.importorskip("rdkit.Chem")
+
+    # Benzene with aromatic bond order = 4: graph-only RDKit Morgan matches SMILES RDKit Morgan.
+    benz_elem = [6] * 6
+    benz_chg = [0] * 6
+    benz_bonds = [(i, (i + 1) % 6, 4) for i in range(6)]
+    fp_graph = compute_fingerprint_2048(benz_elem, benz_chg, benz_bonds, smiles=None)
+    fp_smiles = compute_fingerprint_2048(benz_elem, benz_chg, benz_bonds, smiles="c1ccccc1")
+    assert len(fp_graph) == 256
+    assert fp_graph == fp_smiles
+    assert any(fp_graph)
+
+    # Graph-first ETKDGv3 coordinates preserve 1-to-1 atom order without SMILES.
+    coords_graph = _rdkit_coords_from_smiles(benz_elem, benz_chg, benz_bonds, smiles=None)
+    assert coords_graph is not None
+    assert coords_graph.shape == (6, 3)
+    assert np.isfinite(coords_graph).all()
+
+    # SMILES fallback preserves formal charges and falls back to bond-order-agnostic matching.
+    monkeypatch.setattr(ccd_index_mod, "_rdkit_mol_from_ccd_graph", lambda *_a, **_kw: None)
+    ace_elem = [6, 6, 8, 8]
+    ace_chg = [0, 0, 0, -1]
+    ace_bonds_delo = [(0, 1, 1), (1, 2, 4), (1, 3, 4)]
+    mol = rdkit_chem.RemoveHs(rdkit_chem.MolFromSmiles("CC(=O)[O-]"))
+    mapping = _match_smiles_to_ccd(mol, ace_elem, ace_chg, ace_bonds_delo)
+    assert mapping is not None
+    assert mol.GetAtomWithIdx(mapping[2]).GetFormalCharge() == 0
+    assert mol.GetAtomWithIdx(mapping[3]).GetFormalCharge() == -1
+    coords_fb = _rdkit_coords_from_smiles(ace_elem, ace_chg, ace_bonds_delo, smiles="CC(=O)[O-]")
+    assert coords_fb is not None
+    assert coords_fb.shape == (4, 3)
+    assert np.isfinite(coords_fb).all()
