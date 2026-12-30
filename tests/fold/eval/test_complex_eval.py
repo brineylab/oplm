@@ -684,14 +684,21 @@ def test_score_complex_skips_monoatomic_ions_respects_scored_ligand_chains_and_a
 
     conformers = ReferenceConformers.load()
     seq = "ACDE"
-    chain_coords: list[np.ndarray] = []
-    for chain_idx in range(2):
-        for res_idx, letter in enumerate(seq):
-            code = {"A": "ALA", "C": "CYS", "D": "ASP", "E": "GLU"}[letter]
-            tmpl = conformers[code]
-            shift = np.array([res_idx * 4.5, chain_idx * 20.0, 0.0], dtype=np.float32)
-            chain_coords.append(tmpl.positions.numpy().astype(np.float32) + shift)
-    prot_coords = np.concatenate(chain_coords, axis=0)
+    chain_a = np.concatenate(
+        [
+            conformers[{"A": "ALA", "C": "CYS", "D": "ASP", "E": "GLU"}[letter]]
+            .positions.numpy()
+            .astype(np.float32)
+            + np.array([res_idx * 4.5, 0.0, 0.0], dtype=np.float32)
+            for res_idx, letter in enumerate(seq)
+        ],
+        axis=0,
+    )
+    # True C2 homodimer: chain B is chain A rotated 180 deg around z through pivot (6.75, 10, 0).
+    c2 = np.diag([-1.0, -1.0, 1.0]).astype(np.float32)
+    pivot = np.array([6.75, 10.0, 0.0], dtype=np.float32)
+    chain_b = (chain_a - pivot) @ c2.T + pivot
+    prot_coords = np.concatenate([chain_a, chain_b], axis=0)
     comp = protein_complex_from_sequences(
         "homomer_zn",
         ["A", "B"],
@@ -700,17 +707,19 @@ def test_score_complex_skips_monoatomic_ions_respects_scored_ligand_chains_and_a
         np.ones(prot_coords.shape[0], dtype=np.bool_),
         conformers=conformers,
     )
-    # Two identical 4-atom target ligands L1 (near A) and L2 (near B), entity_id=1.
+    # Two identical 4-atom target ligands L1 (near A) and L2 (C2 copy near B), entity_id=1.
     lig_local = np.array(
         [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0]],
         dtype=np.float32,
     )
+    l1_coords = lig_local + np.array([18.0, 4.0, 0.0], dtype=np.float32)
+    l2_coords = (l1_coords - pivot) @ c2.T + pivot
     comp = _append_ligand_chain(
         comp,
         "L1",
         entity_id=1,
         sym_id=0,
-        coords=lig_local + np.array([5.0, 4.0, 0.0], dtype=np.float32),
+        coords=l1_coords,
         atom_names=("C1", "C2", "O1", "O2"),
         elements=(6, 6, 8, 8),
     )
@@ -719,7 +728,7 @@ def test_score_complex_skips_monoatomic_ions_respects_scored_ligand_chains_and_a
         "L2",
         entity_id=1,
         sym_id=1,
-        coords=lig_local + np.array([5.0, 24.0, 0.0], dtype=np.float32),
+        coords=l2_coords,
         atom_names=("C1", "C2", "O1", "O2"),
         elements=(6, 6, 8, 8),
     )
@@ -757,18 +766,38 @@ def test_score_complex_skips_monoatomic_ions_respects_scored_ligand_chains_and_a
     target = loaded[0]
     assert target.scored_ligand_chains == ("L1", "L2")
 
-    # Build prediction with A<->B and L1<->L2 swapped, G1 shifted by +10 Å in x.
-    pred = torch.from_numpy(comp.atom_coords.copy()).float()
+    # Build prediction with A<->B and L1<->L2 swapped, a non-trivial global 3D rigid transform
+    # applied to A/B/L1/L2/Z1 (keeping Z1 at 2.05 Å from the swapped receptor N), and G1 placed
+    # in a conflicting rotated/displaced pose far enough away to avoid clashes.
+    ref_t = torch.from_numpy(comp.atom_coords.copy()).float()
+    pred = ref_t.clone()
     idx_a = _chain_atom_indices(comp, "A")
     idx_b = _chain_atom_indices(comp, "B")
     idx_l1 = _chain_atom_indices(comp, "L1")
     idx_l2 = _chain_atom_indices(comp, "L2")
     idx_g1 = _chain_atom_indices(comp, "G1")
-    pred[idx_a] = torch.from_numpy(comp.atom_coords[idx_b]).float()
-    pred[idx_b] = torch.from_numpy(comp.atom_coords[idx_a]).float()
-    pred[idx_l1] = torch.from_numpy(comp.atom_coords[idx_l2]).float()
-    pred[idx_l2] = torch.from_numpy(comp.atom_coords[idx_l1]).float()
-    pred[idx_g1] = pred[idx_g1] + torch.tensor([10.0, 0.0, 0.0])
+    pred[idx_a] = ref_t[idx_b]
+    pred[idx_b] = ref_t[idx_a]
+    pred[idx_l1] = ref_t[idx_l2]
+    pred[idx_l2] = ref_t[idx_l1]
+    rot_main = random_rotations(
+        1,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        generator=torch.Generator().manual_seed(11),
+    )[0]
+    t_main = torch.tensor([15.0, -9.0, 6.5])
+    pred = pred @ rot_main.T + t_main
+    rot_g1 = random_rotations(
+        1,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        generator=torch.Generator().manual_seed(99),
+    )[0]
+    g1_center = ref_t[idx_g1].mean(dim=0)
+    pred[idx_g1] = (
+        (ref_t[idx_g1] - g1_center) @ rot_g1.T + g1_center + torch.tensor([20.0, 50.0, 0.0])
+    ) @ rot_main.T + t_main
 
     class _PredModel(torch.nn.Module):
         def __init__(self, coords_out: torch.Tensor) -> None:

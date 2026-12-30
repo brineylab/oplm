@@ -688,13 +688,21 @@ def score_complex_target(
 
         hom_ref = build_homomer_reference(comp, comp)
         if hom_ref is not None:
+            is_repeated = torch.zeros(comp.num_atoms, dtype=torch.bool)
+            for ch_ref in hom_ref.chains:
+                is_repeated[ch_ref.crop_atom_indices] = True
+            unique_non_polymer = (atom_mol == int(MolType.LIGAND)) & ~is_repeated
+            align_res = ref_resolved.clone()
+            align_res[unique_non_polymer] = False
             aligned_ref_coords, aligned_ref_res, _ = align_chain_permutations(
                 coords_all,
                 ref_coords.unsqueeze(0),
-                ref_resolved.unsqueeze(0),
+                align_res.unsqueeze(0),
                 torch.ones((1, comp.num_atoms), dtype=torch.float32),
                 [hom_ref],
             )
+            aligned_ref_res = aligned_ref_res.clone()
+            aligned_ref_res[:, unique_non_polymer] = ref_resolved[unique_non_polymer]
         else:
             aligned_ref_coords = ref_coords.unsqueeze(0).expand(coords_all.shape[0], -1, -1)
             aligned_ref_res = ref_resolved.unsqueeze(0).expand(coords_all.shape[0], -1)
