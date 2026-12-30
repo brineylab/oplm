@@ -16,6 +16,7 @@ import tools.fold_data.ccd_index as ccd_index_mod
 from tools.fold_data.ccd_index import (
     _match_smiles_to_ccd,
     _rdkit_coords_from_smiles,
+    _rdkit_mol_from_ccd_graph,
     build_ccd_index,
     compute_fingerprint_2048,
     find_heavy_atom_automorphisms,
@@ -181,13 +182,13 @@ _chem_comp_atom.model_Cartn_z
 _chem_comp_atom.pdbx_model_Cartn_x_ideal
 _chem_comp_atom.pdbx_model_Cartn_y_ideal
 _chem_comp_atom.pdbx_model_Cartn_z_ideal
-C1 C 0 N ? ? ? ? ? ?
-O1 O 0 N ? ? ? ? ? ?
+X1 X 0 N ? ? ? ? ? ?
+X2 X 0 N ? ? ? ? ? ?
 loop_
 _chem_comp_bond.atom_id_1
 _chem_comp_bond.atom_id_2
 _chem_comp_bond.value_order
-C1 O1 DOUB
+X1 X2 SING
 """
 
 
@@ -590,6 +591,7 @@ def test_fingerprint_no_blake2b_mixing_when_rdkit_available(
 
     monkeypatch.setitem(sys.modules, "rdkit", fake_rdkit)
     monkeypatch.setitem(sys.modules, "rdkit.Chem", fake_chem)
+    assert _rdkit_mol_from_ccd_graph([0, 6], [0, 0], [(0, 1, 1)]) is None
     monkeypatch.setattr(ccd_index_mod, "_rdkit_mol_from_ccd_graph", lambda *_a, **_kw: None)
 
     fp = compute_fingerprint_2048([6, 8], [0, 0], [(0, 1, 2)], smiles="INVALID")
@@ -614,6 +616,9 @@ def test_rdkit_fingerprint_and_coords_when_installed(monkeypatch: pytest.MonkeyP
     assert coords_graph is not None
     assert coords_graph.shape == (6, 3)
     assert np.isfinite(coords_graph).all()
+
+    # Unknown/dummy elements (atomic number 0) are rejected before RDKit embedding.
+    assert _rdkit_mol_from_ccd_graph([0, 6], [0, 0], [(0, 1, 1)]) is None
 
     # SMILES fallback preserves formal charges and falls back to bond-order-agnostic matching.
     monkeypatch.setattr(ccd_index_mod, "_rdkit_mol_from_ccd_graph", lambda *_a, **_kw: None)

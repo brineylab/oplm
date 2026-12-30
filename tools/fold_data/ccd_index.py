@@ -316,22 +316,25 @@ def _rdkit_mol_from_ccd_graph(
     from rdkit import Chem
 
     n_atoms = len(elements)
-    if n_atoms == 0:
+    if n_atoms == 0 or any(int(z) <= 0 for z in elements):
         return None
-    rw = Chem.RWMol()
-    for z, chg in zip(elements, charges, strict=True):
-        atom = Chem.Atom(int(z))
-        atom.SetFormalCharge(int(chg))
-        rw.AddAtom(atom)
     bond_types = {
         1: Chem.BondType.SINGLE,
         2: Chem.BondType.DOUBLE,
         3: Chem.BondType.TRIPLE,
         4: Chem.BondType.AROMATIC,
     }
-    for src, dst, order in bonds:
-        rw.AddBond(int(src), int(dst), bond_types.get(int(order), Chem.BondType.SINGLE))
-    mol = rw.GetMol()
+    try:
+        rw = Chem.RWMol()
+        for z, chg in zip(elements, charges, strict=True):
+            atom = Chem.Atom(int(z))
+            atom.SetFormalCharge(int(chg))
+            rw.AddAtom(atom)
+        for src, dst, order in bonds:
+            rw.AddBond(int(src), int(dst), bond_types.get(int(order), Chem.BondType.SINGLE))
+        mol = rw.GetMol()
+    except (RuntimeError, ValueError):
+        return None
     try:
         Chem.SanitizeMol(mol)
     except (RuntimeError, ValueError):
