@@ -1106,28 +1106,47 @@ def _lookup_conn_components(
     by_comp: Mapping[tuple[str, str], list[_Component]],
 ) -> list[_Component]:
     if label_seq is not None:
-        hits = by_label.get((asym, label_seq))
-        if hits:
-            return hits
+        return by_label.get((asym, label_seq), [])
     if auth_seq is not None:
-        hits = by_auth.get((asym, auth_seq, ins_code))
-        if hits:
-            return hits
+        return by_auth.get((asym, auth_seq, ins_code), [])
     if comp_id:
         return by_comp.get((asym, comp_id), [])
     return []
 
 
-def _comp_atom_obs(comp: _Component, atom_name: str) -> _ResolvedAtom | None:
+def _comp_has_atom(comp: _Component, atom_name: str) -> bool:
     if comp.is_atom_tokenized:
         assert comp.ccd_entry is not None
-        if atom_name not in {n.upper() for n in comp.ccd_entry.atom_names}:
-            return None
-        return comp.obs_atoms.get(atom_name)
+        return any(n.upper() == atom_name for n in comp.ccd_entry.atom_names)
     assert comp.template is not None
-    if atom_name not in {n.upper() for n in comp.template.atoms}:
+    return any(n.upper() == atom_name for n in comp.template.atoms)
+
+
+def _comp_atom_obs(comp: _Component, atom_name: str) -> _ResolvedAtom | None:
+    if not _comp_has_atom(comp, atom_name):
         return None
     return comp.obs_atoms.get(atom_name)
+
+
+def _is_standard_backbone_link(
+    comp_a: _Component,
+    atom_a: str,
+    comp_b: _Component,
+    atom_b: str,
+) -> bool:
+    if (
+        comp_a.chain_id != comp_b.chain_id
+        or comp_a.is_atom_tokenized
+        or comp_b.is_atom_tokenized
+        or abs(comp_a.res_index - comp_b.res_index) != 1
+    ):
+        return False
+    pair = {atom_a, atom_b}
+    if comp_a.mol_type == MolType.PROTEIN:
+        return pair == {"C", "N"}
+    if comp_a.mol_type in {MolType.RNA, MolType.DNA}:
+        return pair == {"O3'", "P"}
+    return False
 
 
 def _resolve_struct_conns(
@@ -1168,19 +1187,31 @@ def _resolve_struct_conns(
             for comp_b in cands_b:
                 if comp_a is comp_b and conn.p1_atom == conn.p2_atom:
                     continue
-                if same_sym and same_gen_exists and comp_a.copy_key != comp_b.copy_key:
+                intra_copy = same_sym and same_gen_exists and comp_a.copy_key == comp_b.copy_key
+                if same_sym and same_gen_exists and not intra_copy:
                     continue
-                atom_a = _comp_atom_obs(comp_a, conn.p1_atom)
-                atom_b = _comp_atom_obs(comp_b, conn.p2_atom)
-                if (
+                if conn.conn_type in {"covale", "modres"} and _is_standard_backbone_link(
+                    comp_a, conn.p1_atom, comp_b, conn.p2_atom
+                ):
+                    continue
+                if not _comp_has_atom(comp_a, conn.p1_atom) or not _comp_has_atom(
+                    comp_b, conn.p2_atom
+                ):
+                    continue
+                atom_a = comp_a.obs_atoms.get(conn.p1_atom)
+                atom_b = comp_b.obs_atoms.get(conn.p2_atom)
+                both_resolved = (
                     atom_a is not None
                     and atom_b is not None
                     and atom_a.resolved
                     and atom_b.resolved
-                ):
-                    dist = math.dist(atom_a.coords, atom_b.coords)
-                    if dist >= _BOND_DIST_CUTOFF:
+                )
+                if both_resolved:
+                    assert atom_a is not None and atom_b is not None
+                    if math.dist(atom_a.coords, atom_b.coords) >= _BOND_DIST_CUTOFF:
                         continue
+                elif not intra_copy:
+                    continue
                 left = (comp_a.chain_id, comp_a.res_index, conn.p1_atom)
                 right = (comp_b.chain_id, comp_b.res_index, conn.p2_atom)
                 key = (
@@ -1323,16 +1354,24 @@ def _cap_giant_assembly(
 
     chain_by_id = {ch.chain_id: i for i, ch in enumerate(chains)}
     cov_ligand_adj: dict[int, set[int]] = {i: set() for i in range(len(chains))}
+    ligand_host_polys: dict[int, set[int]] = {i: set() for i in range(len(chains))}
     for conn_type, comp_a, _, comp_b, _ in links:
         if conn_type not in {"covale", "modres"}:
             continue
         ia, ib = chain_by_id[comp_a.chain_id], chain_by_id[comp_b.chain_id]
         if ia == ib:
             continue
-        if chains[ib].mol_type == MolType.LIGAND:
+        a_lig = chains[ia].mol_type == MolType.LIGAND
+        b_lig = chains[ib].mol_type == MolType.LIGAND
+        if a_lig and b_lig:
             cov_ligand_adj[ia].add(ib)
-        if chains[ia].mol_type == MolType.LIGAND and chains[ib].mol_type != MolType.LIGAND:
             cov_ligand_adj[ib].add(ia)
+        elif not a_lig and b_lig:
+            cov_ligand_adj[ia].add(ib)
+            ligand_host_polys[ib].add(ia)
+        elif a_lig and not b_lig:
+            cov_ligand_adj[ib].add(ia)
+            ligand_host_polys[ia].add(ib)
 
     def ligand_bundle(idx: int) -> set[int]:
         bundle = {idx}
@@ -1374,12 +1413,23 @@ def _cap_giant_assembly(
             selected = set(bundle)
             used_tokens = b_toks
             break
-        if max_chains >= 1 and chains[seed].num_tokens <= max_tokens:
-            selected = {seed}
-            used_tokens = chains[seed].num_tokens
-            break
+    if not selected:
+        for seed in seed_order:
+            if max_chains >= 1 and chains[seed].num_tokens <= max_tokens:
+                selected = {seed}
+                used_tokens = chains[seed].num_tokens
+                break
     if not selected:
         return []
+
+    def candidate_bundle(idx: int) -> set[int]:
+        bundle = ligand_bundle(idx)
+        if chains[idx].mol_type != MolType.LIGAND:
+            return bundle
+        hosts = [h for lig in bundle for h in ligand_host_polys[lig] if h not in selected]
+        for host in hosts:
+            bundle.update(ligand_bundle(host))
+        return bundle
 
     while len(selected) < max_chains:
         candidates: list[tuple[float, int, str, int]] = []
@@ -1396,7 +1446,7 @@ def _cap_giant_assembly(
         candidates.sort()
         added = False
         for _, _, _, cand in candidates:
-            new_members = ligand_bundle(cand) - selected
+            new_members = candidate_bundle(cand) - selected
             add_toks = sum(chains[i].num_tokens for i in new_members)
             if (
                 len(selected) + len(new_members) <= max_chains
@@ -1557,6 +1607,33 @@ def _protein_long_range_contacts(ch: _ChainBuild) -> int:
     return count
 
 
+def _is_saccharide_chain(ch: _ChainBuild) -> bool:
+    return ch.mol_type == MolType.LIGAND and (
+        ch.entity_type == "branched" or any(comp.is_saccharide for comp in ch.components)
+    )
+
+
+def _matches_antigen_type(ch: _ChainBuild, antigen_type: str | None) -> bool:
+    if _is_coord_metal_chain(ch):
+        return False
+    if not antigen_type:
+        return True
+    at = antigen_type.lower()
+    has_prot = "protein" in at or "peptide" in at
+    has_nuc = "nucleic" in at or "dna" in at or "rna" in at
+    has_carb = "carbohydrate" in at or "glycan" in at
+    has_hapten = "hapten" in at
+    if not (has_prot or has_nuc or has_carb or has_hapten):
+        return True
+    if has_prot and ch.mol_type == MolType.PROTEIN:
+        return True
+    if has_nuc and ch.mol_type in {MolType.DNA, MolType.RNA}:
+        return True
+    if has_carb and _is_saccharide_chain(ch):
+        return True
+    return has_hapten and ch.mol_type == MolType.LIGAND
+
+
 def _pair_sabdab_records(
     chains: Sequence[_ChainBuild],
     sabdab_records: Sequence[SabdabRecord],
@@ -1582,12 +1659,20 @@ def _pair_sabdab_records(
             if ch.orig_author_chain_id == rec.h_chain and ch.mol_type == MolType.PROTEIN
         ]
         l_chains = (
-            [ch for ch in chains if ch.orig_author_chain_id == rec.l_chain]
+            [
+                ch
+                for ch in chains
+                if ch.orig_author_chain_id == rec.l_chain and ch.mol_type == MolType.PROTEIN
+            ]
             if rec.l_chain is not None
             else []
         )
         ag_set = set(rec.antigen_chains)
-        ag_chains = [ch for ch in chains if ch.orig_author_chain_id in ag_set]
+        ag_chains = [
+            ch
+            for ch in chains
+            if ch.orig_author_chain_id in ag_set and _matches_antigen_type(ch, rec.antigen_type)
+        ]
 
         for h_ch in h_chains:
             best_l: str = ""
@@ -1855,12 +1940,7 @@ def parse_mmcif_entry(
                         sym_offsets.extend((sym_cursor, n_atoms, int(perms_arr.shape[0])))
                         sym_cursor += int(flat.size)
 
-                if comp.mol_type == MolType.LIGAND:
-                    ligand_chain_ids.append(ch.chain_id)
-                    ligand_ccds.append(comp.comp_id)
-                    ligand_heavy_atoms.append(n_atoms)
-                    ligand_is_saccharide.append(comp.is_saccharide)
-                elif comp.mol_type == MolType.PROTEIN:
+                if comp.mol_type == MolType.PROTEIN:
                     ch_bb_tot += 1
                     if all(
                         (idx := comp.atom_name_to_local.get(an)) is not None
@@ -1868,7 +1948,7 @@ def parse_mmcif_entry(
                         for an in ("N", "CA", "C")
                     ):
                         ch_bb_res += 1
-                else:
+                elif comp.mol_type != MolType.LIGAND:
                     ch_bb_tot += 1
                     if all(
                         (idx := comp.atom_name_to_local.get(an)) is not None
@@ -1933,6 +2013,11 @@ def parse_mmcif_entry(
         chain_total_atoms.append(ch_tot_atoms)
         chain_bb_resolved.append(ch_bb_res)
         chain_bb_total.append(ch_bb_tot)
+        if ch.mol_type == MolType.LIGAND:
+            ligand_chain_ids.append(ch.chain_id)
+            ligand_ccds.append("-".join(comp.comp_id for comp in ch.components))
+            ligand_heavy_atoms.append(ch_tot_atoms)
+            ligand_is_saccharide.append(_is_saccharide_chain(ch))
 
     # Refresh chain resolved coords from finalized arrays for contact/SAbDab calculations.
     for ch in chains:

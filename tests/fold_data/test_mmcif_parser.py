@@ -1707,3 +1707,814 @@ hyd1 hydrog A GLY 1 O A 1 ? 1_555 A GLY 25 N A 25 ? 1_555
     assert res.meta.chain_long_range_contacts == (1,)
     assert res.complex.token_bonds_src.size == 0
     assert res.complex.atom_bonds_src.size == 0
+
+
+def test_unresolved_cross_symmetry_struct_conn_not_broadcast(tmp_path: Path) -> None:
+    conformers = ReferenceConformers.load()
+    ccd_lookup = _mini_ccd_lookup()
+    ben = ccd_lookup["BEN"]
+
+    lines: list[str] = []
+    serial = 1
+    # Protein chain A with unresolved CYS(4) SG (occ=0.0)
+    for ri, comp in enumerate(("ALA", "GLY", "ASN", "CYS"), start=1):
+        tmpl = conformers[comp]
+        for ai, (aname, elem) in enumerate(zip(tmpl.atoms, tmpl.elements, strict=True)):
+            sym = "C" if elem == 6 else "N" if elem == 7 else "O" if elem == 8 else "S"
+            occ = 0.0 if (comp == "CYS" and aname == "SG") else 1.0
+            lines.append(
+                _atom_site_line(
+                    serial,
+                    symbol=sym,
+                    atom_id=aname,
+                    comp_id=comp,
+                    label_asym_id="A",
+                    entity_id=1,
+                    label_seq_id=ri,
+                    xyz=(ri * 3.8, ai * 0.6, 0.0),
+                    occ=occ,
+                    auth_seq_id=ri,
+                )
+            )
+            serial += 1
+
+    # BEN chain L in a separate assembly generator; C1 unresolved (occ=0.0)
+    for i, aname in enumerate(ben.atom_names):
+        angle = i * np.pi / 3.0
+        lines.append(
+            _atom_site_line(
+                serial,
+                group="HETATM",
+                symbol="C",
+                atom_id=aname,
+                comp_id="BEN",
+                label_asym_id="L",
+                entity_id=2,
+                xyz=(float(20.0 + 1.4 * np.cos(angle)), float(1.4 * np.sin(angle)), 0.0),
+                occ=0.0 if aname == "C1" else 1.0,
+                auth_seq_id=101,
+            )
+        )
+        serial += 1
+
+    cif = f"""\
+data_6XSM
+_entry.id 6XSM
+_exptl.method 'X-RAY DIFFRACTION'
+_refine.ls_d_res_high 2.0
+_pdbx_audit_revision_history.ordinal 1
+_pdbx_audit_revision_history.revision_date 2023-02-01
+loop_
+_entity.id
+_entity.type
+1 polymer
+2 non-polymer
+loop_
+_entity_poly.entity_id
+_entity_poly.type
+1 'polypeptide(L)'
+loop_
+_entity_poly_seq.entity_id
+_entity_poly_seq.num
+_entity_poly_seq.mon_id
+1 1 ALA
+1 2 GLY
+1 3 ASN
+1 4 CYS
+loop_
+_struct_asym.id
+_struct_asym.entity_id
+A 1
+L 2
+loop_
+_pdbx_struct_assembly.id
+_pdbx_struct_assembly.details
+_pdbx_struct_assembly.method_details
+_pdbx_struct_assembly.oligomeric_details
+_pdbx_struct_assembly.oligomeric_count
+1 author_defined_assembly ? dimeric 4
+loop_
+_pdbx_struct_assembly_gen.assembly_id
+_pdbx_struct_assembly_gen.oper_expression
+_pdbx_struct_assembly_gen.asym_id_list
+1 (1,2) A
+1 (1,2) L
+loop_
+_pdbx_struct_oper_list.id
+_pdbx_struct_oper_list.type
+_pdbx_struct_oper_list.name
+_pdbx_struct_oper_list.matrix[1][1]
+_pdbx_struct_oper_list.matrix[1][2]
+_pdbx_struct_oper_list.matrix[1][3]
+_pdbx_struct_oper_list.vector[1]
+_pdbx_struct_oper_list.matrix[2][1]
+_pdbx_struct_oper_list.matrix[2][2]
+_pdbx_struct_oper_list.matrix[2][3]
+_pdbx_struct_oper_list.vector[2]
+_pdbx_struct_oper_list.matrix[3][1]
+_pdbx_struct_oper_list.matrix[3][2]
+_pdbx_struct_oper_list.matrix[3][3]
+_pdbx_struct_oper_list.vector[3]
+1 'identity operation' 1_555 1 0 0 0 0 1 0 0 0 0 1 0
+2 ncs 2_555 1 0 0 50 0 1 0 0 0 0 1 0
+loop_
+_struct_conn.id
+_struct_conn.conn_type_id
+_struct_conn.ptnr1_label_asym_id
+_struct_conn.ptnr1_label_comp_id
+_struct_conn.ptnr1_label_seq_id
+_struct_conn.ptnr1_label_atom_id
+_struct_conn.ptnr1_auth_asym_id
+_struct_conn.ptnr1_auth_seq_id
+_struct_conn.ptnr1_pdbx_PDB_ins_code
+_struct_conn.ptnr1_symmetry
+_struct_conn.ptnr2_label_asym_id
+_struct_conn.ptnr2_label_comp_id
+_struct_conn.ptnr2_label_seq_id
+_struct_conn.ptnr2_label_atom_id
+_struct_conn.ptnr2_auth_asym_id
+_struct_conn.ptnr2_auth_seq_id
+_struct_conn.ptnr2_pdbx_PDB_ins_code
+_struct_conn.ptnr2_symmetry
+dis1 disulf A CYS 4 SG A 4 ? 1_555 A CYS 4 SG A 4 ? 2_555
+cov1 covale A ASN 3 ND2 A 3 ? 1_555 L BEN . C1 L 101 ? 1_555
+{_ATOM_SITE_HEADER}
+{chr(10).join(lines)}
+"""
+    res = parse_mmcif_entry(
+        _write_cif(tmp_path / "6xsm.cif", cif), ccd_lookup, conformers=conformers
+    )
+    assert isinstance(res, ParsedAssembly)
+    _assert_roundtrip(res)
+    c = res.complex
+    chain_idx = {ch.chain_id: i for i, ch in enumerate(c.chains)}
+    atom_bonds = _bond_set(c.atom_bonds_src, c.atom_bonds_dst)
+    tok_bonds = _bond_set(c.token_bonds_src, c.token_bonds_dst)
+
+    # Zero cross-chain bonds fabricated despite unresolved endpoints across symmetry/generators
+    atom_to_chain = np.repeat(c.token_asym_id, c.token_atom_count)
+    assert all(atom_to_chain[u] == atom_to_chain[v] for u, v in atom_bonds)
+    assert all(c.token_asym_id[u] == c.token_asym_id[v] for u, v in tok_bonds)
+
+    # Both BEN copies retain all 12 automorphisms (neither pinned by a bogus link)
+    sym_mats = _decode_sym_groups(res)
+    for cid in ("L", "L_2"):
+        l_set = {int(c.token_atom_start[t]) for t in c.chain_tokens(chain_idx[cid])}
+        matches = [m for m in sym_mats if set(m[0].tolist()) == l_set]
+        assert len(matches) == 1
+        assert matches[0].shape == (12, 6)
+
+
+def test_standard_backbone_covale_excluded_and_invalid_conn_rejected(tmp_path: Path) -> None:
+    conformers = ReferenceConformers.load()
+    ccd_lookup = _mini_ccd_lookup()
+
+    lines: list[str] = []
+    serial = 1
+    # Protein chain A: ALA(1), CYS(2), CYS(3), ALA(4)
+    for ri, comp in enumerate(("ALA", "CYS", "CYS", "ALA"), start=1):
+        tmpl = conformers[comp]
+        for ai, (aname, elem) in enumerate(zip(tmpl.atoms, tmpl.elements, strict=True)):
+            sym = "C" if elem == 6 else "N" if elem == 7 else "O" if elem == 8 else "S"
+            if comp == "ALA" and aname == "C" and ri == 1:
+                xyz = (1.0, 0.0, 0.0)
+            elif comp == "CYS" and aname == "N" and ri == 2:
+                xyz = (2.33, 0.0, 0.0)
+            elif comp == "CYS" and aname == "SG" and ri == 2:
+                xyz = (5.0, 2.0, 0.0)
+            elif comp == "CYS" and aname == "SG" and ri == 3:
+                xyz = (5.0, 4.0, 0.0)
+            else:
+                xyz = (ri * 4.0 + ai * 0.2, 0.0, 0.0)
+            lines.append(
+                _atom_site_line(
+                    serial,
+                    symbol=sym,
+                    atom_id=aname,
+                    comp_id=comp,
+                    label_asym_id="A",
+                    entity_id=1,
+                    label_seq_id=ri,
+                    xyz=xyz,
+                    auth_seq_id=ri,
+                )
+            )
+            serial += 1
+
+    # RNA chain R: A(1), G(2), C(3), U(4) with O3'(1) close to P(2)
+    for ri, code in enumerate(("A", "G", "C", "U"), start=1):
+        tmpl = conformers[code]
+        for ai, (aname, elem) in enumerate(zip(tmpl.atoms, tmpl.elements, strict=True)):
+            sym = "C" if elem == 6 else "N" if elem == 7 else "O" if elem == 8 else "P"
+            if ri == 1 and aname == "O3'":
+                xyz = (1.0, 20.0, 0.0)
+            elif ri == 2 and aname == "P":
+                xyz = (2.6, 20.0, 0.0)
+            else:
+                xyz = (ri * 4.0 + ai * 0.1, 20.0, 0.0)
+            lines.append(
+                _atom_site_line(
+                    serial,
+                    symbol=sym,
+                    atom_id=aname,
+                    comp_id=code,
+                    label_asym_id="R",
+                    entity_id=2,
+                    label_seq_id=ri,
+                    xyz=xyz,
+                    auth_seq_id=ri,
+                )
+            )
+            serial += 1
+
+    cif = f"""\
+data_7BKB
+_entry.id 7BKB
+_exptl.method 'X-RAY DIFFRACTION'
+_refine.ls_d_res_high 2.0
+_pdbx_audit_revision_history.ordinal 1
+_pdbx_audit_revision_history.revision_date 2023-03-01
+loop_
+_entity.id
+_entity.type
+1 polymer
+2 polymer
+loop_
+_entity_poly.entity_id
+_entity_poly.type
+1 'polypeptide(L)'
+2 polyribonucleotide
+loop_
+_entity_poly_seq.entity_id
+_entity_poly_seq.num
+_entity_poly_seq.mon_id
+1 1 ALA
+1 2 CYS
+1 3 CYS
+1 4 ALA
+2 1 A
+2 2 G
+2 3 C
+2 4 U
+loop_
+_struct_asym.id
+_struct_asym.entity_id
+A 1
+R 2
+loop_
+_struct_conn.id
+_struct_conn.conn_type_id
+_struct_conn.ptnr1_label_asym_id
+_struct_conn.ptnr1_label_comp_id
+_struct_conn.ptnr1_label_seq_id
+_struct_conn.ptnr1_label_atom_id
+_struct_conn.ptnr1_auth_asym_id
+_struct_conn.ptnr1_auth_seq_id
+_struct_conn.ptnr1_pdbx_PDB_ins_code
+_struct_conn.ptnr1_symmetry
+_struct_conn.ptnr2_label_asym_id
+_struct_conn.ptnr2_label_comp_id
+_struct_conn.ptnr2_label_seq_id
+_struct_conn.ptnr2_label_atom_id
+_struct_conn.ptnr2_auth_asym_id
+_struct_conn.ptnr2_auth_seq_id
+_struct_conn.ptnr2_pdbx_PDB_ins_code
+_struct_conn.ptnr2_symmetry
+bb1 covale A ALA 1 C A 1 ? 1_555 A CYS 2 N A 2 ? 1_555
+bb2 covale R A 1 O3' R 1 ? 1_555 R G 2 P R 2 ? 1_555
+sc1 covale A CYS 2 SG A 2 ? 1_555 A CYS 3 SG A 3 ? 1_555
+bad1 covale A ALA 1 BOGUS A 1 ? 1_555 A CYS 2 CA A 2 ? 1_555
+miss1 covale A ALA 99 CB A 99 ? 1_555 A CYS 2 CB A 2 ? 1_555
+{_ATOM_SITE_HEADER}
+{chr(10).join(lines)}
+"""
+    res = parse_mmcif_entry(
+        _write_cif(tmp_path / "7bkb.cif", cif), ccd_lookup, conformers=conformers
+    )
+    assert isinstance(res, ParsedAssembly)
+    _assert_roundtrip(res)
+    c = res.complex
+    a_toks = c.chain_tokens(0)
+    cys2_tok, cys3_tok = int(a_toks[1]), int(a_toks[2])
+    cys2_sg = int(c.token_atom_start[cys2_tok]) + conformers["CYS"].atoms.index("SG")
+    cys3_sg = int(c.token_atom_start[cys3_tok]) + conformers["CYS"].atoms.index("SG")
+    # Only the adjacent sidechain link survives; bb1, bb2, bad1, and miss1 are all dropped.
+    assert _bond_set(c.token_bonds_src, c.token_bonds_dst) == {(cys2_tok, cys3_tok)}
+    assert _bond_set(c.atom_bonds_src, c.atom_bonds_dst) == {(cys2_sg, cys3_sg)}
+
+
+def test_sabdab_excludes_colocated_hetatms_and_metals(tmp_path: Path) -> None:
+    conformers = ReferenceConformers.load()
+    ccd_lookup = _mini_ccd_lookup()
+    nag = ccd_lookup["NAG"]
+
+    lines: list[str] = []
+    serial = 1
+    for label_asym, auth_asym, eid, origin in (
+        ("H", "H", 1, (0.0, 0.0, 0.0)),
+        ("L", "L", 1, (0.0, 3.0, 0.0)),
+        ("A", "A", 1, (0.0, 0.0, 3.0)),
+    ):
+        ox, oy, oz = origin
+        for ri in range(1, 5):
+            tmpl = conformers["GLY"]
+            for ai, (aname, elem) in enumerate(zip(tmpl.atoms, tmpl.elements, strict=True)):
+                sym = "C" if elem == 6 else "N" if elem == 7 else "O"
+                lines.append(
+                    _atom_site_line(
+                        serial,
+                        symbol=sym,
+                        atom_id=aname,
+                        comp_id="GLY",
+                        label_asym_id=label_asym,
+                        entity_id=eid,
+                        label_seq_id=ri,
+                        xyz=(ox + ri * 0.5, oy + ai * 0.3, oz),
+                        auth_seq_id=ri,
+                        auth_asym_id=auth_asym,
+                    )
+                )
+                serial += 1
+
+    # Coordinated ZN sharing auth_asym_id="L" (2.1 A from H, not colliding < 1.7 A)
+    lines.append(
+        _atom_site_line(
+            serial,
+            group="HETATM",
+            symbol="ZN",
+            atom_id="ZN",
+            comp_id="ZN",
+            label_asym_id="ZL",
+            entity_id=2,
+            xyz=(0.5, -2.1, 0.0),
+            auth_seq_id=101,
+            auth_asym_id="L",
+        )
+    )
+    serial += 1
+
+    # Saccharide NAG sharing auth_asym_id="A" (contacting H within < 5 A)
+    for i, (aname, elem) in enumerate(zip(nag.atom_names, nag.atom_elements, strict=True)):
+        lines.append(
+            _atom_site_line(
+                serial,
+                group="HETATM",
+                symbol="C" if elem == 6 else "O",
+                atom_id=aname,
+                comp_id="NAG",
+                label_asym_id="GA",
+                entity_id=3,
+                xyz=(2.0 + i * 0.5, 0.0, -3.2),
+                auth_seq_id=201,
+                auth_asym_id="A",
+            )
+        )
+        serial += 1
+
+    cif = f"""\
+data_8SAB
+_entry.id 8SAB
+_exptl.method 'X-RAY DIFFRACTION'
+_refine.ls_d_res_high 2.0
+_pdbx_audit_revision_history.ordinal 1
+_pdbx_audit_revision_history.revision_date 2023-04-01
+loop_
+_entity.id
+_entity.type
+1 polymer
+2 non-polymer
+3 branched
+loop_
+_entity_poly.entity_id
+_entity_poly.type
+1 'polypeptide(L)'
+loop_
+_entity_poly_seq.entity_id
+_entity_poly_seq.num
+_entity_poly_seq.mon_id
+1 1 GLY
+1 2 GLY
+1 3 GLY
+1 4 GLY
+loop_
+_struct_asym.id
+_struct_asym.entity_id
+H 1
+L 1
+A 1
+ZL 2
+GA 3
+{_ATOM_SITE_HEADER}
+{chr(10).join(lines)}
+"""
+    path = _write_cif(tmp_path / "8sab.cif", cif)
+    prot_idx = {
+        "8sab": [
+            SabdabRecord(
+                pdb_id="8sab",
+                h_chain="H",
+                l_chain="L",
+                antigen_chains=("A",),
+                antigen_type="protein",
+            )
+        ]
+    }
+    res_prot = parse_mmcif_entry(path, ccd_lookup, conformers=conformers, sabdab_index=prot_idx)
+    assert isinstance(res_prot, ParsedAssembly)
+    assert res_prot.meta.sabdab_ab_pairs == [("H", "L", ("A",))]
+
+    carb_idx = {
+        "8sab": [
+            SabdabRecord(
+                pdb_id="8sab",
+                h_chain="H",
+                l_chain="L",
+                antigen_chains=("A",),
+                antigen_type="carbohydrate",
+            )
+        ]
+    }
+    res_carb = parse_mmcif_entry(path, ccd_lookup, conformers=conformers, sabdab_index=carb_idx)
+    assert isinstance(res_carb, ParsedAssembly)
+    assert res_carb.meta.sabdab_ab_pairs == [("H", "L", ("GA",))]
+
+
+def test_giant_cap_reversed_glycan_links_and_seed_bundle_fallback(tmp_path: Path) -> None:
+    conformers = ReferenceConformers.load()
+    ccd_lookup = _mini_ccd_lookup()
+    nag = ccd_lookup["NAG"]
+
+    lines: list[str] = []
+    serial = 1
+
+    # Polymer P0 (most raw contacts, but 4 linked ligands -> 5-chain bundle > max_chains=4)
+    # Polymer P1 (2-sugar chain G1-G2 via REVERSED _struct_conn G2->G1 -> 3-chain bundle fits!)
+    for cid, x0 in (("P0", 0.0), ("P1", 30.0)):
+        for ri in range(1, 5):
+            comp = "ASN" if ri == 1 else "GLY"
+            atoms = [
+                ("N", "N", (x0, ri * 3.8, 0.0)),
+                ("CA", "C", (x0 + 0.5, ri * 3.8 + 0.5, 0.0)),
+                ("C", "C", (x0 + 1.0, ri * 3.8 + 1.0, 0.0)),
+                ("O", "O", (x0 + 1.0, ri * 3.8 + 2.0, 0.0)),
+            ]
+            if ri == 1:
+                atoms.append(("ND2", "N", (x0, 3.8, 3.0)))
+            for name, sym, xyz in atoms:
+                lines.append(
+                    _atom_site_line(
+                        serial,
+                        symbol=sym,
+                        atom_id=name,
+                        comp_id=comp,
+                        label_asym_id=cid,
+                        entity_id=1,
+                        label_seq_id=ri,
+                        xyz=xyz,
+                        auth_seq_id=ri,
+                    )
+                )
+                serial += 1
+
+    def add_nag(label_asym: str, auth_seq: int, origin: tuple[float, float, float]) -> None:
+        nonlocal serial
+        ox, oy, oz = origin
+        for i, (aname, elem) in enumerate(zip(nag.atom_names, nag.atom_elements, strict=True)):
+            if aname == "O1":
+                continue
+            lines.append(
+                _atom_site_line(
+                    serial,
+                    group="HETATM",
+                    symbol="C" if elem == 6 else "O",
+                    atom_id=aname,
+                    comp_id="NAG",
+                    label_asym_id=label_asym,
+                    entity_id=2,
+                    xyz=(ox + i * 0.4, oy + (i % 2) * 0.5, oz + i * 0.5),
+                    auth_seq_id=auth_seq,
+                )
+            )
+            serial += 1
+
+    # 4 ligands linked to P0 (far apart along x/z to avoid clashes)
+    for k in range(4):
+        add_nag(f"L{k}", 10 + k, (0.0 + k * 2.5, 3.8 + k * 0.2, 4.45 + k * 2.5))
+    # 2 ligands linked to P1: G1 at 1.45 A from P1:1:ND2, G2 linked to G1 via reversed row G2->G1
+    add_nag("G1", 50, (30.0, 3.8, 4.45))
+    add_nag("G2", 51, (32.0, 4.3, 6.95))
+
+    cif = f"""\
+data_9REV
+_entry.id 9REV
+_exptl.method 'X-RAY DIFFRACTION'
+_refine.ls_d_res_high 2.2
+_pdbx_audit_revision_history.ordinal 1
+_pdbx_audit_revision_history.revision_date 2023-07-01
+loop_
+_entity.id
+_entity.type
+1 polymer
+2 branched
+loop_
+_entity_poly.entity_id
+_entity_poly.type
+1 'polypeptide(L)'
+loop_
+_entity_poly_seq.entity_id
+_entity_poly_seq.num
+_entity_poly_seq.mon_id
+1 1 ASN
+1 2 GLY
+1 3 GLY
+1 4 GLY
+loop_
+_struct_asym.id
+_struct_asym.entity_id
+P0 1
+P1 1
+L0 2
+L1 2
+L2 2
+L3 2
+G1 2
+G2 2
+loop_
+_struct_conn.id
+_struct_conn.conn_type_id
+_struct_conn.ptnr1_label_asym_id
+_struct_conn.ptnr1_label_comp_id
+_struct_conn.ptnr1_label_seq_id
+_struct_conn.ptnr1_label_atom_id
+_struct_conn.ptnr1_auth_asym_id
+_struct_conn.ptnr1_auth_seq_id
+_struct_conn.ptnr1_pdbx_PDB_ins_code
+_struct_conn.ptnr1_symmetry
+_struct_conn.ptnr2_label_asym_id
+_struct_conn.ptnr2_label_comp_id
+_struct_conn.ptnr2_label_seq_id
+_struct_conn.ptnr2_label_atom_id
+_struct_conn.ptnr2_auth_asym_id
+_struct_conn.ptnr2_auth_seq_id
+_struct_conn.ptnr2_pdbx_PDB_ins_code
+_struct_conn.ptnr2_symmetry
+c0 covale P0 ASN 1 ND2 P0 1 ? 1_555 L0 NAG . C1 L0 10 ? 1_555
+c1 covale L0 NAG . C4 L0 10 ? 1_555 L1 NAG . C1 L1 11 ? 1_555
+c2 covale L1 NAG . C4 L1 11 ? 1_555 L2 NAG . C1 L2 12 ? 1_555
+c3 covale L2 NAG . C4 L2 12 ? 1_555 L3 NAG . C1 L3 13 ? 1_555
+g0 covale P1 ASN 1 ND2 P1 1 ? 1_555 G1 NAG . C1 G1 50 ? 1_555
+g1 covale G2 NAG . C1 G2 51 ? 1_555 G1 NAG . C4 G1 50 ? 1_555
+{_ATOM_SITE_HEADER}
+{chr(10).join(lines)}
+"""
+    res = parse_mmcif_entry(
+        _write_cif(tmp_path / "9rev.cif", cif),
+        ccd_lookup,
+        conformers=conformers,
+        max_chains=4,
+        max_tokens=200,
+    )
+    assert isinstance(res, ParsedAssembly)
+    _assert_roundtrip(res)
+    kept = {ch.chain_id for ch in res.complex.chains}
+    # P0's 5-chain bundle exceeds max_chains=4, so parser selects P1's 3-chain bundle (including
+    # distal G2 even though g1 lists G2 as ptnr1 and G1 as ptnr2).
+    assert kept == {"P1", "G1", "G2"}
+
+
+def test_branched_glycan_aggregated_single_ligand_entry(tmp_path: Path) -> None:
+    conformers = ReferenceConformers.load()
+    ccd_lookup = _mini_ccd_lookup()
+    nag = ccd_lookup["NAG"]
+
+    lines: list[str] = []
+    serial = 1
+    for ri in range(1, 5):
+        comp = "ASN" if ri == 1 else "GLY"
+        atoms = [
+            ("N", "N", (0.0, ri * 3.8, 0.0)),
+            ("CA", "C", (0.5, ri * 3.8 + 0.5, 0.0)),
+            ("C", "C", (1.0, ri * 3.8 + 1.0, 0.0)),
+            ("O", "O", (1.0, ri * 3.8 + 2.0, 0.0)),
+        ]
+        if ri == 1:
+            atoms.append(("ND2", "N", (0.0, 3.8, 3.0)))
+        for name, sym, xyz in atoms:
+            lines.append(
+                _atom_site_line(
+                    serial,
+                    symbol=sym,
+                    atom_id=name,
+                    comp_id=comp,
+                    label_asym_id="A",
+                    entity_id=1,
+                    label_seq_id=ri,
+                    xyz=xyz,
+                    auth_seq_id=ri,
+                )
+            )
+            serial += 1
+
+    # Single branched chain G with two NAG residues (O1 dropped on both -> 6 + 6 = 12 atoms)
+    for res_num, z0 in ((101, 4.45), (102, 7.50)):
+        for i, (aname, elem) in enumerate(zip(nag.atom_names, nag.atom_elements, strict=True)):
+            if aname == "O1":
+                continue
+            lines.append(
+                _atom_site_line(
+                    serial,
+                    group="HETATM",
+                    symbol="C" if elem == 6 else "O",
+                    atom_id=aname,
+                    comp_id="NAG",
+                    label_asym_id="G",
+                    entity_id=2,
+                    xyz=(0.0 + i * 0.4, 3.8 + (i % 2) * 0.5, z0 + i * 0.4),
+                    auth_seq_id=res_num,
+                )
+            )
+            serial += 1
+
+    cif = f"""\
+data_9BRN
+_entry.id 9BRN
+_exptl.method 'X-RAY DIFFRACTION'
+_refine.ls_d_res_high 2.0
+_pdbx_audit_revision_history.ordinal 1
+_pdbx_audit_revision_history.revision_date 2023-08-01
+loop_
+_entity.id
+_entity.type
+1 polymer
+2 branched
+loop_
+_entity_poly.entity_id
+_entity_poly.type
+1 'polypeptide(L)'
+loop_
+_entity_poly_seq.entity_id
+_entity_poly_seq.num
+_entity_poly_seq.mon_id
+1 1 ASN
+1 2 GLY
+1 3 GLY
+1 4 GLY
+loop_
+_struct_asym.id
+_struct_asym.entity_id
+A 1
+G 2
+loop_
+_struct_conn.id
+_struct_conn.conn_type_id
+_struct_conn.ptnr1_label_asym_id
+_struct_conn.ptnr1_label_comp_id
+_struct_conn.ptnr1_label_seq_id
+_struct_conn.ptnr1_label_atom_id
+_struct_conn.ptnr1_auth_asym_id
+_struct_conn.ptnr1_auth_seq_id
+_struct_conn.ptnr1_pdbx_PDB_ins_code
+_struct_conn.ptnr1_symmetry
+_struct_conn.ptnr2_label_asym_id
+_struct_conn.ptnr2_label_comp_id
+_struct_conn.ptnr2_label_seq_id
+_struct_conn.ptnr2_label_atom_id
+_struct_conn.ptnr2_auth_asym_id
+_struct_conn.ptnr2_auth_seq_id
+_struct_conn.ptnr2_pdbx_PDB_ins_code
+_struct_conn.ptnr2_symmetry
+c1 covale A ASN 1 ND2 A 1 ? 1_555 G NAG . C1 G 101 ? 1_555
+c2 covale G NAG . C4 G 101 ? 1_555 G NAG . C1 G 102 ? 1_555
+{_ATOM_SITE_HEADER}
+{chr(10).join(lines)}
+"""
+    res = parse_mmcif_entry(
+        _write_cif(tmp_path / "9brn.cif", cif), ccd_lookup, conformers=conformers
+    )
+    assert isinstance(res, ParsedAssembly)
+    _assert_roundtrip(res)
+    assert res.meta.ligand_chain_ids == ("G",)
+    assert res.meta.ligand_ccds == ("NAG-NAG",)
+    assert res.meta.ligand_heavy_atoms == (12,)
+    assert res.meta.ligand_is_saccharide == (True,)
+
+
+def test_giant_cap_ligand_candidate_pulls_host_atomically(tmp_path: Path) -> None:
+    conformers = ReferenceConformers.load()
+    ccd_lookup = _mini_ccd_lookup()
+    nag = ccd_lookup["NAG"]
+
+    lines: list[str] = []
+    serial = 1
+    # A (seed, most contacts via both G and B), B (contacts A at 4.0 A),
+    # G (contacts A at 2.5 A, covalently linked to H which is > 5 A from A).
+    for cid, x0 in (("A", 0.0), ("B", -4.0), ("H", 7.0)):
+        for ri in range(1, 5):
+            comp = "ASN" if ri == 1 else "GLY"
+            atoms = [
+                ("N", "N", (x0, ri * 3.8, 0.0)),
+                ("CA", "C", (x0 + 0.5, ri * 3.8 + 0.5, 0.0)),
+                ("C", "C", (x0 + 1.0, ri * 3.8 + 1.0, 0.0)),
+                ("O", "O", (x0 + 1.0, ri * 3.8 + 2.0, 0.0)),
+            ]
+            if ri == 1:
+                atoms.append(("ND2", "N", (x0, 3.8, 3.0)))
+            for name, sym, xyz in atoms:
+                lines.append(
+                    _atom_site_line(
+                        serial,
+                        symbol=sym,
+                        atom_id=name,
+                        comp_id=comp,
+                        label_asym_id=cid,
+                        entity_id=1,
+                        label_seq_id=ri,
+                        xyz=xyz,
+                        auth_seq_id=ri,
+                    )
+                )
+                serial += 1
+
+    # G near A (2.5 A from A:1:ND2) and covalently linked to H:1:ND2 (C1 at x=5.55, 1.45 A from H)
+    for i, (aname, elem) in enumerate(zip(nag.atom_names, nag.atom_elements, strict=True)):
+        if aname == "O1":
+            continue
+        lines.append(
+            _atom_site_line(
+                serial,
+                group="HETATM",
+                symbol="C" if elem == 6 else "O",
+                atom_id=aname,
+                comp_id="NAG",
+                label_asym_id="G",
+                entity_id=2,
+                xyz=(5.55 - i * 0.6, 3.8, 3.0 + (i % 2) * 0.6),
+                auth_seq_id=50,
+            )
+        )
+        serial += 1
+
+    cif = f"""\
+data_9HST
+_entry.id 9HST
+_exptl.method 'X-RAY DIFFRACTION'
+_refine.ls_d_res_high 2.0
+_pdbx_audit_revision_history.ordinal 1
+_pdbx_audit_revision_history.revision_date 2023-09-01
+loop_
+_entity.id
+_entity.type
+1 polymer
+2 branched
+loop_
+_entity_poly.entity_id
+_entity_poly.type
+1 'polypeptide(L)'
+loop_
+_entity_poly_seq.entity_id
+_entity_poly_seq.num
+_entity_poly_seq.mon_id
+1 1 ASN
+1 2 GLY
+1 3 GLY
+1 4 GLY
+loop_
+_struct_asym.id
+_struct_asym.entity_id
+A 1
+B 1
+H 1
+G 2
+loop_
+_struct_conn.id
+_struct_conn.conn_type_id
+_struct_conn.ptnr1_label_asym_id
+_struct_conn.ptnr1_label_comp_id
+_struct_conn.ptnr1_label_seq_id
+_struct_conn.ptnr1_label_atom_id
+_struct_conn.ptnr1_auth_asym_id
+_struct_conn.ptnr1_auth_seq_id
+_struct_conn.ptnr1_pdbx_PDB_ins_code
+_struct_conn.ptnr1_symmetry
+_struct_conn.ptnr2_label_asym_id
+_struct_conn.ptnr2_label_comp_id
+_struct_conn.ptnr2_label_seq_id
+_struct_conn.ptnr2_label_atom_id
+_struct_conn.ptnr2_auth_asym_id
+_struct_conn.ptnr2_auth_seq_id
+_struct_conn.ptnr2_pdbx_PDB_ins_code
+_struct_conn.ptnr2_symmetry
+c1 covale H ASN 1 ND2 H 1 ? 1_555 G NAG . C1 G 50 ? 1_555
+{_ATOM_SITE_HEADER}
+{chr(10).join(lines)}
+"""
+    path = _write_cif(tmp_path / "9hst.cif", cif)
+    res2 = parse_mmcif_entry(path, ccd_lookup, conformers=conformers, max_chains=2, max_tokens=200)
+    assert isinstance(res2, ParsedAssembly)
+    # With max_chains=2, G cannot be pulled without its host H, so B is chosen instead.
+    assert {ch.chain_id for ch in res2.complex.chains} == {"A", "B"}
+
+    res3 = parse_mmcif_entry(path, ccd_lookup, conformers=conformers, max_chains=3, max_tokens=200)
+    assert isinstance(res3, ParsedAssembly)
+    # With max_chains=3, nearest contacting G pulls its host H atomically.
+    assert {ch.chain_id for ch in res3.complex.chains} == {"A", "G", "H"}
