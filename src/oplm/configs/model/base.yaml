@@ -57,8 +57,7 @@ model:
   attention_dropout: 0.0
   hidden_dropout: 0.0
 
-  # Attention kernel for packed batches (data.pack_sequences): sdpa (dense block-diagonal mask,
-  # cost grows with row width) | flex (FlexAttention block mask, skips blocks between sequences)
+  # Attention kernel for packed batches (data.pack_sequences): sdpa | flex | varlen
   packed_attention: sdpa
 
   # Embeddings / head
@@ -104,6 +103,15 @@ model:
   #              trainer auto-disables DDPOptimizer so SAC isn't collapsed to full
   #              recompute (see docs/training.md, "What a training step does").
   gradient_checkpointing_mode: full # full | selective
+
+  # Evolutionary annealing (OPLM.evo; see docs/evo.md)
+  evo_enabled: false
+  evo_cond_dim: 128
+  evo_t_min: 0.005
+  evo_t_max: 2.5
+  evo_prior_sub_rate: 0.5
+  evo_prior_indel_rate: 0.05
+  evo_max_rate: 500.0
 
   # Special token ids (must match the tokenizer; see docs/data.md, Tokenizer)
   pad_token_id: 1

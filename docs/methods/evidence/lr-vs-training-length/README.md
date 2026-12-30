@@ -30,14 +30,16 @@ Held-out uniref70 loss after the decay:
 | 300k | 1.9537 | 1.9516 | 1.9549 |
 
 A parabola in log learning rate through each row puts the optimum near 0.0045, 0.0040 and 0.0030
-at 60k, 120k and 300k steps. The fit, its extension with the 24k-step sweep point, and the
-extrapolation to the production horizon are in [mup-lr.md](../../../mup-lr.md), *LR vs training
-length*.
+at 60k, 120k and 300k steps (with the 24k-step sweep near ~0.007). A power law through these
+points falls as `steps^-0.33` (`steps^-0.26` without the 24k point), putting the optimum at
+~0.0017–0.002 for 1.5M steps (and ~0.0019–0.0021 at 1.2M steps, where `configs/scaling.yaml`
+sets `train.lr: 0.002`) and ~0.0014–0.0017 for 3M steps. See [mup-lr.md](../../../mup-lr.md),
+*LR vs training length*, for how this is applied in configs.
 
 ## Runs
 
-- W&B project `oplm-170M-long`; IDs, Slurm jobs and resolved configs are in `results.csv` and
-  `configs/`. Run directories: `~/projects/oplm/mup_redo/runs/170M-lr*-long*` on the cluster.
+- W&B project `oplm-170M-long`; IDs, Slurm jobs, and commits are in `results.csv`. Run
+  directories: `~/projects/oplm/mup_redo/runs/170M-lr*-long*` on the cluster.
 - Write-up: issue #55, docs PR #71. The production horizon and learning rate: issue #70.
 
 ## Caveats

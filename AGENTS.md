@@ -9,7 +9,7 @@ simply points back to this file).
 ## Build & Test Commands
 
 ```bash
-pip install -e ".[dev]"                        # install (editable, with dev dependencies)
+pip install -e ".[dev,train]"                  # install (editable, with dev + train test deps)
 .venv/bin/python -m pytest -m "not slow" -q    # fast suite
 ruff check src/                                # lint
 ruff format src/                               # format
@@ -35,6 +35,8 @@ cluster drills are in [docs/testing.md](docs/testing.md).
 
 ```
 src/oplm/                      # main package (src layout)
+├── cli.py, config.py, inference.py, train.py  # entrypoints, run config dataclasses, inference loader
+├── configs/                   # packaged YAML defaults (model/, model/presets/, train/, data/, fold/)
 ├── model/                     # transformer model package (see docs/architecture.md)
 │   ├── outputs.py             # LogitsConfig / LogitsOutput dataclasses (ESM-C-style API)
 │   ├── norm.py                # LayerNorm / RMSNorm (fp32 internals) + make_norm factory
@@ -42,25 +44,25 @@ src/oplm/                      # main package (src layout)
 │   ├── rope.py                # RoPE / partial RoPE applied to Q and K
 │   ├── embedding.py           # token embedding + mean / CLS pooling
 │   ├── ffn.py                 # SwiGLU / GEGLU / squared-ReLU feed-forward + make_ffn factory
-│   ├── conv.py                # Canon depthwise 1D convolution (A/C/D in block; B on Q/K/V in attention)
-│   ├── attention.py           # attention (SDPA + manual softmax for weights); hosts Canon-B convs on Q/K/V
+│   ├── conv.py, canon_kernel.py  # Canon depthwise 1D convs + CUDA Triton canon_conv / canon_conv_qkv
+│   ├── attention.py           # attention (SDPA, Flex, varlen, manual softmax); hosts Canon-B convs
+│   ├── looping.py, loop_modules.py  # shared-layer execution schedules & Step-2 loop extensions
+│   ├── evo_modules.py         # EvoConditioner, EvoBlockModulator FiLM, EvoCTMCHead (OPLM.evo)
 │   ├── transformer.py         # OplmBlock + OplmStack
 │   ├── configuration_oplm.py  # OplmConfig (PretrainedConfig)
 │   ├── tokenization_oplm.py   # OplmTokenizerFast (33-token ESM-C-compatible)
 │   └── modeling_oplm.py       # all public Oplm* model classes
-├── fold/                       # structure prediction head: kernels, model, self-contained Parquet data pipeline, losses, FoldTask training, predict, eval/ (held-out monomer metrics, `fold_monomer` task), `oplm fold predict|eval|compare` (docs/FOLD.md)
-├── slurm/                      # general Slurm job generation/submission (docs/slurm.md)
-│   ├── config.py               # `slurm:` block schema, PhaseTable, resolve_batch_plan
-│   ├── render.py                # JobSpec -> sbatch script text, submit.sh, job arrays
-│   ├── submit.py                # sbatch/squeue subprocess calls
-│   └── cli.py                   # `oplm slurm generate|submit|status`
-└── sweep/                      # μP learning-rate sweep phases (docs/mup-lr.md), built on slurm/
-    ├── phases.py                # phase generators (smoke/coarse/.../scale), ranking, analyze/status
-    ├── coord_check.py           # μP coordinate-check CLI (`oplm sweep coord-check`)
-    ├── run.py                   # trains one resolved sweep cell (`oplm.sweep.run`)
-    ├── common.py                # shared phase-manifest / candidate-parsing helpers
-    └── cli.py                   # `oplm sweep <phase>` command surface
-tests/                         # pytest tests, mirrors src/ structure
+├── data/                      # sequence/structure/variant/downstream loaders, TokenBatcher, `oplm data` (docs/data.md)
+├── training/                  # Trainer, distributed Muon/AdamW, μP, DCP/HSDP, EMA, distillation, GC/straggler (docs/training.md)
+├── eval/                      # eval registry, scheduling, metrics & tasks (`oplm eval`; docs/evaluation.md)
+├── evo/                       # OPLM.evo CTMC bridge, loss, EvoTask, sampler, VEP (docs/evo.md)
+├── fold/                      # all-atom OPLMFold: TriMul/TriAttn/MoE/constraints, STRUCTURE_SCHEMA v2, FoldTask, `fold_monomer`/`fold_complex`, `oplm fold` (docs/fold.md)
+├── slurm/                     # Slurm job generation/submission + recovery drills (`slurm/recovery/`; docs/slurm.md)
+└── sweep/                     # μP learning-rate sweep phases & coord-check (`oplm sweep`; docs/mup-lr.md)
+configs/                       # checked-in run recipes (scaling.yaml, recovery_400M.yaml, fold/, evo/)
+tools/                         # cluster data-prep & Tier-2 eval tooling (`tools/evo_data/`, `tools/evo_eval/`)
+docs/                          # concise live docs + paper methods records (`docs/methods/`)
+tests/                         # pytest tests, mirrors src/ and tools/
 ```
 
 There is no unpackaged top-level `scripts/` directory anymore. Its former `mup_sweep.py`,
@@ -115,7 +117,7 @@ The README is for people using the models; the docs under `docs/` hold the detai
 - Superseded material is deleted and, where evidence is needed, cited at a pinned commit
   (`https://github.com/brineylab/oplm/blob/<sha>/<path>`). There is no archive folder.
 - Cite other docs by heading name ("training.md, *Checkpointing and resume*"), never by section
-  number. Mark missing content with `> **Pending:** <what is missing> (waiting on <issue or run>).`
+  number. Mark missing content with `> **Pending:** <what is missing> (waiting on #<issue>).`
 - `docs/methods/` holds the justification and results for every production choice, for the
   paper's methods section. When a run decides something, or a PR changes a production value, add
   or update the evidence record and the topic-page row in the same PR. Its rules and record

@@ -13,11 +13,8 @@ sharded optimizer state.
 The test stays green either way: if Muon rejects DTensor params, the *skip*
 message records the verdict; if it accepts them, the assertions below record
 the opposite verdict. See ``_fsdp2_muon_spike_worker.py`` for the subprocess
-entry point, and
-``docs/superpowers/specs/2026-08-12-fault-tolerant-training-design.md`` §7
-plus
-``docs/superpowers/plans/2026-08-12-fault-tolerant-training.md``
-Task 5.2 for the recorded outcome.
+entry point, and ``docs/training.md`` (DDP uses ``oplm.training.optim.Muon``
+while HSDP uses ``torch.optim.Muon``).
 
 VERDICT: ``torch.optim.Muon`` works as-is on FSDP2 DTensor params (2-process
 CPU/gloo, 3 steps): construction and ``step()`` raised no exception, the loss

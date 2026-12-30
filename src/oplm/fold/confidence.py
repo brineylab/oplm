@@ -409,7 +409,7 @@ class ConfidenceHead(nn.Module):
             pair = base + self.dist_bin_pairwise_embed(bins)
             with cuda_bf16_autocast(pair.is_cuda):
                 # bf16 pair stream on CUDA, as the main trunk; an fp32 input would run the fused
-                # trimul in fp32 at twice the memory (docs/FOLD.md, *Inference memory and maximum
+                # trimul in fp32 at twice the memory (docs/fold.md, *Inference memory and maximum
                 # length*). Training and inference both come through here.
                 trunk_in = pair.to(torch.bfloat16) if pair.is_cuda else pair
                 if self.single_residual:

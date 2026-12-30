@@ -38,8 +38,8 @@ after a decay.
 
 ## Runs
 
-- W&B project `oplm-170M-overfit`; IDs, Slurm jobs and resolved configs are in `results.csv` and
-  `configs/`. Run directories: `~/projects/oplm/mup_redo/runs/overfit-1of35/` and
+- W&B project `oplm-170M-overfit`; IDs, Slurm jobs, and commits are in `results.csv`. Run
+  directories: `~/projects/oplm/mup_redo/runs/overfit-1of35/` and
   `overfit-1of35-esmc-lr0.0004/` on the cluster.
 - The ESM-C learning-rate sweep is W&B `oplm-mup-esmc-4M`; see [mup-lr.md](../../../mup-lr.md),
   *ESM-C funnel*.

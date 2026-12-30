@@ -25,8 +25,10 @@ from oplm import OplmForMaskedLM
 model = OplmForMaskedLM.from_pretrained("brineylab/oplm-170M").eval()
 ```
 
-If no tokenizer files sit next to the weights, the `tokenizer` attribute stays `None` and `tokenize` and
-`logits` raise an error telling you to attach one (`model.tokenizer = AutoTokenizer.from_pretrained(...)`).
+If no tokenizer files sit next to the weights, the `tokenizer` attribute stays `None` and `tokenize`,
+`encode`, and `logits` raise a `RuntimeError` telling you to attach one
+(`model.tokenizer = OplmTokenizerFast()` when `oplm` is installed, or
+`AutoTokenizer.from_pretrained(...)` from any saved OPLM directory).
 
 Importing `oplm` also registers OPLM with `transformers`, so the standard `Auto*` classes work
 (`AutoModel`, `AutoModelForMaskedLM`, `AutoModelForSequenceClassification`,
@@ -168,13 +170,13 @@ out.embeddings.device   # the model's device; tokenize() moves the batch for you
 oplm encode MKWVTFISLLLLFSSAYS MLPGLALLLLAAWTARA --model ./my-oplm --preset 170M --output embeddings.pt
 ```
 
-`--model` takes a local directory only: a `save_pretrained` directory, or a training checkpoint
-directory (which holds `config.yaml` and an `hf/` export). It does not download from the Hub, so
-fetch a published checkpoint first (for example with `huggingface-cli download`). The command also
-needs to know the architecture, which it reads from `config.yaml` in a training checkpoint, or from
-`--preset` / `--config` for a plain `save_pretrained` directory. When the directory holds a
-HuggingFace export, the weights and config come from the export and the preset is only there to
-satisfy the lookup.
+`--model` takes a local path: a `save_pretrained` directory, a training checkpoint directory (which
+loads `<ckpt>/hf` — pass `<ckpt>/hf_ema` explicitly to encode with EMA weights), or a direct
+weights file (`model.safetensors`, `pytorch_model.bin`, `model.pt`, etc., reading sibling
+`config.yaml` when `--preset`/`--config` are omitted). It does not download from the Hub, so fetch a
+published checkpoint first (for example with `huggingface-cli download`). Use `--preset`, `--config`,
+and repeatable `--override KEY=VALUE` flags when architecture metadata is not stored next to the
+weights.
 
 The output file is a `torch.save` tensor of shape `(num_sequences, T, hidden_size)`, the same
 padded per-residue embeddings as `out.embeddings` above, so read it back with `torch.load`:
@@ -188,12 +190,13 @@ Python API.
 
 ```bash
 oplm info --preset 170M
+oplm info --config configs/scaling.yaml --preset 170M model.num_loops=2
 ```
 
 prints the parameter count, layer and head counts, hidden size and the enabled architecture
-features for a preset or config, without loading any weights. The preset names are the files in
-`src/oplm/configs/model/presets/`, and each preset only describes an architecture: it does not
-download weights.
+features for a preset, `--config` file, or positional `KEY=VALUE` overrides, without loading any
+weights. The preset names are the files in `src/oplm/configs/model/presets/`, and each preset only
+describes an architecture: it does not download weights.
 
 ## Coming from ESM-C?
 
@@ -211,7 +214,12 @@ OPLM mirrors the ESM-C inference surface, so existing pipelines port with few ch
 - Models are ordinary HuggingFace `PreTrainedModel`s, so `save_pretrained`, `push_to_hub` and
   `Auto*` work too.
 
-## OPLMFold
+## Structure prediction and evolutionary generation
 
-Structure prediction on top of OPLM is coming and is not usable yet. Developers can read the
-design in [FOLD.md](FOLD.md).
+- **OPLMFold (`oplm.fold`):** all-atom monomer and multimer structure prediction (`fold()`,
+  `fold_complex()`, `write_mmcif()`, and `oplm fold predict`) is documented in
+  [fold.md](fold.md) (waiting on published OPLMFold weights).
+- **OPLM.evo (`oplm.evo`):** continuous-time evolutionary trajectory sampling (`evolve_sequence`,
+  `evolve_batch`) and bidirectional CTMC variant scoring across substitutions and indels
+  (`score_variants_ctmc`) on `model.evo_enabled=true` checkpoints are documented in
+  [evo.md](evo.md).

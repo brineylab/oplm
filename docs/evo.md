@@ -7,8 +7,8 @@ bit-exact `OplmForMaskedLM` behavior whenever `evo_time=None`.
 Related pages:
 
 - [config.md](config.md): every `model.evo_*`, `evo.*`, `data.anchor_train`, and Tier-1 eval field.
-- [training.md](training.md): launching, schedules, `train.init_from`, checkpointing and resume.
-- [evaluation.md](evaluation.md): Tier-1 in-training eval tasks (`evo_bridge`, `proteingym_indels`, `proteingym`, `structure`).
+- [training.md](training.md): launching, token-mode sizing, schedules, `train.init_from`, checkpointing and resume.
+- [evaluation.md](evaluation.md): Tier-1 eval tasks (`evo_bridge`, `proteingym_indels`, `proteingym`, `structure`) and `oplm eval`.
 - [mup-lr.md](mup-lr.md): μP + Muon parameterization and LR transfer.
 
 ## Recipe
@@ -33,80 +33,47 @@ Related pages:
   `model.evo_prior_sub_rate` and `model.evo_prior_indel_rate`.
 
 `EvoTask` (`src/oplm/evo/training.py`) consumes Layer 2 evolutionary pair Parquet shards
-(`{short,medium,deep}` mixed via `data.train` weights) using on-the-fly CIGAR bridge
-sampling (`src/oplm/evo/bridge.py`) and the exact time-scaled CTMC Bregman divergence
-(`src/oplm/evo/loss.py`). When `evo.anchor_mode` is `mlm` or `distill`,
-`EvoMixedDataLoader` interleaves `t=None` anchor batches from `data.anchor_train` while
-ensuring every optimizer step executes Evo on its synchronized final micro-batch so DDP
-keeps `find_unused_parameters=False`. Whenever `evo.diag_every > 0` under DDP or single-GPU,
-`Trainer` attaches `EvoDiagnosticsCallback` (`src/oplm/evo/diagnostics.py`), logging
-per-group gradient norms, FiLM modulation/weight RMS, and pretrained `backbone`/`lm_head`
-relative weight drift under `evo_diag/*` with zero collectives and no forward hooks on the
-compiled training graph.
+(`PAIR_SCHEMA` built by `tools/evo_data/`: `schemas.py`, `msa_worker.py`, `pair_extractor.py`,
+`holdouts.py`, `verify.py`) mixed across `{short,medium,deep}` via `data.train`, using on-the-fly
+CIGAR bridge sampling (`src/oplm/evo/bridge.py`) and the time-scaled CTMC Bregman divergence
+(`src/oplm/evo/loss.py`). When `evo.anchor_mode` is `mlm` or `distill`, `EvoMixedDataLoader`
+interleaves `t=None` anchor batches from `data.anchor_train` while running Evo on the final
+synchronized micro-batch of every optimizer step so DDP keeps `find_unused_parameters=False`.
+Whenever `evo.diag_every > 0` (default `100` in `EvoRunConfig`) under DDP or single-GPU,
+`Trainer` attaches `EvoDiagnosticsCallback` (`src/oplm/evo/diagnostics.py`), logging per-group
+gradient norms, FiLM modulation/weight RMS, and pretrained `backbone`/`lm_head` relative weight
+drift under `evo_diag/*` with zero collectives and no forward hooks on the compiled graph.
 
-Ready-to-run `alava` 170M annealing configs live under `configs/evo/` (their YAML fields are
-the source of truth; see [config.md](config.md#evo-fields-evo) for field definitions):
-
-- [`configs/evo/170m_stage1_base.yaml`](../configs/evo/170m_stage1_base.yaml): Stage 1 base
-  template (`wsd_linear`, `trrosetta` `{short,medium,deep}` mix).
-- [`configs/evo/170m_b1_pure_evo.yaml`](../configs/evo/170m_b1_pure_evo.yaml): Stage 1 arm
-  `B1` (100% pure Evo, `evo.anchor_mode: none`).
-- [`configs/evo/170m_b2_mlm_anchor.yaml`](../configs/evo/170m_b2_mlm_anchor.yaml): Stage 1 arm
-  `B2` (90% Evo + 10% `t=None` UniRef50 MLM anchor), also used for the `A1`–`A3`
-  checkpoint-origin comparison via `train.init_from`.
-- [`configs/evo/170m_b3_distill_anchor.yaml`](../configs/evo/170m_b3_distill_anchor.yaml):
-  Stage 1 arm `B3` (80% Evo + 20% `t=None` 1D+2D distillation anchor, reading teacher shards
-  and `distill:` settings from that file).
-- [`configs/evo/170m_c2_wsd_power.yaml`](../configs/evo/170m_c2_wsd_power.yaml): Stage 1 arm
-  `C2` (3-phase `wsd_power` schedule).
-- [`configs/evo/170m_c3_batch_ramp.yaml`](../configs/evo/170m_c3_batch_ramp.yaml): Stage 1 arm
-  `C3` (3-phase `wsd_linear` with `train.batch_schedule` ramping across decay).
-- [`configs/evo/170m_gate2_mix.yaml`](../configs/evo/170m_gate2_mix.yaml): Stage 2 Gate 2
-  multi-source mix (`trrosetta`, `openproteinset`, and `uniref50_pilot` across
-  `{short,medium,deep}`).
-- [`configs/evo/170m_full_uniref50.yaml`](../configs/evo/170m_full_uniref50.yaml): production
-  full-UniRef50 annealing config (`uniref50_full/{short,medium,deep}`, 20% 1D+2D distillation
-  anchor, `wsd_power`, `evo.diag_every: 100`, and the full Tier-1 eval suite including CTMC
-  substitution/clinical VEP and rollout probes).
-
-Token-mode sizing follows `train.tokens_per_step = train.batch_tokens * world_size *
-gradient_accumulation_steps`, where `train.batch_tokens` is an integer multiple of
-`model.max_position_embeddings`. For fixed-batch configs, the token budget is
-`train.max_steps * train.tokens_per_step` (with `train.warmup_steps + train.stable_steps <
-train.max_steps`).
+The production 170M annealing recipe lives in
+[`configs/evo/170m_full_uniref50.yaml`](../configs/evo/170m_full_uniref50.yaml)
+(`uniref50_full/{short,medium,deep}`, 20% 1D+2D distillation anchor, `wsd_power`, full Tier-1 eval
+suite including CTMC VEP and rollout probes). Smaller Stage 1–2 ablation configs
+(`170m_stage1_base.yaml`, `170m_b1_pure_evo.yaml`, `170m_b2_mlm_anchor.yaml`,
+`170m_b3_distill_anchor.yaml`, `170m_c2_wsd_power.yaml`, `170m_c3_batch_ramp.yaml`,
+`170m_gate2_mix.yaml`) live beside it under `configs/evo/`; edit dataset paths, `train.output_dir`,
+and `train.wandb_run_name` for your cluster.
 
 ## Commands
 
-### Stage 1 and Stage 2 training (`alava`)
+### Training
 
-Run Stage 1 `A1`–`A3` checkpoint-origin trials from the `hf/` export of each candidate
-checkpoint, then launch `B1`–`B3`, `C2`–`C3`, and Stage 2 Gate 2. Because the Stage 1–2
-YAMLs set `train.wandb_run_name` and `train.output_dir` (and `train.auto_resume=true`),
-pass explicit `train.wandb_run_name=...` and `train.output_dir=...` overrides when reusing
-a YAML across runs so `--name` is not ignored and runs do not collide or auto-resume each
-other:
+Because the `configs/evo/*.yaml` files set `train.wandb_run_name`, `train.output_dir`, and
+`train.auto_resume=true`, pass explicit overrides when reusing a YAML across runs so runs do not
+collide or auto-resume each other:
 
 ```bash
-# Stage 1 A1-A3 (override train.init_from, wandb_run_name, and output_dir per origin)
-accelerate launch -m oplm.train --config configs/evo/170m_b2_mlm_anchor.yaml \
-  train.init_from=/path/to/alava-170m-a1/hf \
-  train.wandb_run_name=170m-a1-mlm-anchor \
-  train.output_dir=/mnt/data/briney/oplm-runs/evo/170m-a1-mlm-anchor
-
-# Stage 1 B1 / B3 / C2 / C3 / Stage 2 Gate 2 (override output_dir / wandb_run_name if running variants)
-accelerate launch -m oplm.train --config configs/evo/170m_b1_pure_evo.yaml \
-  train.init_from=/path/to/winning-ckpt/hf
-accelerate launch -m oplm.train --config configs/evo/170m_b3_distill_anchor.yaml \
-  train.init_from=/path/to/winning-ckpt/hf
-accelerate launch -m oplm.train --config configs/evo/170m_c2_wsd_power.yaml \
-  train.init_from=/path/to/winning-ckpt/hf
-accelerate launch -m oplm.train --config configs/evo/170m_c3_batch_ramp.yaml \
-  train.init_from=/path/to/winning-ckpt/hf
-accelerate launch -m oplm.train --config configs/evo/170m_gate2_mix.yaml \
-  train.init_from=/path/to/winning-ckpt/hf
-# Production full-UniRef50 170M annealing (~100B tokens; set max_steps=12000 for ~50B)
+# Production full-UniRef50 170M annealing (~100B tokens)
 accelerate launch -m oplm.train --config configs/evo/170m_full_uniref50.yaml \
-  train.init_from=/path/to/winning-ckpt/hf
+  train.init_from=<pretrained-ckpt>/hf \
+  train.wandb_run_name=oplm-evo-170m-100b \
+  train.output_dir=<run-dir>/oplm-evo-170m-100b
+
+# ~50B-token horizon (scale warmup_steps and stable_steps alongside max_steps to keep the decay phase)
+accelerate launch -m oplm.train --config configs/evo/170m_full_uniref50.yaml \
+  train.init_from=<pretrained-ckpt>/hf \
+  train.max_steps=12000 train.warmup_steps=600 train.stable_steps=9000 \
+  train.wandb_run_name=oplm-evo-170m-50b \
+  train.output_dir=<run-dir>/oplm-evo-170m-50b
 ```
 
 For single-GPU smoke runs, `oplm train --config ...` uses the same config resolution and
@@ -115,80 +82,58 @@ overrides (see [training.md, *Launching*](training.md#launching)).
 ### Tier-1 and Tier-2 evaluation
 
 In-training Tier-1 evals run automatically from `data.eval` (see
-[evaluation.md, *Tasks and metrics*](evaluation.md#tasks-and-metrics)). Run the same tasks
-offline on a saved checkpoint with `oplm eval`, and plan or aggregate Tier-2 cluster
-benchmarks (`tools/evo_eval/cluster_eval.py`) via `flyloft`:
+[evaluation.md, *Tasks and metrics*](evaluation.md#tasks-and-metrics)). Run Tier-1 offline with
+`oplm eval` (passing `<ckpt>/hf_ema --config <ckpt>/config.yaml` to score EMA weights), and run or
+orchestrate Tier-2 benchmarks under `tools/evo_eval/`:
 
 ```bash
-# Tier-1 offline eval (EMA weights or standard export)
-oplm eval /path/to/run/checkpoint-7200 --config configs/evo/170m_b2_mlm_anchor.yaml
+# Tier-1 offline eval on EMA weights
+oplm eval <run-dir>/checkpoint-7200/hf_ema --config <run-dir>/checkpoint-7200/config.yaml
 
-# Tier-2 dry-run flyloft submission plan and summary aggregation
+# Tier-2 flyloft submission plan and summary aggregation
 python -m tools.evo_eval.cluster_eval plan \
-  --checkpoint /path/to/run/checkpoint-7200/hf_ema \
-  --out-dir /mnt/data/briney/oplm-eval/tier2/run-name
-# Optional coevolution/DCA, phylogenetic, manifold, oracle, and external VEP stages
-python -m tools.evo_eval.cluster_eval plan \
-  --checkpoint /path/to/run/checkpoint-7200/hf_ema \
-  --out-dir /mnt/data/briney/oplm-eval/tier2/run-name \
-  --compute-coevolution \
-  --structures-dir /path/to/structures \
-  --phylogeny-branches-path /path/to/branch_transitions \
-  --phylogeny-trees-path /path/to/tree_recovery_families \
-  --manifold-targets-json /path/to/manifold_targets.json \
-  --hmmer-db /path/to/Pfam-A.hmm \
-  --hmmer-image /path/or/tag/hmmer \
+  --checkpoint <run-dir>/checkpoint-7200/hf_ema \
+  --out-dir <eval-dir>/tier2/run-name \
+  --compute-coevolution --structures-dir <structures-dir> \
+  --phylogeny-branches-path <branch-transitions> \
+  --phylogeny-trees-path <tree-recovery-families> \
+  --manifold-targets-json <manifold-targets.json> \
+  --hmmer-db <Pfam-A.hmm> --hmmer-image <hmmer-image> \
   --clean-cmd-template "clean-infer --fasta-dir {fasta_dir} --out {out_csv}" \
-  --clean-image /path/or/tag/clean \
-  --vep-benchmark indelome=/path/to/indelome.csv \
-  --vep-benchmark domainome=/path/to/domainome.csv \
-  --vep-benchmark tsuboyama=/path/to/tsuboyama.csv
-python -m tools.evo_eval.cluster_eval aggregate \
-  --out-dir /mnt/data/briney/oplm-eval/tier2/run-name
+  --clean-image <clean-image> \
+  --vep-benchmark indelome=<indelome.csv> \
+  --vep-benchmark domainome=<domainome.csv> \
+  --vep-benchmark tsuboyama=<tsuboyama.csv>
+python -m tools.evo_eval.cluster_eval aggregate --out-dir <eval-dir>/tier2/run-name
 
-# Standalone simulated-MSA coevolution (MI+APC and mfDCA+APC) -> coevolution_summary.json
-python -m tools.evo_eval.coevolution \
-  --sim-dir /path/to/sim_msas \
-  --real-dir /path/to/real_msas \
-  --structures-dir /path/to/structures \
-  --out-dir /path/to/coevolution_out
-
-# Standalone phylogenetic branch substitution & tree recovery evals
-python -m tools.evo_eval.phylogeny branches \
-  --checkpoint /path/to/run/checkpoint-7200/hf_ema \
-  --transitions-path /path/to/branch_transitions \
-  --scoring ctmc \
-  --out-dir /path/to/phylogeny_out
-python -m tools.evo_eval.phylogeny trees \
-  --checkpoint /path/to/run/checkpoint-7200/hf_ema \
-  --trees-path /path/to/tree_recovery_families \
+# Standalone Tier-2 benchmarks (see --help on each module for full flags)
+python -m tools.evo_eval.trees --checkpoint <ckpt>/hf_ema --out-dir <eval-dir>/trees
+python -m tools.evo_eval.engineering --checkpoint <ckpt>/hf_ema --out-dir <eval-dir>/engineering
+python -m tools.evo_eval.coevolution --sim-dir <sim-msas> --real-dir <real-msas> \
+  --structures-dir <structures-dir> --out-dir <eval-dir>/coevolution
+python -m tools.evo_eval.phylogeny branches --checkpoint <ckpt>/hf_ema \
+  --transitions-path <branch-transitions> --scoring ctmc --out-dir <eval-dir>/phylogeny
+python -m tools.evo_eval.phylogeny trees --checkpoint <ckpt>/hf_ema \
+  --trees-path <tree-recovery-families> \
   --methods ctmc_divergence,embedding_evo_cosine,embedding_mlm_cosine,hamming_jc \
-  --t-probe 0.3 \
-  --out-dir /path/to/phylogeny_out
-
-# Standalone identity-controlled manifold sweep (30%-95%) and oracle output parser
-# (FoldX stays parser-only via --fold-metrics; no default CLEAN image is hardcoded)
-python -m tools.evo_eval.manifold sweep \
-  --checkpoint /path/to/run/checkpoint-7200/hf_ema \
-  --targets-json /path/to/manifold_targets.json \
-  --out-dir /path/to/manifold_out
+  --t-probe 0.3 --out-dir <eval-dir>/phylogeny
+python -m tools.evo_eval.manifold sweep --checkpoint <ckpt>/hf_ema \
+  --targets-json <manifold-targets.json> --out-dir <eval-dir>/manifold
 python -m tools.evo_eval.manifold parse-oracles \
-  --manifest /path/to/manifold_out/manifold_manifest.json \
-  --hmmer-tblout /path/to/manifold_out/hmmer.tblout \
-  --clean-csv /path/to/manifold_out/clean_predictions.csv \
-  --fold-metrics /path/to/fold_metrics.json \
-  --out-json /path/to/manifold_out/oracle_metrics.json
-
-# Standalone external VEP, epistasis, and indel benchmarks (Indelome, Domainome, Tsuboyama)
-python -m tools.evo_eval.vep_benchmarks \
-  --checkpoint /path/to/run/checkpoint-7200/hf_ema \
-  --benchmark tsuboyama \
-  --data-path /path/to/tsuboyama.csv \
-  --scorers ctmc,ctmc_len_norm,wt_marginals \
-  --out-dir /path/to/vep_benchmarks/tsuboyama
+  --manifest <eval-dir>/manifold/manifold_manifest.json \
+  --hmmer-tblout <eval-dir>/manifold/hmmer.tblout \
+  --clean-csv <eval-dir>/manifold/clean_predictions.csv \
+  --fold-metrics <fold-metrics.json> --out-json <eval-dir>/manifold/oracle_metrics.json
+python -m tools.evo_eval.vep_benchmarks --checkpoint <ckpt>/hf_ema \
+  --benchmark tsuboyama --data-path <tsuboyama.csv> \
+  --scorers ctmc,ctmc_len_norm,wt_marginals --out-dir <eval-dir>/vep/tsuboyama
 ```
 
 ### Continuous-time sampling and CTMC VEP
+
+`oplm.evo.sampler` provides `evolve_sequence` and batched `evolve_batch`; `oplm.evo.vep` provides
+`score_variants_ctmc` (pass `length_normalize=True` when comparing indels and substitutions
+together so insertion alphabet-entropy offsets cancel; `t_vep` sets the probe time):
 
 ```python
 import torch
@@ -196,7 +141,7 @@ from oplm import OplmForMaskedLM, OplmTokenizerFast
 from oplm.evo.sampler import EvolveConfig, evolve_sequence
 from oplm.evo.vep import score_variants_ctmc
 
-model = OplmForMaskedLM.from_pretrained("/path/to/run/checkpoint-7200/hf_ema").eval()
+model = OplmForMaskedLM.from_pretrained("<run-dir>/checkpoint-7200/hf_ema").eval()
 tokenizer = OplmTokenizerFast()
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 model.to(device)
@@ -227,87 +172,51 @@ scores = score_variants_ctmc(
     model,
     tokenizer,
     device,
+    length_normalize=True,
 )
 ```
 
 ## What to check
 
-- **In-training CTMC and dynamics diagnostics (`evo/*` and `evo_diag/*`):** per-operation
-  calibration (`evo/rate_cal_{sub,del,ins}`) and per-distance-bin calibration
-  (`evo/rate_cal_{short,medium,deep}`) converging toward `1.0`; healthy non-collapsed AA
-  distribution entropies (`evo/sub_aa_entropy`, `evo/ins_aa_entropy`); balanced
-  `evo_diag/grad_norm_{backbone,evo_head,film}` and `evo_diag/grad_norm_ratio_evo_to_backbone`;
-  smoothly growing `evo_diag/film_{scale,shift}_rms_{early,mid,late}` and
-  `evo_diag/film_proj_weight_rms`; and bounded `evo_diag/backbone_rel_drift` and
-  `evo_diag/lm_head_rel_drift`.
-- **Tier-1 `evo_bridge` metrics** ([evaluation.md, *evo_bridge*](evaluation.md#evo_bridge)):
-  decreasing `loss`, `loss_{short,medium,deep}`, and `loss_mode1{a,b}`; `ins_del_ratio`,
-  `rate_calibration_ratio`, `rate_cal_{sub,del,ins}`, and `rate_cal_{short,medium,deep}`
-  near `1.0`; low `mode1a_budget_mae` and small `ck_consistency_jsd` / `ck_rate_error`;
-  healthy rollout probes (`rollout_len_ratio_t03`/`t06` near `1.0`, decreasing
-  `rollout_seq_id_t03` → `t06`, realistic `rollout_blosum62_t03`, low `rollout_aa_jsd_t03`,
-  low `rollout_mode1a_id_mae`, and `rollout_lock_preserved` at `1.0`); and, when `trees_dir`
-  is configured, decreasing `mini_tree_jsd` with positive `mini_tree_site_rate_spearman`.
-- **Tier-1 VEP and base-model guardrails:** improving `proteingym_indels` Spearman/AUROC
-  (both DMS and clinical) alongside flat or improving `proteingym` (`spearman`,
-  `spearman_single`, `spearman_multi` under `wt_marginals` / `masked_marginals` / `ctmc`),
-  `proteingym_clinical`, and `structure` `precision_at_L` (`pdb40`, `cameo`) to confirm base
-  representations do not regress.
-- **Tier-2 cluster suite (`tools/evo_eval/`):** site conservation JSD and `esmfold2-fast` /
-  `boltz-2` foldability on the 553 held-out PEINT TrRosetta trees (and 80 novel-Pfam OOD
-  families), Historian indel-length fidelity, and zero lock violations (`0.0%`) on the
-  engineering Pareto stress test. When opt-in coevolution is enabled (`--compute-coevolution`
-  on `trees.py` or standalone `tools/evo_eval/coevolution.py`), check `neff_sim` vs.
-  `neff_real`, `mi_vs_real_spearman`, `dca_vs_real_spearman`, `dca_p_at_L` / `dca_p_at_L_2` /
-  `dca_p_at_L_5`, and `dca_contact_recovery_ratio` (with `dca_skipped_long` when alignment width
-  exceeds `--dca-max-len`, and `contact_truth_mismatch` on sequence/structure length mismatch).
-  For phylogenetic benchmarks (`tools/evo_eval/phylogeny.py`), check Pinion-style branch
-  substitution ranking (`site_mutation_auroc`, `next_sub_auroc`, `next_sub_mrr`,
-  `top_10_recall`, `top_50_recall`, `aa_given_site_top1_acc`, `aa_given_site_nll`, and
-  `expected_vs_observed_rate_ratio` for `--scoring ctmc`, plus skip counts for indels,
-  identical pairs, or overly long sequences) and PHYLA-style tree recovery
-  (`patristic_spearman`, `patristic_pearson`, `normalized_rf`, and `split_recovery` across
-  `ctmc_divergence`, `embedding_evo_cosine`, `embedding_mlm_cosine`, and `hamming_jc`;
-  `cluster_eval aggregate` merges optional `phylogeny/{branches,trees}_summary.json` into
-  `tier2_summary.json` under `phylogeny`, or `null` when absent). For the identity-controlled
-  manifold sweep (`tools/evo_eval/manifold.py`), check per-`(mode, target_id_pct)`
-  `mean_achieved_identity`, `std_achieved_identity`, `identity_mae`, `mean_blosum62`,
-  `aa_composition_jsd`, `length_ratio_mean`, `length_ratio_std`, `intra_library_diversity`,
-  and `lock_violation_rate` (`0.0` for locked `mode1a_sub_only` and joint-budget
-  `mode1a_sub_and_indel`, where `--indel-fraction` defaults to `0.15`;
-  `null` for autonomous `mode1b_calibrated`). From `manifold parse-oracles`, check
-  `hmmer_hit_rate`, `hmmer_bitscore_ratio_{hits,all}`, `clean_ec4_top1_retention`,
-  `clean_ec3_top1_retention`, `clean_ec4_any_retention`, `mean_plddt`, `mean_tm_score`,
-  `mean_ddg`, and `foldability_rate` alongside `denominator_source` (`manifest` vs.
-  observed counts). For external VEP benchmarks (`tools/evo_eval/vep_benchmarks.py` on
-  `indelome`, `domainome`, `tsuboyama`), compare `ctmc`, `ctmc_len_norm`, `wt_marginals`,
-  and `masked_marginals` on macro `spearman`, `pearson`, `top_k_precision`, `auroc`,
-  `by_variant_type` (including `all_indels`), `by_category`, and double-mutant `epistasis`
-  (`n_epistasis_pairs`, `epistasis_spearman`, `epistasis_pearson`, `epistasis_sign_auroc`),
-  plus `n_unscorable_indels` and `n_skipped_too_long`. `cluster_eval aggregate` merges
-  optional `manifold/manifold_summary.json`, `manifold/oracle_metrics.json`, and
-  `vep_benchmarks/<name>/vep_summary.json` under `manifold`, `manifold_oracles`, and
-  `vep_benchmarks` (or `null` when absent).
+- **In-training CTMC, anchor, and dynamics metrics (`evo/*`, `anchor/*`, `evo_diag/*`):**
+  decreasing `evo/loss`, `evo/loss_{sub,del,ins}`, and `evo/loss_{short,medium,deep}`;
+  `evo/ins_del_ratio`, `evo/rate_calibration_ratio`, `evo/rate_cal_{sub,del,ins}`, and
+  `evo/rate_cal_{short,medium,deep}` converging toward `1.0`; non-collapsed
+  `evo/sub_aa_entropy` / `evo/ins_aa_entropy`; `evo/bregman_shifted` low; `anchor/*` stable when
+  `evo.anchor_mode != "none"`; balanced `evo_diag/grad_norm_{backbone,evo_head,film}`,
+  `evo_diag/grad_norm_ratio_evo_to_backbone`, smoothly growing
+  `evo_diag/film_{scale,shift}_rms_{early,mid,late}` / `evo_diag/film_proj_weight_rms`, and
+  bounded `evo_diag/{backbone,lm_head}_rel_drift`.
+- **Tier-1 evals:** monitor `evo_bridge` metrics ([evaluation.md, *evo_bridge*](evaluation.md#evo_bridge))
+  alongside `proteingym_indels`, `proteingym`, `proteingym_clinical`, and `structure` (`pdb40`,
+  `cameo`) to verify indel/evolutionary gains without base-representation regression.
+- **Tier-2 cluster suite (`tools/evo_eval/`, merged into `tier2_summary.json` by `cluster_eval aggregate`):**
+
+| Benchmark module | Key summary JSON metrics to check |
+| --- | --- |
+| `trees` | Held-out PEINT TrRosetta & OOD Pfam site conservation JSD, foldability (`esmfold2-fast` / `boltz-2`), Historian indel-length fidelity. |
+| `engineering` | Pareto stress test identity/budget tracking and `0.0%` locked-site violations. |
+| `coevolution` | `mean_neff_sim` vs `mean_neff_real`, `mean_mi_vs_real_spearman`, `mean_dca_vs_real_spearman`, `mean_dca_p_at_L` / `_L_2` / `_L_5`, `mean_dca_contact_recovery_ratio` (check `n_dca_skipped_long`, `n_contact_truth_mismatch`). |
+| `phylogeny` | `branches`: `site_mutation_auroc`, `next_sub_auroc`, `next_sub_mrr`, `top_{10,50}_recall`, `aa_given_site_{top1_acc,nll}`, `expected_vs_observed_rate_ratio`. `trees`: `patristic_{spearman,pearson}`, `normalized_rf`, `split_recovery`. |
+| `manifold` + `parse-oracles` | Per-`(mode, target_id_pct)` `mean_achieved_identity`, `identity_mae`, `mean_blosum62`, `aa_composition_jsd`, `length_ratio_{mean,std}`, `intra_library_diversity`, `lock_violation_rate` (`0.0` for Mode 1a). Oracles: `hmmer_hit_rate`, `hmmer_bitscore_ratio_{hits,all}`, `clean_ec{3,4}_top1_retention`, `clean_ec4_any_retention`, `mean_{plddt,tm_score,ddg}`, `foldability_rate`, `denominator_source`. |
+| `vep_benchmarks` | Macro `spearman`, `pearson`, `top_k_precision`, `auroc`, `by_variant_type` (incl. `all_indels`), `by_category`, double-mutant `epistasis` (`n_epistasis_pairs`, `epistasis_{spearman,pearson,sign_auroc}`), plus `n_unscorable_indels` and `n_skipped_too_long`. |
 
 ## How to change it
 
-- **Checkpoint origin (`A1`–`A3`):** override `train.init_from=<checkpoint>/hf` on
-  `configs/evo/170m_b2_mlm_anchor.yaml`; for `B3` or `170m_full_uniref50.yaml`, optionally
-  pass `evo.distill_aux_init_from=<a3-ckpt>/distill_aux.pt` to warm-start `AuxContactManager`.
-- **In-training diagnostics and Tier-1 probes:** adjust `evo.diag_every` (`0` disables
-  `EvoDiagnosticsCallback`), set `rollout_num_sequences: 0` on `evo_bridge` to skip rollout
-  probes, or set `trees_dir` (+ `tree_max_families` / `tree_max_leaves`) to enable opt-in
-  mini-tree evaluation.
+- **Checkpoint origin & aux warm start:** override `train.init_from=<ckpt>/hf`; for distillation
+  anchors (`evo.anchor_mode: distill`), optionally set
+  `evo.distill_aux_init_from=<ckpt>/distill_aux.pt` to warm-start `AuxContactManager`.
+- **Diagnostics and Tier-1 probes:** set `evo.diag_every: 0` to disable `EvoDiagnosticsCallback`,
+  `rollout_num_sequences: 0` on `evo_bridge` to skip rollouts, or `trees_dir` (+ `tree_max_families`
+  / `tree_max_leaves`) to enable mini-tree probes.
 - **Anchor mix and weighting:** set `evo.anchor_mode`, `evo.anchor_fraction`,
   `evo.anchor_loss_weight`, `data.anchor_train`, and (for `distill`) `distill.*`.
 - **Schedule and batch ramp:** switch `train.scheduler` (`wsd_linear`, `wsd_power`,
-  `warmup_cosine`) and `train.batch_schedule` milestones (each `tokens_per_step` must remain
-  an exact multiple of `train.batch_tokens * world_size`).
-- **Pair sources and divergence balance:** add/reweight `{short,medium,deep}` entries under
-  `data.train` without re-sharding.
-- **Bridge sampling and rate priors:** adjust `evo.p_flip`, `evo.p_drop_budget`,
-  `evo.p_indel_only_budget`, `evo.p_sub_only_budget`, `evo.p_lock`, `evo.t_min`, `evo.eps_u`, and
-  `evo.evo_head_lr_mult`, or `model.evo_*` defaults before training.
+  `warmup_cosine`) and `train.batch_schedule` milestones (each `tokens_per_step` must remain an
+  exact multiple of `train.batch_tokens * world_size`).
+- **Pair sources and bridge priors:** reweight `{short,medium,deep}` under `data.train`, or tune
+  `evo.p_flip`, `evo.p_drop_budget`, `evo.p_indel_only_budget`, `evo.p_sub_only_budget`,
+  `evo.p_lock`, `evo.t_min`, `evo.eps_u`, `evo.evo_head_lr_mult`, and `model.evo_*`.
 
 ## Why and what was ruled out
 

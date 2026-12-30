@@ -72,7 +72,7 @@ pattern; the unlooped model was tested with two passes at the 140k branch only.
 - Proxy replication: W&B project `oplm-170M-overfit`, cluster `runs/overfit-1of35/`.
 - Loop count at eval: jobs 35572 to 35575, script and raw output in
   `~/projects/oplm/mup_redo/kscan/` on the cluster, at commit 628d7bf.
-- IDs, Slurm jobs and resolved configs for the training runs are in `results.csv` and `configs/`.
+- IDs, Slurm jobs, commits, and loop settings for the training runs are in `results.csv`.
 
 ## Caveats
 

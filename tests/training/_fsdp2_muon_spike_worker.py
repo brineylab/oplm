@@ -9,9 +9,9 @@ with momentum buffers still sharded ``(Shard(0),)`` rather than gathered to
 full tensors) to ``out_dir/rank<i>.json`` so the parent test process can
 render the verdict.
 
-This is the spike artifact referenced by
-``docs/superpowers/specs/2026-08-12-fault-tolerant-training-design.md`` §7 and
-``docs/superpowers/plans/2026-08-12-fault-tolerant-training.md`` Task 0.3 / Task 5.2.
+This spike verifies FSDP2/HSDP compatibility for ``torch.optim.Muon`` (see
+``docs/training.md``; DDP uses ``oplm.training.optim.Muon`` while HSDP keeps
+``torch.optim.Muon``).
 """
 
 from __future__ import annotations

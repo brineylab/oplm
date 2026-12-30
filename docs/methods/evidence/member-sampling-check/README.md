@@ -31,9 +31,8 @@ so member sampling changes roughly one uniref70 row in eight.
 
 ## Runs
 
-- W&B `oplm-170M-phase2check`, run `gxjs1i2j`, Slurm job 34399, commit 628d7bf. Resolved config in
-  `configs/`. Cluster: `~/projects/oplm/mup_redo/runs/phase2check-170M-lr0.004-long/`, driver
-  `phase2check.sh`.
+- W&B `oplm-170M-phase2check`, run `gxjs1i2j`, Slurm job 34399, commit 628d7bf. Cluster:
+  `~/projects/oplm/mup_redo/runs/phase2check-170M-lr0.004-long/`, driver `phase2check.sh`.
 - The step-time control is the unlooped arm of the looping probe (W&B `xszzn5uj`; see
   [looping](../looping/README.md)).
 - Code: PR #69. Discussion: issue #58.

@@ -1,4 +1,4 @@
-"""Held-out monomer and complex evaluation for the structure head (docs/FOLD.md).
+"""Held-out monomer and complex evaluation for the structure head (docs/fold.md).
 
 Importing this package registers the ``fold_monomer`` and ``fold_complex`` eval types.
 ``oplm.fold.training`` imports it, so every fold run can name them under ``data.eval``; MLM tooling

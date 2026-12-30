@@ -1,5 +1,5 @@
 """Triangle multiplication: staged reference vs the transcribed ESMFold2 equation, chunking,
-masks, gradients, stage locality, and state-dict parity (docs/FOLD.md "Triangle multiplication")."""
+masks, gradients, stage locality, and state-dict parity (docs/fold.md "Triangle multiplication")."""
 
 from __future__ import annotations
 

@@ -25,8 +25,7 @@ every row happens to survive by coincidence (verified empirically: 14 rows
 loses none, 40 rows loses 16). 40 real rows across 2 shards reliably exceeds
 that threshold, so the test is a faithful, non-coincidental check.
 
-VERDICT (see ``.superpowers/sdd/TODOS/task-0.1-report.md`` for full numbers):
-double-sharding was confirmed under ``accelerator.prepare(dataloader)`` — rows
+VERDICT: double-sharding was confirmed under ``accelerator.prepare(dataloader)`` — rows
 were lost (16/40 in the empirical run, 0 duplicated across ranks). Task 0.2
 removed the extra striping layer (``DeviceDataLoader`` replaces ``prepare`` for
 the dataloader), and this test now passes un-``xfail``ed.

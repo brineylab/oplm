@@ -27,7 +27,7 @@ Through 252k proxy steps, held-out loss is still falling and contact precision s
 both recipes. The gap between held-out and training-set loss widens early and then levels off. A
 decay from a later branch point is better on every metric.
 
-OPLM stable run (`curves.csv` has every eval point for both recipes):
+OPLM stable run (`curves.csv` holds downsampled eval curves every 7k steps for both recipes):
 
 | step | uniref70 gte2 held-out | uniref70 gte2 train probe | gap | deepclust70 gte2 held-out | deepclust70 train probe | gap | P@L pdb40 |
 |---|---|---|---|---|---|---|---|
@@ -53,10 +53,10 @@ P@L .3754, above the stable run at step 196k (.3622) and at 252k (.3671).
 ## Runs
 
 - W&B project `oplm-170M-overfit`; stable runs `taqdsivi` (OPLM) and `u9bc9lg9` (ESM-C).
-  `results.csv` lists the stable runs and the decays; their resolved configs are in
-  `../oplm-vs-esmc-recipe/configs/`.
-- `curves.csv` was exported from W&B history for the two stable runs: every `eval/*/loss` and
-  `eval/*/precision_at_L` point.
+  `results.csv` lists the stable runs and the decays (shared with
+  [oplm-vs-esmc-recipe](../oplm-vs-esmc-recipe/README.md)).
+- `curves.csv` was exported from W&B history for the two stable runs and downsampled to every 7k
+  steps (preserving branch and endpoint steps).
 - Cluster: `~/projects/oplm/mup_redo/runs/overfit-1of35*/`, driver `overfit.sh`. Discussion:
   issue #58; production horizon: issue #70.
 

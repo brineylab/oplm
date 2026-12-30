@@ -1,11 +1,9 @@
 # Structure Prediction Head (`oplm.fold`)
 
-Architecture contract for the folding head, in the role [`architecture.md`](architecture.md)
-plays for the language model. The design records live in
-[`docs/superpowers/specs/2026-10-07-structure-prediction-head-design.md`](superpowers/specs/2026-10-07-structure-prediction-head-design.md),
-[`docs/superpowers/specs/2026-12-05-fold-overhaul-design.md`](superpowers/specs/2026-12-05-fold-overhaul-design.md),
-and [`docs/superpowers/specs/2026-12-23-fold-v1-all-atom-modular-design.md`](superpowers/specs/2026-12-23-fold-v1-all-atom-modular-design.md);
-this document describes `main` today.
+Architecture, data, training, and evaluation contract for the all-atom folding head (`OPLMFold`),
+in the role [architecture.md](architecture.md) plays for the language model. Field types and
+defaults live in [config.md](config.md#fold-fields-fold) and `src/oplm/configs/fold/base.yaml`;
+methods provenance and benchmark sweeps live in [methods/fold.md](methods/fold.md).
 
 ## Package layout
 
@@ -105,13 +103,15 @@ error against the fp32 reference than the bf16 reference (`1.10e-2` vs `1.73e-2`
   atoms (`rank = cumsum(valid) - 1`), self always visible, invalid outputs zeroed — matching
   ESMFold2's reference-space semantics.
 - `TriangleAttention` (`triattn.py`): starting-node (row) and ending-node (column) triangular
-  self-attention (`tri_attn_heads`, `tri_attn_head_dim`), dispatching to
-  `cuequivariance_torch.triangle_attention` on CUDA when `backend="auto"`, dtype is in
-  `{fp32, bf16, fp16}`, `head_dim <= 128`, and `head_dim % 8 == 0`, with an fp32-softmax dense
-  reference fallback.
+  self-attention (`tri_attn_heads`, `tri_attn_head_dim`), controlled by **`FoldConfig.trimul_backend`**
+  (`"auto"` or `"reference"`, wired in `PairformerBlock`). On CUDA with `"auto"`, dtype in
+  `{fp32, bf16, fp16}`, `head_dim <= 128`, and `head_dim % 8 == 0`, it dispatches to
+  `cuequivariance_torch.triangle_attention` (passing `kv_lengths` on Blackwell SM100f), falling
+  back to an fp32-softmax dense reference otherwise.
 
-`backend="auto"` selects compiled FlexAttention with block masks on CUDA and the dense oracle on
-CPU (FlexAttention has no CPU backward). Q/K/V dtypes are never changed by these functions.
+For `pair_biased_attention` and `sliding_window_attention`, `FoldConfig.attention_backend="auto"`
+(`"auto" | "flex" | "dense"`) selects compiled FlexAttention with block masks on CUDA and the dense
+oracle on CPU (FlexAttention has no CPU backward). Q/K/V dtypes are never changed by these functions.
 
 **Compilation and shapes.** `_compiled_flex` uses `torch.compile(..., dynamic=False)`, so every
 new `(B, N, dtype)` compiles once (~1 s on a B200). A dynamic-shape graph runs 2–4× slower forward
@@ -140,52 +140,36 @@ inputs_token_width + num_res_types`, `417` by default), and `inference_chunk_siz
     with `single_width`, `single_heads`, and pair-biased gated single attention). `lm_encoder` and
     `coda_blocks` always remain `pair_only`. Under `"pairformer"`, `DiffusionConditioning`
     conditions on `concat[s_trunk, s_inputs]`.
-  - *Norms, dropout, and FFNs:* `norm_type` (`"layernorm"` or `"rmsnorm"`, fp32 internals),
-    `dropout_mode` (`"row_shared"`, `"line"`, or `"none"`), and `pair_ffn_type`, `single_ffn_type`,
-    `diffusion_ffn_type` (`"swiglu"`, `"geglu"`, `"relu2"`, or `"moe"`).
+  - *Norms, dropout, and FFNs:* `norm_type` (`"layernorm"` or `"rmsnorm"`, fp32 internals)
+    switches all `make_fold_norm` sites (`AtomAttention`/`AtomBlock` always use `F.rms_norm`, and
+    `AdaptiveLayerNorm` always uses `F.layer_norm` on `a`, applying `make_fold_norm` only to
+    `cond_norm`); `dropout_mode` (`"row_shared"`, `"line"`, or `"none"`); and `pair_ffn_type`,
+    `single_ffn_type`, `diffusion_ffn_type` (`"swiglu"`, `"geglu"`, `"relu2"`, or `"moe"`).
   - *Geometric MoE (`moe.py`).* Selecting `"moe"` for `pair_ffn_type`, `single_ffn_type`, or
-    `diffusion_ffn_type` replaces the corresponding dense FFN with `GeometricMoE` (shared + top-`k`
-    routed SwiGLU experts with aux-loss-free global and per-group load balancing). `FoldConfig`
-    knobs: `moe_num_shared` (`1`), `moe_num_routed` (`8`), `moe_top_k` (`2`),
-    `moe_expert_hidden_size` (`null`, defaulting to `max(1, ffn_hidden // (num_shared + top_k))`
-    rounded to the nearest multiple of 8, minimum 8, when `ffn_hidden >= 8` to preserve 16-byte BF16
-    alignment for CUDA `F.grouped_mm`),
-    `moe_diversity_floor` (`4.0`), `moe_bias_lr_global` (`1e-3`), `moe_bias_lr_group` (`1e-4`),
-    `moe_bias_leak` (`0.99`), and `moe_bias_clip` (`0.05`). Scope is strictly restricted:
-    `lm_encoder`, `coda_blocks`, `DiffusionConditioning`, `AtomBlock.mlp`, and `ConfidenceHead`
-    always remain dense (`force_dense_ffn=True` or SwiGLU fallback). On CUDA when `width % 8 == 0`
-    and `expert_hidden % 8 == 0`, routed tokens dispatch through BF16 `F.grouped_mm`; otherwise
-    they use an eager loop (passing empty `(0, D)` slices through unused experts so DDP sees every
-    gradient). Routing computes fp32 sigmoid affinities plus detached persistent buffers
-    `bias_global` and `bias_group`, while gating weights use the unbiased affinities only.
-    Per-group diversity floors track effective expert count (`exp(H)`) across 4 1D modality groups
-    (`modality_1d_groups`: protein, DNA, RNA, ligand) for `single_transition` /
-    `DiffusionTransformer` and 14 block-local 2D modality groups (`modality_2d_groups`: 4
-    intra-chain plus 10 unordered inter-chain modality pairs) for `pair_transition`.
-    `moe_checkpoint_context()` suppresses routing-count accumulation during non-reentrant
-    activation-checkpoint replay so each token is counted once per micro-batch.
-    `router` is tagged `_is_output_head = True` so Muon keeps it on AdamW while expert 2D weights
-    use Muon. `FoldTask.after_optimizer_step` calls `sync_and_update_biases` to all-reduce pending
-    routing counts across DDP ranks and update `bias_global`/`bias_group`; both buffers are listed
-    in `_ema_average_buffers`, so EMA averages them right after `after_optimizer_step` and
-    preserves those averages across `sync_ema_buffers`.
+    `diffusion_ffn_type` replaces the dense FFN with `GeometricMoE` (shared + top-`k` routed
+    SwiGLU experts with aux-loss-free global and per-group load balancing; see
+    [config.md](config.md#fold-model-fields-foldmodel) for all `moe_*` defaults). Scope is strictly
+    restricted: `lm_encoder`, `coda_blocks`, `DiffusionConditioning`, `AtomBlock.mlp`, and
+    `ConfidenceHead` always stay dense (`force_dense_ffn=True`). On CUDA when `width % 8 == 0` and
+    `expert_hidden % 8 == 0`, routed tokens dispatch through BF16 `F.grouped_mm`; otherwise they
+    use an eager loop (passing empty `(0, D)` slices through unused experts for DDP). Routing uses
+    fp32 sigmoid affinities plus detached persistent buffers `bias_global` and `bias_group`
+    (unbiased affinities for gating weights), enforcing per-group diversity floors across 4 1D
+    modality groups (`single_transition` / `DiffusionTransformer`) and 14 2D modality groups
+    (`pair_transition`). `moe_checkpoint_context()` prevents double-counting during activation
+    checkpoint replay; `router` stays on AdamW (`_is_output_head = True`) while expert weights use
+    Muon. `FoldTask.after_optimizer_step` calls `sync_and_update_biases` across DDP ranks, and EMA
+    averages both buffers via `_ema_average_buffers`.
   - *Trunk `SITE` / `CONTACT` interaction constraints (`interactions.py`).* Setting
-    `interaction_constraints_enabled = true` (`false` by default) adds
-    `InputsEmbedder.interaction_embedder` with two zero-initialized, bias-free projections
-    (`site_proj`: `2 -> pair_width`, `contact_proj`: `1 -> pair_width`, tagged `_init_zero = True`)
-    over 3 block-local binary float32 channels computed strictly on `row_slice`:
-    `[SITE_forward, SITE_transpose, CONTACT_symmetric]`. Both projections run unconditionally on
-    every forward pass (even when all channels are zero) so DDP `find_unused_parameters=False`
-    stays safe on `mode="none"` batches. During training, `sample_interaction_constraints` draws
-    mutually exclusive obligations from resolved ground-truth heavy atoms (`cutoff = 4.5 Å`,
-    `max_sites = 32`, `max_contacts = 16`, row-tiled `tile = 1024`, honoring
-    `fold.min_distillation_plddt`) across 4 modes controlled by `fold.interaction_none_prob`
-    (`0.5`), `fold.interaction_single_site_prob` (`0.2`), `fold.interaction_random_site_prob`
-    (`0.2`), and `fold.interaction_contact_prob` (`0.1`; the four must sum to `1.0`). Two fp32 hinge
-    losses (`cutoff = 4.5 Å`, zero-hooked to `pred` on empty obligations) supervise satisfaction:
-    `L_SITE = mean_g relu(d_min(g) - cutoff) / cutoff` (`fold.loss_interaction_site`, default
-    `0.0`) and `L_CONTACT = mean_(a,b) relu(d_min(a, b) - cutoff)` (`fold.loss_interaction_contact`,
-    default `0.0`).
+    `interaction_constraints_enabled = true` adds zero-initialized, bias-free `site_proj` (`2 ->
+    pair_width`) and `contact_proj` (`1 -> pair_width`) on `InputsEmbedder` over 3 block-local
+    channels computed on `row_slice`: `[SITE_forward, SITE_transpose, CONTACT_symmetric]`. Both
+    run unconditionally so DDP `find_unused_parameters=False` stays safe on `mode="none"` batches.
+    Training samples obligations from resolved ground-truth heavy atoms (`cutoff = 4.5 Å`,
+    `max_sites = 32`, `max_contacts = 16`, honoring `fold.min_distillation_plddt`) across 4 modes
+    (`fold.interaction_*_prob` summing to `1.0`), supervised by fp32 hinge losses
+    `fold.loss_interaction_site` and `fold.loss_interaction_contact` (knobs in
+    [config.md](config.md#fold-fields-fold)).
   - *Recurrence:* `make_recurrence` selects `recurrence_type`: `"contractive"` (default, learned
     per-channel decay and input matrix with `coda_blocks`), `"residual"` (zero-initialized
     `z_recycle_proj(norm(z_prev))`), or `"none"` (single pass). Under `"pairformer"`, the single
@@ -400,10 +384,10 @@ the sample's augmented centroid so no crystallographic origin leaks into the den
 `σ = 16 · exp(N(−1.2, 1.5))` (sorted per example by `σ` when `edr_enabled=True` so low-noise
 microbatches execute in 1 pass), and denoised in microbatches of `diffusion_microbatch` samples
 (default `4`; each chunk checkpointed when `diffusion_microbatch < diffusion_samples`, sharing the
-precomputed 12-layer DiT `pair_biases` across microbatches). When `confidence_enabled=True` and
-`loss_confidence > 0`, a no-grad `confidence_rollout_steps`-step sampler rollout feeds the
-confidence head on detached trunk outputs; otherwise (Stage-1 skip) both the rollout and confidence
-head forward are skipped completely. Before coordinate, smooth-lDDT, bond, and confidence losses,
+precomputed 12-layer DiT `pair_biases` across microbatches). When `confidence_enabled=True` and `loss_confidence > 0`, a no-grad `confidence_rollout_steps`-step
+sampler rollout (`num_samples=1` per base example) feeds the confidence head on detached trunk
+outputs; otherwise (Stage-1 skip) both the rollout and confidence head forward are skipped
+completely. Before coordinate, smooth-lDDT, bond, and confidence losses,
 two detached fp32 symmetry passes run under `torch.no_grad()`:
 
 - *Chain-permutation alignment (`align_chain_permutations`, `permutation.py`).* When any example
@@ -428,7 +412,10 @@ experimental examples (`~is_distillation`). Setting `fold.freeze_trunk=true` (re
 `confidence_enabled=True` and `fold.loss_confidence > 0`) freezes every non-confidence submodule in
 `.eval()` mode, runs the trunk under `torch.no_grad()`, skips the noisy diffusion training loop, and
 optimizes only `confidence_head`. `FoldTrainOutput` returns the weighted loss, detached per-term
-metrics, valid token count, and example count.
+metrics (`diffusion_mse`, `smooth_lddt`, `distogram`, `confidence`, `plddt`, `pde`, `pae`,
+`resolved`, `bond`, `interaction_site`, `interaction_contact`, `loops`, `sigma_mean`, plus MoE
+`moe_max_bias_abs`, `moe_min_eff_experts`, `moe_mean_eff_experts` when active), valid token count,
+and example count.
 
 **Losses** (`losses.py`; all fp32 with outer autocast disabled, one value per sample, finite on
 empty masks):
@@ -476,31 +463,20 @@ activations (`edr_enabled: False -> True`, allowing missing
 `confidence_head.*` and confidence-only config overrides) while still rejecting incompatible
 architecture changes, unexpected keys, and shape mismatches.
 
-`load_config` automatically layers packaged [`src/oplm/configs/fold/base.yaml`](../src/oplm/configs/fold/base.yaml)
-between `configs/train/base.yaml` and user YAML/CLI overrides whenever `fold:` is non-null (setting
-plain AdamW and μP-reset defaults while leaving any user override free to switch `train.optimizer`
-to `muon` or tune any field), and validates `fold.model.*` keys early against `FoldConfig.__init__`.
-`validate_fold_compat` allows both `adamw` and `muon` and rejects token mode (`train.batch_tokens`).
-Under `train.optimizer=muon`, `partition_optimizer_params` routes parameters by module type and
-attribute tags: 1D/scalar parameters, `nn.Embedding`, identity-initialized recurrence weights
-(`_init_identity` / `input_matrix_continuous`), adaptive norms (`_is_adaln`), sigmoid gates
-(`_is_sigmoid_gate`, including `TriangleMultiplication.proj_in_gate`/`proj_gate`), and tagged output
-heads (`_is_output_head`, including `GeometricMoE.router`) stay on AdamW; remaining 2D hidden
-weights (including MoE experts) use Muon, with `train.muon_per_head=true` orthogonalizing fold
-`q_proj.weight`/`k_proj.weight` per head using the enclosing attention module's `heads` attribute.
-`FoldTask.after_optimizer_step` synchronizes and updates MoE router bias buffers across DDP ranks
-after each optimizer step.
-`train.ema_decay` maintains an EMA of trainable head weights (plus buffers declared in
-`_ema_average_buffers`, such as MoE `bias_global`/`bias_group`) saved as `ema.pt`, exported as
-`hf_ema/` without duplicating the frozen LM (`training.md`, *Fault tolerance*), and evaluated
-in-loop once `n_averaged > 0` (`evaluation.md`, *Scheduling during training*). `flops_per_token`
-is `None` because fold compute varies with crop, loop count, and sample count.
-
-**Pair-width choice.** The pipeline proof compared pair widths 128 and 256 at matched
-steps and compute on CAMEO and CASP14 (pinned evidence at
-[`docs/fold/m2/README.md`](https://github.com/brineylab/oplm/blob/a86b2b3/docs/fold/m2/README.md)):
-at step 20,000, width 256 beat width 128 by `+0.016` pooled TM-score (`95% CI [0.013, 0.020]`),
-selecting **width 256** (`configs/fold/proof-w256.yaml`).
+`load_config` layers [`src/oplm/configs/fold/base.yaml`](../src/oplm/configs/fold/base.yaml)
+automatically whenever `fold:` is set (see [config.md, *Fold fields (`fold.*`)*](config.md#fold-fields-fold)),
+validates `fold.model` keys against `FoldConfig.__init__`, allows both `adamw` and `muon`, and
+rejects token mode (`train.batch_tokens`). Under `train.optimizer=muon`,
+`partition_optimizer_params` keeps 1D/scalar parameters, `nn.Embedding`, `_init_identity`
+recurrence weights, `_is_adaln`, `_is_sigmoid_gate` (`TriangleMultiplication.proj_in_gate`/`proj_gate`),
+and `_is_output_head` (`GeometricMoE.router`) on AdamW while routing remaining 2D hidden weights
+(including MoE experts) to Muon (`train.muon_per_head=true` splits fold `q_proj`/`k_proj` per
+head). `FoldTask.after_optimizer_step` syncs and updates MoE router bias buffers across DDP ranks.
+`train.ema_decay` maintains an EMA of trainable head weights plus `_ema_average_buffers`, exported
+as `hf_ema/` without duplicating the frozen LM ([training.md, *Fault tolerance*](training.md#fault-tolerance))
+and evaluated in-loop once `n_averaged > 0` ([evaluation.md, *Scheduling during training*](evaluation.md#scheduling-during-training)).
+`flops_per_token` is `None`. Pair-width selection (`256` vs `128`) is recorded in
+[methods/fold.md](methods/fold.md).
 
 ## Held-out evaluation
 
@@ -527,11 +503,10 @@ chains). Chains longer than `max_length` (model `lm_max_chain_length`, default `
 than 3 resolved CA atoms are skipped and reported in `TargetCoverage`. `score_result` checks
 coordinate shape equality against `target.coords` directly (no atom-name string re-validation).
 
-**In-training evaluation.** Add a `data.eval` entry with `type: fold_monomer` pointing `path` at a
-`STRUCTURE_SCHEMA` Parquet shard directory (see `configs/fold/proof-w256.yaml`). It shards targets
-across ranks, gathers metrics, and logs `eval/<name>/{tm_score, lddt_ca, lddt, plddt, ptm,
-clash_rate, targets, failed}`. Options: `max_targets`, `max_length`, `num_loops`, `num_steps`,
-`num_samples` (`1`), and `seed` (`0`).
+**In-training evaluation.** Add a `data.eval` entry with `type: fold_monomer` (see
+[config.md, *Eval datasets*](config.md#eval-datasets) for task keys and `configs/fold/proof-w256.yaml`
+for an example). It shards targets across ranks, gathers metrics, and logs
+`eval/<name>/{tm_score, lddt_ca, lddt, plddt, ptm, clash_rate, targets, failed}`.
 
 ### Complex evaluation (`fold_complex`)
 
@@ -558,10 +533,9 @@ multi-chain complexes, `ptm - 100 * has_clash` for monomers), and reports both T
 - **Confidence / clash**: `ptm`, `iptm`, `plddt`, `complex_iplddt`, `clash_rate`, `targets`, and
   `failed`.
 
-**In-training evaluation.** Register a `data.eval` entry with `type: fold_complex` pointing `path`
-at a `STRUCTURE_SCHEMA` v2 Parquet shard directory (`@register_eval_task("fold_complex")`).
-Options: `max_tokens`, `limit`, `num_samples` (`1`), `num_loops`, `num_steps`, `seed` (`0`),
-`pad_to_multiple`, and `compute_dockq` (`true`).
+**In-training evaluation.** Add a `data.eval` entry with `type: fold_complex` pointing `path` at a
+`STRUCTURE_SCHEMA` v2 Parquet shard directory (task keys in
+[config.md, *Eval datasets*](config.md#eval-datasets)).
 
 ### Offline evaluation and comparison
 
@@ -574,122 +548,50 @@ oplm fold eval --model <run>/checkpoint-50000 --weights ema \
     --data cameo=/path/to/cameo --data casp14=/path/to/casp14 --out <dir>
 oplm fold eval --mode complex --model <run>/checkpoint-50000 --weights ema \
     --data complexes=/path/to/complexes --max-tokens 1024 --out <dir>
-oplm fold compare <run-a-eval-dir> <run-b-eval-dir>
+oplm fold compare <run-a-eval-dir> <run-b-eval-dir> --metric tm_score
 ```
 
-`oplm fold compare` reports paired `B − A` differences over shared scored monomer targets with a
-bootstrap 95% CI.
+Key CLI flags (`oplm fold <subcmd> --help`):
+
+- `predict`: `--input`, `--ccd`, `--model`, `--weights {ema,model}`, `--lm`, `--loops`, `--steps`,
+  `--samples`, `--seed`, `--device`, `--out`.
+- `eval`: `--mode {monomer,complex}`, `--model`, `--weights`, `--lm`, `--data`, `--loops`,
+  `--steps`, `--samples`, `--seed`, `--max-length` / `--max-tokens`, `--pad-to-multiple`,
+  `--no-dockq`, `--limit`, `--device`, `--out`.
+- `compare`: **monomer-only** (reads `targets.csv`, not `scores.csv`); reports paired `B − A`
+  differences with bootstrap 95% CIs via `--metric {tm_score,lddt_ca,lddt,plddt,ptm}`,
+  `--target-set`, `--samples`, `--seed`.
 
 ## Inference memory and maximum length
 
-**What to check.** Peak memory on long complexes is governed by *pair units*: one bf16 pair tensor
+Peak memory on long complexes scales with *pair units* — one bf16 pair tensor
 (`L² × pair_width × 2` bytes, with `L` padded to a multiple of 128 on CUDA). From ~1,536 tokens
-upward, peak allocated memory scales as a constant multiple of pair units, so the maximum length
-on a device of `M` GiB is approximately `sqrt(M · 2³⁰ / (units · pair_width · 2))`.
+upward, maximum length on a device of `M` GiB is approximately
+`sqrt(M · 2³⁰ / (units · pair_width · 2))`.
 
-**Current.**
+Current memory bounds are achieved by: row-chunked per-position pair ops (`oplm.fold.ffn.map_rows`),
+per-layer LM gather + commuted `layer_weights` mix, on-demand row-sliced `relpos_fn` / sparse
+`token_bonds` / sparse interaction constraints, bf16 `ConfidenceHead` scoring one sample at a time
+with `return_pair_logits=False`, per-block-band sliding-window `BlockMask`s, Blackwell SM100f
+`kv_lengths` `TriangleAttention`, tiled sparse `< 15 Å` / `< 30 Å` `smooth_lddt`, compacted
+`plddt_loss`, coarse atom bucketing, and `moe_checkpoint` nested loop + block activation
+checkpointing.
 
-*All-atom v1 B200 measurements* (measured at `8533d66` on one NVIDIA B200 with 178.4 GiB, PyTorch
-2.13.0+cu130, `cuequivariance-ops-torch-cu13`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`,
-4-chain protein + RNA + DNA + ligand complexes, `pair_width=256`, `trimul_hidden_width=128`):
+**Memory knobs** (execution footprint only; numerical outputs match unchunked `None` per
+`tests/fold/test_modeling.py::test_inference_chunk_size_matches_unchunked`):
 
-- **5,120-token chunked inference** (`trunk_blocks=12`, `coda_blocks=2`, `diffusion_blocks=8`,
-  `confidence_blocks=4`, `inference_chunk_size=128`, `return_pair_logits=False`): **138.2 GiB**
-  allocated (`18.4 s`) for dense SwiGLU and **138.3 GiB** (`23.1 s`) for pair `GeometricMoE`.
-- **2,048-token checkpointed training** (`batch_size=1`, `trunk_blocks=12`, `diffusion_blocks=8`,
-  `diffusion_samples=4`, `diffusion_microbatch=2`, `confidence_enabled=False`): **110.2 GiB**
-  allocated (`22.6 s`) for `pair_only` contractive and **163.6 GiB** (`34.5 s`) for
-  `pairformer + GeometricMoE` residual with `SITE`/`CONTACT` constraints.
+- `inference_chunk_size` (`FoldConfig`, default `128` rows): runs per-position pair ops
+  (`LanguageModelShim`, `InputsEmbedder`, dense & `GeometricMoE` pair transitions, diffusion pair
+  conditioning/`pair_biases`, confidence input/distance/readout projections) `rows` at a time via
+  `oplm.fold.ffn.map_rows` when gradients are off (`None` disables chunking).
+- `return_pair_logits` (`OplmForFolding.forward` / `ConfidenceHead.forward`, `False` in `fold()`
+  and `fold_complex()`): drops `distogram_logits`, final `pair`, `pae_logits`, and `pde_logits`
+  after computing summary metrics so confidence memory stays independent of `num_samples`.
+- `prefer_expandable_segments` (`oplm.fold.predict`): `oplm fold predict|eval` defaults
+  `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to prevent `L²` allocator fragmentation.
+- Training memory knobs: `fold.atoms_per_token_budget` (`24`), `fold.atom_bucket_multiple` (`512`),
+  and `fold.diffusion_microbatch`.
 
-*24-block dense `pair_only` length-ceiling and crop-scaling reference* (measured at `65bbf5a` on
-one NVIDIA B200 with 178.4 GiB, PyTorch 2.11.0+cu130, cuEquivariance 0.14.0,
-`expandable_segments:True`; raw sweeps archived at
-[`65bbf5a.json`](https://github.com/brineylab/oplm/blob/ddf4c2e/docs/fold/inference-memory/65bbf5a.json)
-and
-[`65bbf5a-training.json`](https://github.com/brineylab/oplm/blob/ddf4c2e/docs/fold/inference-memory/65bbf5a-training.json)):
-
-| Width | Samples | Largest that ran | First OOM | OOM phase | Peak (units) |
-| --- | --- | --- | --- | --- | --- |
-| 256 | 1 | 5632 (167.8 GiB) | 6144 | `lm_encoder` / `parcae.run` | 11 |
-| 256 | 5 | 5632 (167.8 GiB) | 6144 | `lm_encoder` / `parcae.run` | 11 |
-
-At width 256 and 5,632 tokens (`pair_unit_gib = 15.125 GiB`), peak allocated memory is identical
-for 1 and 5 samples (`167.84 GiB`, reserved `169.27 GiB`, `< 0.9%` fragmentation overhead):
-`parcae.run` enters with 2 held units (`inj_pair` and `z0`) and peaks at 11 units (9 units
-transient for fused trimul + residual), `parcae.readout` and `confidence_head.forward` each enter
-with 1 held unit and peak at 10 units (`152.7–152.8 GiB`), and `structure_head.prepare` / `sample`
-peak at 3.8 / 1.8 units (`58.8` / `28.3 GiB`). Compared to the earlier reference at `788fece`
-([`788fece.json`](https://github.com/brineylab/oplm/blob/ddf4c2e/docs/fold/inference-memory/788fece.json):
-width 256 capped at 4,096 tokens / 19 units for `S=1` and 3,072 tokens / 23 units for `S=5`), peak
-memory at 4,096 tokens drops from 149 GiB to 89.2 GiB (`S=1`) and maximum 5-sample length
-increases from 3,072 to 5,632 tokens (+83%).
-
-Single-GPU checkpointed 24-block dense training across crop lengths (same B200 run, width 256,
-`batch_size=1`, `diffusion_samples=8`, `diffusion_microbatch=4`, `loops=3`, `grad_loops=2`,
-protein-only 14 atoms/token at `65bbf5a`; current default `fold.atoms_per_token_budget` is `24`
-with coarse `fold.atom_bucket_multiple` `512`):
-
-| Crop | Peak allocated (GiB) | Peak reserved (GiB) | Step time (s) |
-| --- | --- | --- | --- |
-| 384 | 8.1 | 9.0 | 1.24 |
-| 768 | 24.1 | 26.5 | 4.36 |
-| 1024 | 40.7 | 43.7 | 7.83 |
-| 1280 | 62.0 | 67.0 | 12.19 |
-| 1536 | 88.0 | 93.9 | 17.59 |
-| 1792 | 118.8 | 128.9 | 24.17 |
-| 2048 | 154.3 | 164.8 | 30.84 |
-
-These bounds come from: per-layer LM gather + commuted `layer_weights` mix + row-chunked bf16
-`LanguageModelShim`, on-demand row-sliced `relpos_fn`, sparse `token_bonds`, and sparse
-interaction constraints (no held dense `(B, L, L)` pair inputs), early `lm_z`/`z_init`/`z`
-release, precomputed bf16 DiT `pair_biases` broadcast inside `pair_biased_attention`, bf16
-`ConfidenceHead` base with row-chunked distance/readout projections, token-level contracted
-`plddt_weight`/`resolved_weight` readouts, `return_pair_logits=False` in `fold()` and
-`fold_complex()`, Blackwell SM100f `kv_lengths` `TriangleAttention`, coarse atom-length bucketing
-(`fold.atom_bucket_multiple`), tiled sparse `< 15 Å` / `< 30 Å` `smooth_lddt`, compacted
-`plddt_loss`, and `moe_checkpoint` nested loop + block activation checkpointing.
-
-**How to change it.** Inference memory knobs change execution footprint, not numerical outputs
-(`tests/fold/test_modeling.py::test_inference_chunk_size_matches_unchunked` checks chunked
-`inference_chunk_size=3` directly against unchunked `None`):
-
-- `inference_chunk_size` (`FoldConfig`, default 128 rows): per-position pair work
-  (`LanguageModelShim`, `InputsEmbedder`, dense and `GeometricMoE` pair transitions, diffusion
-  pair conditioning and `pair_biases` projection, confidence input embedder, distance-bin
-  addition, row pooling, and PAE/PDE readouts) runs this many rows at a time when gradients are
-  off (`oplm.fold.trunk.map_rows`). `None` runs whole tensors.
-- `return_pair_logits` (`OplmForFolding.forward` / `ConfidenceHead.forward`, default `True`, set
-  to `False` by `fold()` and `fold_complex()`): omits `distogram_logits`, final `pair`,
-  `pae_logits`, and `pde_logits` after computing scalar/2D summary metrics so confidence memory
-  stays independent of `num_samples`.
-- `oplm fold predict` / `eval` default `PYTORCH_CUDA_ALLOC_CONF` to `expandable_segments:True`
-  unless it is already set (`oplm.fold.predict.prefer_expandable_segments`).
-- Training memory knobs: `fold.atoms_per_token_budget` (default `24`), `fold.atom_bucket_multiple`
-  (default `512`), and `fold.diffusion_microbatch`.
-
-Open work is on the board: the fused trimul's transient (#101) and multi-GPU inference, Fold-CP
-(#105).
-
-**Why and what was ruled out.** The baseline (job 35762, `28c97ac`; archived at
-[`28c97ac-baseline.json`](https://github.com/brineylab/oplm/blob/ddf4c2e/docs/fold/inference-memory/28c97ac-baseline.json))
-peaked at 35 units with one sample and 131 with five; the largest inputs were 4,096 / 2,048 tokens
-(width 128 / 256, one sample) and 2,048 / 1,536 with five. The held pair state was never the
-problem; transients were:
-
-- The SwiGLU pair transition (18 of a pair block's 19 units: fp32 LayerNorm output 4, `gate_up`
-  9, `silu·mul` 8) in every pair stack. Row chunking leaves the fused trimul's 6.
-- The confidence head scored all samples at once (+24 units per sample); it now scores one at a
-  time from a shared coordinate-independent embedding.
-- The confidence pair stack ran on an fp32 pair, so the fused trimul ran in fp32 at twice the
-  memory. It now gets bf16, as the main trunk does. Scored on identical inputs (five ESMFold2
-  fixture cases, released weights, five samples), pLDDT moves by at most 0.0006, PAE by
-  0.004–0.009 Å on average (0.09 Å at most) and pTM by at most 0.0004, with no consistent sign:
-  under 1/30 of an output bin (0.02 pLDDT, 0.5 Å PAE).
-- The atom sliding-window `BlockMask` came from `create_block_mask`, which evaluates the mask on
-  a dense `N × N` grid (14 GiB per sample at 43k atoms); it is now built from per-block key bands.
-- Smaller held tensors: the LM pair (encoded once per prediction now), the fp32 normalized
-  injection, `z0` and the fp32 diffusion conditioning pair, all dropped after their stage.
-- Fragmentation: reserved memory ran 15–25 % above allocated without expandable segments.
-
-Not done: a staged, row-chunked trimul (would remove most of its 6 units but give up the fused
-kernel's speed, #101) and multi-GPU Fold-CP (#105).
+B200 length ceilings, crop-scaling tables, and archived raw sweep JSONs live in
+[methods/fold.md](methods/fold.md). Open items on the board: fused trimul transient (#101) and
+multi-GPU Fold-CP (#105).

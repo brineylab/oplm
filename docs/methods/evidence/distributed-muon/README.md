@@ -64,3 +64,6 @@ parent directory. Discussion: brineylab/oplm#53 and PR #129.
   kernel gate saw between two builds.
 - The traced `Muon.step` column includes profiler overhead; compare it within a pair only.
 - HSDP is not covered: it keeps `torch.optim.Muon` (#128).
+- Subsequent PRs (#178 and #182) replaced the three bf16 `all_reduce` collectives measured above
+  with pipelined async `all_gather_into_tensor` whenever `world * per_rank <= 2 * n_mats` (falling
+  back to `all_reduce` only when ranks outnumber matrices).

@@ -60,8 +60,8 @@ By branch point, `pdb40_2048` (56k / 140k / 252k):
 
 - Eval jobs 35750–35758, one GPU each, oplm at commit 28c97ac; scripts and raw output in
   `~/projects/oplm/mup_redo/coevo_eval/` on the cluster (`results/<arm>.jsonl`).
-- In `results.csv`, `wandb_run`, `config` and `step` identify the training run and checkpoint
-  that was scored; `job_id` and `commit` are the eval job's.
+- In `results.csv`, `wandb_run` and `step` identify the training run and checkpoint that was
+  scored; `job_id` and `commit` are the eval job's.
 - The eval: issue #79, PRs #82 and #86. Metric definitions:
   [evaluation.md](../../../evaluation.md), *Coevolution metrics*.
 

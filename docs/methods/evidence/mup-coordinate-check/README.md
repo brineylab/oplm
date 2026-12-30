@@ -17,11 +17,12 @@ RMS, `delta_rms`, and `update_rms` across every `nn.Linear`, `nn.Embedding`, `Ca
 `OplmBlock`, `final_norm`, and pre-norm `residual_final`, inheriting each recipe's actual optimizer,
 base LR, `adamw_lr_mult`, `mup_output_mult`, and depth exponent (with weight decay zeroed):
 
-- **oplm:** the production recipe (`configs/oplm-production.yaml`: Muon `lr=0.0063`,
+- **oplm:** the production recipe (`src/oplm/configs/model/base.yaml` +
+  `src/oplm/configs/train/base.yaml` at commit `7e43f48`: Muon `lr=0.0063`,
   `muon_adjust_lr_fn=original`, `adamw_lr_mult=0.333`, `mup_output_mult=1.0`, sandwich norm, Canon
   A/B/C/D, `residual_scaling=sqrt_num_layers`).
-- **esmc:** the ESM-C comparison recipe (`configs/esm-c.yaml`: AdamW `lr=0.0008`,
-  `mup_output_mult=0.5`, pre-norm, no Canon, `residual_scaling=esmc`).
+- **esmc:** the ESM-C comparison recipe (`src/oplm/configs/train/esm-c.yaml` at commit `7e43f48`:
+  AdamW `lr=0.0008`, `mup_output_mult=0.5`, pre-norm, no Canon, `residual_scaling=esmc`).
 
 Arms run:
 
@@ -67,17 +68,13 @@ Key details:
   even though total activation `rms` (`1.95×`) and `delta_rms` (`1.83×`) stayed below `2.0×`;
   freezing updates (`lr = 0`) fails on zero-update detection.
 
-`growth.csv` has every module for every arm, and `raw/` has the tool's per-layer, per-step output
-(columns `width`, `depth`, `module`, `step`, `rms`, `delta_rms`, `update_rms`).
+`growth.csv` summarizes every module's `delta_rms` and `update_rms` ratios across all 8 arms.
 
 ## Runs
 
 - Slurm job `14563` on `coreweave-barcelona` (1× NVIDIA B200, PyTorch `2.13.0+cu130`, 522 s),
   flyloft job `mup-coord-check-gpu-011b4a43`, remote path
-  `/mnt/data/flyloft/briney/jobs/mup-coord-check-gpu-011b4a43/out/`.
-- `configs/` holds the recipe config each run was given (`configs/oplm-production.yaml` and
-  `configs/esm-c.yaml`), not a per-width resolved config: the tool builds its own models across the
-  swept widths and depths. These runs do not log to W&B.
+  `/mnt/data/flyloft/briney/jobs/mup-coord-check-gpu-011b4a43/out/`. These runs do not log to W&B.
 - How to run it and how to read it: [mup-lr.md](../../../mup-lr.md), *Run the coordinate check* and
   *Coordinate check*.
 
