@@ -8,7 +8,7 @@ import json
 import math
 import random
 import tempfile
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -360,6 +360,14 @@ def _candidate_cdrh3s(
     return extracted
 
 
+def _invert_hits(hits: Mapping[str, set[str]]) -> dict[str, set[str]]:
+    inverted: dict[str, set[str]] = defaultdict(set)
+    for query_id, target_ids in hits.items():
+        for target_id in target_ids:
+            inverted[target_id].add(query_id)
+    return inverted
+
+
 def screen_against_eval_db(
     meta_paths: Sequence[Path],
     eval_screen_db_dir: Path,
@@ -411,53 +419,59 @@ def screen_against_eval_db(
 
     excluded: set[str] = set()
 
-    # 1. Monomer >= 40%
+    # 1. Monomer >= 40% (eval target as query so predicate matches forward screening)
     mono_targets = _read_fasta(eval_screen_db_dir / "monomer_40.fasta")
     if mono_targets and cand_prot_seqs:
-        hits = find_homologous_hits(
-            cand_prot_seqs,
-            mono_targets,
-            workdir / "monomer_40",
-            min_seq_id=_PROT_ID_CUTOFF,
-            dbtype=1,
-            min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
-            mmseqs=mmseqs,
-            threads=threads,
+        hits = _invert_hits(
+            find_homologous_hits(
+                mono_targets,
+                cand_prot_seqs,
+                workdir / "monomer_40",
+                min_seq_id=_PROT_ID_CUTOFF,
+                dbtype=1,
+                min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
+                mmseqs=mmseqs,
+                threads=threads,
+            )
         )
-        for q_key in hits:
-            excluded.add(key_to_aid[q_key])
+        for cand_key in hits:
+            excluded.add(key_to_aid[cand_key])
 
     # 2. NA >= 80%
     na_targets = _read_fasta(eval_screen_db_dir / "na_80.fasta")
     if na_targets and cand_na_seqs:
-        hits = find_homologous_hits(
-            cand_na_seqs,
-            na_targets,
-            workdir / "na_80",
-            min_seq_id=_NA_ID_CUTOFF,
-            dbtype=2,
-            min_len_mmseqs=_MIN_LEN_NA_SEARCH,
-            mmseqs=mmseqs,
-            threads=threads,
+        hits = _invert_hits(
+            find_homologous_hits(
+                na_targets,
+                cand_na_seqs,
+                workdir / "na_80",
+                min_seq_id=_NA_ID_CUTOFF,
+                dbtype=2,
+                min_len_mmseqs=_MIN_LEN_NA_SEARCH,
+                mmseqs=mmseqs,
+                threads=threads,
+            )
         )
-        for q_key in hits:
-            excluded.add(key_to_aid[q_key])
+        for cand_key in hits:
+            excluded.add(key_to_aid[cand_key])
 
     # 3. Ab-Ag antigen >= 70%
     ag_targets = _read_fasta(eval_screen_db_dir / "abag_antigens_70.fasta")
     if ag_targets and cand_prot_seqs:
-        hits = find_homologous_hits(
-            cand_prot_seqs,
-            ag_targets,
-            workdir / "abag_ag_70",
-            min_seq_id=_ANTIGEN_ID_CUTOFF,
-            dbtype=1,
-            min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
-            mmseqs=mmseqs,
-            threads=threads,
+        hits = _invert_hits(
+            find_homologous_hits(
+                ag_targets,
+                cand_prot_seqs,
+                workdir / "abag_ag_70",
+                min_seq_id=_ANTIGEN_ID_CUTOFF,
+                dbtype=1,
+                min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
+                mmseqs=mmseqs,
+                threads=threads,
+            )
         )
-        for q_key in hits:
-            excluded.add(key_to_aid[q_key])
+        for cand_key in hits:
+            excluded.add(key_to_aid[cand_key])
 
     # 4. Ab-Ag CDR-H3 / VH fallback >= 85%
     cdrh3_path = eval_screen_db_dir / "abag_cdrh3_85.tsv"
@@ -494,18 +508,20 @@ def screen_against_eval_db(
                         break
 
         if vh_targets and cand_prot_seqs:
-            hits = find_homologous_hits(
-                cand_prot_seqs,
-                vh_targets,
-                workdir / "abag_vh_85",
-                min_seq_id=_VH_ID_CUTOFF,
-                dbtype=1,
-                min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
-                mmseqs=mmseqs,
-                threads=threads,
+            hits = _invert_hits(
+                find_homologous_hits(
+                    vh_targets,
+                    cand_prot_seqs,
+                    workdir / "abag_vh_85",
+                    min_seq_id=_VH_ID_CUTOFF,
+                    dbtype=1,
+                    min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
+                    mmseqs=mmseqs,
+                    threads=threads,
+                )
             )
-            for q_key in hits:
-                excluded.add(key_to_aid[q_key])
+            for cand_key in hits:
+                excluded.add(key_to_aid[cand_key])
 
     # 5. Prot-Prot unseen chains & interfaces (>= 40%)
     ppi_path = eval_screen_db_dir / "prot_prot_interfaces.json"
@@ -519,22 +535,24 @@ def screen_against_eval_db(
             if len(pair) == 2
         }
         if ppi_chains:
-            hits = find_homologous_hits(
-                cand_prot_seqs,
-                ppi_chains,
-                workdir / "prot_prot_40",
-                min_seq_id=_PROT_ID_CUTOFF,
-                dbtype=1,
-                min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
-                mmseqs=mmseqs,
-                threads=threads,
+            hits = _invert_hits(
+                find_homologous_hits(
+                    ppi_chains,
+                    cand_prot_seqs,
+                    workdir / "prot_prot_40",
+                    min_seq_id=_PROT_ID_CUTOFF,
+                    dbtype=1,
+                    min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
+                    mmseqs=mmseqs,
+                    threads=threads,
+                )
             )
             chain_hits_by_aid: dict[str, dict[str, set[str]]] = defaultdict(dict)
-            for q_key, t_set in hits.items():
-                aid = key_to_aid[q_key]
+            for cand_key, t_set in hits.items():
+                aid = key_to_aid[cand_key]
                 if t_set & unseen_chain_ids:
                     excluded.add(aid)
-                chain_hits_by_aid[aid][key_to_cid[q_key]] = t_set
+                chain_hits_by_aid[aid][key_to_cid[cand_key]] = t_set
 
             for aid, cid_hits in chain_hits_by_aid.items():
                 if aid in excluded or not eval_ifaces:
@@ -584,21 +602,23 @@ def screen_against_eval_db(
                 )
 
             if pl_targets:
-                hits = find_homologous_hits(
-                    cand_prot_seqs,
-                    pl_targets,
-                    workdir / "prot_ligand_40",
-                    min_seq_id=_PROT_ID_CUTOFF,
-                    dbtype=1,
-                    min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
-                    mmseqs=mmseqs,
-                    threads=threads,
+                hits = _invert_hits(
+                    find_homologous_hits(
+                        pl_targets,
+                        cand_prot_seqs,
+                        workdir / "prot_ligand_40",
+                        min_seq_id=_PROT_ID_CUTOFF,
+                        dbtype=1,
+                        min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
+                        mmseqs=mmseqs,
+                        threads=threads,
+                    )
                 )
-                for q_key, t_set in hits.items():
-                    aid = key_to_aid[q_key]
+                for cand_key, t_set in hits.items():
+                    aid = key_to_aid[cand_key]
                     if aid in excluded:
                         continue
-                    cid = key_to_cid[q_key]
+                    cid = key_to_cid[cand_key]
                     contacts = contacts_by_aid[aid]
                     ligs = ligands_by_aid[aid]
                     contacting_lig_ccds = [
@@ -701,6 +721,7 @@ def run_cluster_and_split(
         train_ligand_entities: set[str] = set()
         train_sabdab_cdrh3s: set[str] = set()
         train_sabdab_vh_seqs: dict[str, str] = {}
+        train_sabdab_vh_seqs_no_h3: dict[str, str] = {}
         train_prot_to_ligands: dict[str, set[str]] = defaultdict(set)
 
         for meta in train_metas:
@@ -733,6 +754,8 @@ def run_cluster_and_split(
                     h_info = chains.get(str(h_asym))
                     if h_info is not None and h_info[1]:
                         train_sabdab_vh_seqs[h_info[1]] = h_info[1]
+                        if not clean_h3:
+                            train_sabdab_vh_seqs_no_h3[h_info[1]] = h_info[1]
 
         train_sabdab_cdrh3_by_len: dict[int, list[str]] = defaultdict(list)
         for h3 in sorted(train_sabdab_cdrh3s):
@@ -743,6 +766,7 @@ def run_cluster_and_split(
         eval_cdrh3_seqs: list[str] = []
         eval_ag_prot_seqs: dict[str, str] = {}
         eval_vh_fallback_seqs: dict[str, str] = {}
+        eval_vh_with_h3_seqs: dict[str, str] = {}
 
         for meta in eval_metas:
             chains = _chain_map(meta)
@@ -759,12 +783,13 @@ def run_cluster_and_split(
                     strict=True,
                 ):
                     clean_h3 = _clean_seq(str(cdrh3))
+                    h_info = chains.get(str(h_asym))
                     if clean_h3:
                         eval_cdrh3_seqs.append(clean_h3)
-                    else:
-                        h_info = chains.get(str(h_asym))
                         if h_info is not None and h_info[1]:
-                            eval_vh_fallback_seqs[h_info[1]] = h_info[1]
+                            eval_vh_with_h3_seqs[h_info[1]] = h_info[1]
+                    elif h_info is not None and h_info[1]:
+                        eval_vh_fallback_seqs[h_info[1]] = h_info[1]
                     for ag_id in (p.strip() for p in str(ag_csv).split(",") if p.strip()):
                         ag_info = chains.get(ag_id)
                         if (
@@ -876,6 +901,16 @@ def run_cluster_and_split(
             eval_vh_fallback_seqs,
             train_sabdab_vh_seqs,
             tmp_root / "search_vh_85",
+            min_seq_id=_VH_ID_CUTOFF,
+            dbtype=1,
+            min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
+            mmseqs=mmseqs,
+            threads=threads,
+        )
+        vh_no_h3_hits_85 = find_homologous_hits(
+            eval_vh_with_h3_seqs,
+            train_sabdab_vh_seqs_no_h3,
+            tmp_root / "search_vh_no_h3_85",
             min_seq_id=_VH_ID_CUTOFF,
             dbtype=1,
             min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
@@ -999,7 +1034,7 @@ def run_cluster_and_split(
                     vh_seq = chains[h_cid][1]
                     vh_fallback = ""
                     if cdrh3:
-                        if _cdrh3_leaks_train(cdrh3):
+                        if _cdrh3_leaks_train(cdrh3) or vh_seq in vh_no_h3_hits_85:
                             continue
                         ab_dedup = f"h3:{eval_cdrh3_clu85.get(cdrh3, cdrh3)}"
                     else:
@@ -1012,9 +1047,16 @@ def run_cluster_and_split(
                     if l_cid:
                         core_kept.add(l_cid)
                     keep_set = set(core_kept)
-                    for lig_cid in ligs:
-                        if any(_pair_contacts(contacts, lig_cid, kc) >= 1 for kc in core_kept):
-                            keep_set.add(lig_cid)
+                    queue = deque(core_kept)
+                    while queue:
+                        curr = queue.popleft()
+                        for lig_cid in ligs:
+                            if (
+                                lig_cid not in keep_set
+                                and _pair_contacts(contacts, curr, lig_cid) >= 1
+                            ):
+                                keep_set.add(lig_cid)
+                                queue.append(lig_cid)
                     keep_sorted = tuple(sorted(keep_set))
                     kept_tok = _kept_tokens(meta, keep_sorted, chains, ligs)
                     if kept_tok > _TEST_MAX_TOKENS:
@@ -1137,7 +1179,7 @@ def run_cluster_and_split(
                         any_leaked = True
                         break
                     scored_ligs.append(lig_cid)
-                    for pcid, _cnt in pocket_prots:
+                    for pcid, cnt in pocket_prots:
                         pseq = chains[pcid][1]
                         p_clu = eval_prot_clu40.get(pseq, pseq)
                         pl_pairs.append((aid, pcid, pseq, lig_ccd))

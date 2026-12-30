@@ -889,7 +889,7 @@ def test_cluster_and_split_cohorts_exclusivity_and_screen_db(
         _make_meta(
             "leak_na",
             release_date="2023-01-01",
-            chains=[{"id": "R", "mol_type": MolType.RNA, "seq": s_eval_na_rna[:8]}],
+            chains=[{"id": "R", "mol_type": MolType.RNA, "seq": s_eval_na_rna}],
         ),
         _make_meta(
             "leak_ag",
@@ -1083,3 +1083,366 @@ def test_valid_test_split_cap_and_small_cohort_ratios(tmp_path: Path, fake_mmseq
     assert len(big_test) == 110
     assert big_valid.isdisjoint(big_test)
     assert all(not eid.startswith("nl") for eid in big_valid)
+
+
+def test_prot_ligand_only_dataset_multi_protein_and_multi_ligand_ranking(
+    tmp_path: Path, fake_mmseqs: str
+) -> None:
+    ccd_path = tmp_path / "ccd_index.parquet"
+    _write_ccd_index(
+        ccd_path,
+        [
+            ("DR1", False, list(range(20))),
+            ("DR2", False, list(range(400, 420))),
+            ("DR3", False, list(range(800, 820))),
+        ],
+    )
+    parsed_dir = tmp_path / "pl_only_parsed"
+    p_a = _make_seq(501, 80)
+    p_b = _make_seq(502, 80)
+    p_a_hom = p_a[:72] + _make_seq(503, 8)
+    rows = [
+        _make_meta(
+            "tpl_train",
+            release_date="2020-01-01",
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": _make_seq(500, 80)},
+                {"id": "X", "mol_type": MolType.LIGAND, "ccd": "DR1", "heavy_atoms": 20},
+            ],
+            contacts=[("A", "X", 10)],
+        ),
+        _make_meta(
+            "epl_multi_hi",
+            release_date="2022-01-01",
+            resolution=1.5,
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": p_a},
+                {"id": "B", "mol_type": MolType.PROTEIN, "seq": p_b},
+                {"id": "D1", "mol_type": MolType.LIGAND, "ccd": "DR2", "heavy_atoms": 20},
+                {"id": "D2", "mol_type": MolType.LIGAND, "ccd": "DR3", "heavy_atoms": 20},
+            ],
+            contacts=[("A", "D1", 18), ("B", "D1", 7), ("B", "D2", 12)],
+        ),
+        # Shares winning (p_a cluster, DR2) dedup key with worse resolution -> deduplicated out.
+        _make_meta(
+            "epl_multi_lo",
+            release_date="2022-01-02",
+            resolution=3.0,
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": p_a_hom},
+                {"id": "D1", "mol_type": MolType.LIGAND, "ccd": "DR2", "heavy_atoms": 20},
+            ],
+            contacts=[("A", "D1", 15)],
+        ),
+    ]
+    _write_meta_parquet(parsed_dir / "meta-00000.parquet", rows)
+
+    summary = run_cluster_and_split(
+        parsed_dir, ccd_path, tmp_path / "pl_only_split", mmseqs=fake_mmseqs
+    )
+    assert summary["reverse_screen_leaked"] == 0
+    by_id = {
+        r["id"]: r
+        for r in pq.read_table(tmp_path / "pl_only_split" / "assignments.parquet").to_pylist()
+    }
+    assert "epl_multi_hi" in by_id
+    assert "epl_multi_lo" not in by_id
+    assert by_id["epl_multi_hi"]["cohort"] == "test_prot_ligand"
+    assert by_id["epl_multi_hi"]["scored_ligand_chains"] == ["D1", "D2"]
+
+
+def test_masked_ambiguous_sequences_do_not_match(tmp_path: Path, fake_mmseqs: str) -> None:
+    # Short query poly-X / poly-N and short target poly-X / poly-N must never hit substring paths.
+    assert not find_homologous_hits(
+        {"qx": "X" * 10},
+        {"tx": "X" * 20},
+        tmp_path / "poly_x_q",
+        min_seq_id=0.40,
+        dbtype=1,
+        min_len_mmseqs=15,
+        mmseqs=fake_mmseqs,
+    )
+    assert not find_homologous_hits(
+        {"qx": "X" * 20},
+        {"tx": "X" * 10},
+        tmp_path / "poly_x_t",
+        min_seq_id=0.40,
+        dbtype=1,
+        min_len_mmseqs=15,
+        mmseqs=fake_mmseqs,
+    )
+    assert not find_homologous_hits(
+        {"qn": "N" * 10},
+        {"tn": "N" * 20},
+        tmp_path / "poly_n_q",
+        min_seq_id=0.80,
+        dbtype=2,
+        min_len_mmseqs=20,
+        mmseqs=fake_mmseqs,
+    )
+    assert not find_homologous_hits(
+        {"qn": "N" * 35},
+        {"tn": "N" * 18},
+        tmp_path / "poly_n_t",
+        min_seq_id=0.80,
+        dbtype=2,
+        min_len_mmseqs=20,
+        mmseqs=fake_mmseqs,
+    )
+
+    # Coverage rounding in _search_short_targets_python: 15 * 0.5 = 7.5 -> ceil is 8 (not 7).
+    pep7 = "ACDEFGH"
+    pep8 = "ACDEFGHI"
+    q15 = f"{pep8}KLMNPQR"
+    assert not find_homologous_hits(
+        {"q15": q15},
+        {"t7": pep7},
+        tmp_path / "cov_7",
+        min_seq_id=0.40,
+        dbtype=1,
+        min_len_mmseqs=15,
+        mmseqs=fake_mmseqs,
+    )
+    hits_8 = find_homologous_hits(
+        {"q15": q15},
+        {"t8": pep8},
+        tmp_path / "cov_8",
+        min_seq_id=0.40,
+        dbtype=1,
+        min_len_mmseqs=15,
+        mmseqs=fake_mmseqs,
+    )
+    assert hits_8.get("q15") == {"t8"}
+
+    # 1-indel short target inside a 16-aa query (len 10 >= ceil(8), 1 deletion -> 1 edit <= 2).
+    indel_hits = find_homologous_hits(
+        {"q16": "WWWWACDEFGHIKLWW"},
+        {"t10_del": "ACDEFGHIKM"},
+        tmp_path / "short_t_indel",
+        min_seq_id=0.80,
+        dbtype=1,
+        min_len_mmseqs=15,
+        mmseqs=fake_mmseqs,
+    )
+    assert indel_hits.get("q16") == {"t10_del"}
+
+
+def test_symmetric_reverse_screen_and_short_eval_targets_caught(
+    tmp_path: Path, fake_mmseqs: str
+) -> None:
+    ccd_path = tmp_path / "ccd_index.parquet"
+    _write_ccd_index(ccd_path, [("SO4", False, [1, 2])])
+
+    # Short/sub-50% train segments embedded inside longer eval chains must pass reverse screen.
+    p6 = "ACDEFG"
+    r6 = "AUGCAU"
+    d120 = _make_seq(600, 120)
+    eval_mono60 = f"{_make_seq(601, 25)}{p6}{_make_seq(602, 29)}"
+    eval_mono300 = f"{_make_seq(603, 90)}{d120}{_make_seq(604, 90)}"
+    eval_rna40 = f"{_make_seq(605, 17, alphabet='ACGU')}{r6}{_make_seq(606, 17, alphabet='ACGU')}"
+
+    # Short eval targets embedded in long distillation candidates must be caught.
+    eval_pep_ag10 = "MNPQRSTVWY"
+    eval_oligo8 = "GCUAUGCG"
+    eval_mono_dom60 = _make_seq(610, 60)
+
+    parsed_dir = tmp_path / "sym_parsed"
+    split_dir = tmp_path / "sym_split"
+    rows = [
+        _make_meta(
+            "tr_p6",
+            release_date="2020-01-01",
+            chains=[{"id": "A", "mol_type": MolType.PROTEIN, "seq": p6}],
+        ),
+        _make_meta(
+            "tr_r6",
+            release_date="2020-01-02",
+            chains=[{"id": "R", "mol_type": MolType.RNA, "seq": r6}],
+        ),
+        _make_meta(
+            "tr_d120",
+            release_date="2020-01-03",
+            chains=[{"id": "A", "mol_type": MolType.PROTEIN, "seq": d120}],
+        ),
+        _make_meta(
+            "ev_mono60",
+            release_date="2022-01-01",
+            chains=[{"id": "A", "mol_type": MolType.PROTEIN, "seq": eval_mono60}],
+        ),
+        _make_meta(
+            "ev_mono300",
+            release_date="2022-01-02",
+            chains=[{"id": "A", "mol_type": MolType.PROTEIN, "seq": eval_mono300}],
+        ),
+        _make_meta(
+            "ev_mono_dom",
+            release_date="2022-01-03",
+            chains=[{"id": "A", "mol_type": MolType.PROTEIN, "seq": eval_mono_dom60}],
+        ),
+        _make_meta(
+            "ev_rna40",
+            release_date="2022-01-04",
+            chains=[{"id": "R", "mol_type": MolType.RNA, "seq": eval_rna40}],
+        ),
+        _make_meta(
+            "ev_oligo8",
+            release_date="2022-01-05",
+            chains=[{"id": "R", "mol_type": MolType.RNA, "seq": eval_oligo8}],
+        ),
+        _make_meta(
+            "ev_ab_pep10",
+            release_date="2022-01-06",
+            chains=[
+                {
+                    "id": "H",
+                    "mol_type": MolType.PROTEIN,
+                    "seq": _make_vh_with_cdrh3(620, "CARDAAYY"),
+                },
+                {"id": "G", "mol_type": MolType.PROTEIN, "seq": eval_pep_ag10},
+            ],
+            contacts=[("H", "G", 8)],
+            is_sabdab=True,
+            sabdab_pairs=[("H", "", "G", "CARDAAYY")],
+        ),
+    ]
+    _write_meta_parquet(parsed_dir / "meta-00000.parquet", rows)
+
+    summary = run_cluster_and_split(parsed_dir, ccd_path, split_dir, mmseqs=fake_mmseqs)
+    assert summary["reverse_screen_leaked"] == 0
+
+    cand_path = tmp_path / "long_distill.parquet"
+    cand_rows = [
+        _make_meta(
+            "distill_ag10",
+            release_date="2023-01-01",
+            chains=[
+                {
+                    "id": "A",
+                    "mol_type": MolType.PROTEIN,
+                    "seq": f"{_make_seq(630, 245)}{eval_pep_ag10}{_make_seq(631, 245)}",
+                }
+            ],
+        ),
+        _make_meta(
+            "distill_oligo8",
+            release_date="2023-01-01",
+            chains=[
+                {
+                    "id": "R",
+                    "mol_type": MolType.RNA,
+                    "seq": (
+                        f"{_make_seq(632, 246, alphabet='ACGU')}{eval_oligo8}"
+                        f"{_make_seq(633, 246, alphabet='ACGU')}"
+                    ),
+                }
+            ],
+        ),
+        _make_meta(
+            "distill_dom60",
+            release_date="2023-01-01",
+            chains=[
+                {
+                    "id": "A",
+                    "mol_type": MolType.PROTEIN,
+                    "seq": f"{_make_seq(634, 220)}{eval_mono_dom60}{_make_seq(635, 220)}",
+                }
+            ],
+        ),
+        _make_meta(
+            "distill_clean",
+            release_date="2023-01-01",
+            chains=[{"id": "A", "mol_type": MolType.PROTEIN, "seq": _make_seq(636, 120)}],
+        ),
+    ]
+    _write_meta_parquet(cand_path, cand_rows)
+
+    excluded = screen_against_eval_db(
+        [cand_path],
+        split_dir / "eval_screen_db",
+        tmp_path / "sym_screen",
+        ccd_index_path=ccd_path,
+        mmseqs=fake_mmseqs,
+    )
+    assert excluded == {"distill_ag10", "distill_oligo8", "distill_dom60"}
+
+
+def test_abag_forward_vh_fallback_and_transitive_glycan_keep_chains(
+    tmp_path: Path, fake_mmseqs: str
+) -> None:
+    ccd_path = tmp_path / "ccd_index.parquet"
+    _write_ccd_index(ccd_path, [("NAG", True, [1, 2]), ("SO4", False, [3, 4])])
+
+    train_vh_no_h3 = _make_seq(700, 120)
+    # >= 85% identity to train_vh_no_h3 while carrying a canonical parsed CDR-H3 motif.
+    eval_vh_leaked = f"{train_vh_no_h3[:95]}CARZZQQFWGQG{train_vh_no_h3[107:]}"
+    parsed_dir = tmp_path / "abag_fix_parsed"
+    split_dir = tmp_path / "abag_fix_split"
+    rows = [
+        _make_meta(
+            "tab_no_h3",
+            release_date="2020-01-01",
+            chains=[
+                {"id": "H", "mol_type": MolType.PROTEIN, "seq": train_vh_no_h3},
+                {"id": "G", "mol_type": MolType.PROTEIN, "seq": _make_seq(701, 90)},
+            ],
+            contacts=[("H", "G", 10)],
+            is_sabdab=True,
+            sabdab_pairs=[("H", "", "G", "")],
+        ),
+        _make_meta(
+            "eab_leaked_vh",
+            release_date="2022-01-01",
+            chains=[
+                {"id": "H", "mol_type": MolType.PROTEIN, "seq": eval_vh_leaked},
+                {"id": "G", "mol_type": MolType.PROTEIN, "seq": _make_seq(702, 90)},
+            ],
+            contacts=[("H", "G", 10)],
+            is_sabdab=True,
+            sabdab_pairs=[("H", "", "G", "CARZZQQF")],
+        ),
+        _make_meta(
+            "eab_glycan_tree",
+            release_date="2022-01-02",
+            chains=[
+                {
+                    "id": "H",
+                    "mol_type": MolType.PROTEIN,
+                    "seq": _make_vh_with_cdrh3(703, "CARDMMYY"),
+                },
+                {"id": "L", "mol_type": MolType.PROTEIN, "seq": _make_seq(704, 100)},
+                {"id": "G", "mol_type": MolType.PROTEIN, "seq": _make_seq(705, 90)},
+                {
+                    "id": "N1",
+                    "mol_type": MolType.LIGAND,
+                    "ccd": "NAG",
+                    "heavy_atoms": 14,
+                    "is_saccharide": True,
+                },
+                {
+                    "id": "N2",
+                    "mol_type": MolType.LIGAND,
+                    "ccd": "NAG",
+                    "heavy_atoms": 14,
+                    "is_saccharide": True,
+                },
+                {"id": "Z", "mol_type": MolType.PROTEIN, "seq": _make_seq(706, 70)},
+                {"id": "Q", "mol_type": MolType.LIGAND, "ccd": "SO4", "heavy_atoms": 5},
+            ],
+            contacts=[
+                ("H", "L", 20),
+                ("H", "G", 12),
+                ("G", "N1", 4),
+                ("N1", "N2", 3),
+                ("Z", "Q", 2),
+            ],
+            is_sabdab=True,
+            sabdab_pairs=[("H", "L", "G", "CARDMMYY")],
+        ),
+    ]
+    _write_meta_parquet(parsed_dir / "meta-00000.parquet", rows)
+
+    summary = run_cluster_and_split(parsed_dir, ccd_path, split_dir, mmseqs=fake_mmseqs)
+    assert summary["reverse_screen_leaked"] == 0
+    by_id = {r["id"]: r for r in pq.read_table(split_dir / "assignments.parquet").to_pylist()}
+    assert "eab_leaked_vh" not in by_id
+    assert by_id["eab_glycan_tree"]["ab_ag_keep_chains"] == ["G", "H", "L", "N1", "N2"]

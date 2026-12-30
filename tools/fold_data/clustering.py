@@ -231,7 +231,7 @@ def _short_query_matches_target(
     max_edits = lq - min_matches
     if lt < min_matches:
         return False
-    if q in t:
+    if ambig not in q and q in t:
         return True
 
     if seed_positions and lt >= lq:
@@ -369,19 +369,25 @@ def _search_short_targets_python(
     for q_raw in long_queries:
         q = _norm_for_cmp(q_raw, dbtype)
         lq = len(q)
-        max_len_for_cov = int(lq * _QUERY_COV_THRESHOLD)
+        min_len_for_cov = math.ceil(lq * _QUERY_COV_THRESHOLD - 1e-9)
         for t_raw, t_norm in zip(short_targets, norm_targets, strict=True):
             lt = len(t_norm)
-            if lt < max_len_for_cov:
+            if lt < min_len_for_cov:
                 continue
             min_matches = math.ceil((min_seq_id - 1e-9) * lt)
-            if t_norm in q:
+            max_edits = lt - min_matches
+            if ambig not in t_norm and t_norm in q:
                 matches.append((q_raw, t_raw))
                 continue
+            matched = False
             for q_start in range(lq - lt + 1):
                 if _ungapped_matches(t_norm, q, q_start, ambig) >= min_matches:
-                    matches.append((q_raw, t_raw))
+                    matched = True
                     break
+            if not matched and max_edits > 0:
+                matched = _semi_global_within_edits(t_norm, q, max_edits, ambig)
+            if matched:
+                matches.append((q_raw, t_raw))
     return matches
 
 
