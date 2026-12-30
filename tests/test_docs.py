@@ -32,9 +32,7 @@ RETIRED: list[str] = [
     "docs/perf/",
     "TODOS.md",
     "OVERVIEW.md",
-    "docs/fold/m1",
-    "docs/fold/m2",
-    "docs/fold/review-2026-11-17",
+    "docs/fold/",
     "proof-w128",
 ]  # tasks append retired doc names as they delete them
 # New docs are lowercase; the old uppercase docs (about to be deleted) are never checked.
