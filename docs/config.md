@@ -622,6 +622,7 @@ top-level `model.*` block (the MLM architecture) is not used.
 | `fold.ligand_mse_weight` | `float` | `10.0` | Per-atom diffusion MSE and rigid-alignment weight for `MolType.LIGAND` atoms; finite and `≥ 0`. |
 | `fold.min_distillation_plddt` | `float` | `0.7` | Minimum per-atom reference pLDDT (`[0, 1]`) required to supervise coordinate and distance losses on distillation examples (`is_distillation=True`). |
 | `fold.freeze_trunk` | `bool` | `false` | Freeze every non-confidence submodule in `.eval()` mode, run the trunk under `torch.no_grad()`, skip the noisy diffusion training loop, and train only `confidence_head`. Requires `fold.loss_confidence > 0` and `confidence_enabled=true`. |
+| `fold.use_sampling_weights` | `bool` | `true` | Enable exact-marginal within-row-group replacement sampling from the optional `sampling_weight` Parquet column in `StructureDataset` (see [fold.md, *Training data*](fold.md#training-data)). |
 
 When a non-null `fold:` block is present, `load_config` automatically layers packaged
 [`src/oplm/configs/fold/base.yaml`](../src/oplm/configs/fold/base.yaml) (plain AdamW, μP resets,

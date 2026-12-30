@@ -586,8 +586,9 @@ rather than `accelerator.prepare()`, preventing Accelerate's `IterableDatasetSha
 double-sharding to `1/N²` (and injecting CPU `valid_tokens` on unpacked dict batches).
 
 Two task-specific Parquet pipelines also subclass `ShardedProteinDataset`: `StructureDataset`
-(`STRUCTURE_SCHEMA` v2 all-atom complexes, see [fold.md, *Training data*](fold.md#training-data))
-and `EvoPairDataset` (Layer 2 evolutionary pairs, see [evo.md, *Recipe*](evo.md#recipe)).
+(`STRUCTURE_SCHEMA` v2 all-atom complexes, curated by `tools/fold_data/`; see
+[fold.md, *Training data*](fold.md#training-data)) and `EvoPairDataset` (Layer 2 evolutionary pairs,
+built by `tools/evo_data/`; see [evo.md, *Recipe*](evo.md#recipe)).
 
 ## Tokenizer
 
