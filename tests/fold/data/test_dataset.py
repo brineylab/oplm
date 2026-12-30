@@ -5,11 +5,13 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import torch
 from torch.utils.data import DataLoader
 
+from oplm.config import FoldRunConfig
 from oplm.data import train_data_fingerprint
 from oplm.data.sequence.dataset import InterleavedDataset
 from oplm.fold.data.collate import collate_rows
@@ -303,3 +305,136 @@ def test_refill_epoch_seed_produces_distinct_crops_and_rotations(
     resumed.set_resume_skip(batches_in_epoch=3, per_rank_batch=1, num_workers=1)
     suffix = [(row_id, tuple(res_idx), h) for row_id, res_idx, h in stream(resumed)]
     assert suffix == full[3:]
+
+
+def _repeat_row_table(base_row: pa.Table, count: int) -> pa.Table:
+    """Build a ``count``-row table repeating ``base_row`` with distinct underscore-free IDs."""
+    cols: dict[str, pa.Array] = {}
+    for name in base_row.schema.names:
+        if name == "id":
+            cols[name] = pa.array([f"row{i:02d}" for i in range(count)], type=pa.string())
+        else:
+            vals = base_row.column(name).to_pylist() * count
+            cols[name] = pa.array(vals, type=base_row.schema.field(name).type)
+    return pa.table(cols, schema=base_row.schema)
+
+
+def test_column_projection_skips_extra_provenance_columns(
+    tmp_path: Path, single_process: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = pq.read_table(STRUCTURES_PARQUET)
+    table = table.append_column(
+        "provenance_blob", pa.array(["extra"] * table.num_rows, type=pa.string())
+    )
+    shard = tmp_path / "with_prov.parquet"
+    pq.write_table(table, shard, row_group_size=3)
+
+    requested_columns: list[object] = []
+    orig_read_rg = pq.ParquetFile.read_row_group
+
+    def _spy(self: pq.ParquetFile, *args: object, **kwargs: object) -> pa.Table:
+        requested_columns.append(kwargs.get("columns"))
+        return orig_read_rg(self, *args, **kwargs)  # ty: ignore[invalid-argument-type]
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", _spy)
+    ds = StructureDataset(shard, crop_size=16, seed=0)
+    ds.set_epoch(0)
+    rows = list(ds)
+    assert len(rows) == 6
+    assert requested_columns
+    for cols in requested_columns:
+        assert cols is not None
+        assert "provenance_blob" not in cols  # ty: ignore[unsupported-operator]
+    for r in rows:
+        assert r["example"].features.num_tokens > 0
+
+
+def test_sampling_weight_exact_marginal_resume_and_decorrelation(
+    tmp_path: Path, single_process: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = pq.read_table(STRUCTURES_PARQUET).slice(5, 1)  # 4hhb (4 chains, many distinct crops)
+    table = _repeat_row_table(base, 16)
+    weights = [1.0] + [0.05] * 15
+    table = table.append_column("sampling_weight", pa.array(weights, type=pa.float64()))
+    shard = tmp_path / "weighted.parquet"
+    pq.write_table(table, shard, row_group_size=16)
+
+    ds = StructureDataset(shard, crop_size=16, seed=7)
+    row0_draws = 0
+    total_draws = 0
+    saw_multi_row0 = False
+    for epoch in range(40):
+        ds.set_epoch(epoch)
+        epoch_rows = stream(ds)
+        assert len(epoch_rows) == 16
+        row0_variants = [
+            (tuple(res_idx), conf_hash)
+            for rid, res_idx, conf_hash in epoch_rows
+            if rid.startswith("row00_")
+        ]
+        row0_draws += len(row0_variants)
+        total_draws += len(epoch_rows)
+        if len(row0_variants) >= 2:
+            saw_multi_row0 = True
+            assert len(set(row0_variants)) == len(row0_variants)
+
+    expected_share = 1.0 / sum(weights)  # 1.0 / 1.75 ≈ 0.5714
+    assert saw_multi_row0
+    assert abs((row0_draws / total_draws) - expected_share) <= 0.05
+
+    # drop_remainder=True across 2 simulated ranks yields identical counts (8 each).
+    ds_drop = StructureDataset(shard, crop_size=16, seed=7, drop_remainder=True)
+    ds_drop.set_epoch(0)
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    rank_counts: list[int] = []
+    for rank in range(2):
+        monkeypatch.setenv("RANK", str(rank))
+        rank_counts.append(len(list(ds_drop)))
+    assert rank_counts == [8, 8]
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+
+    # set_resume_skip(batches_in_epoch=2, per_rank_batch=2, num_workers=1) == stream[4:].
+    baseline = StructureDataset(shard, crop_size=16, seed=7)
+    baseline.set_epoch(3)
+    expected = stream(baseline)
+    resumed = StructureDataset(shard, crop_size=16, seed=7)
+    resumed.set_epoch(3)
+    resumed.set_resume_skip(batches_in_epoch=2, per_rank_batch=2, num_workers=1)
+    assert stream(resumed) == expected[4:]
+
+    # use_sampling_weights=False reverts to exact 1-each uniform sampling.
+    ds_unif = StructureDataset(shard, crop_size=16, seed=7, use_sampling_weights=False)
+    ds_unif.set_epoch(0)
+    unif_ids = sorted(rid.split("_")[0] for rid, _, _ in stream(ds_unif))
+    assert unif_ids == [f"row{i:02d}" for i in range(16)]
+
+
+def test_sampling_weight_degenerate_all_zero_and_nan_falls_back_uniform(
+    tmp_path: Path, single_process: None
+) -> None:
+    table = pq.read_table(STRUCTURES_PARQUET)
+    bad_weights = [0.0, float("nan"), -1.0, 0.0, 0.0, 0.0]
+    table = table.append_column("sampling_weight", pa.array(bad_weights, type=pa.float64()))
+    shard = tmp_path / "degenerate.parquet"
+    pq.write_table(table, shard, row_group_size=6)
+
+    ds = StructureDataset(shard, crop_size=16, seed=0)
+    ds.set_epoch(0)
+    rows = list(ds)
+    assert len(rows) == 6
+    assert sorted(str(r["id"]).split("_")[0] for r in rows) == [
+        "1crn",
+        "1ejg",
+        "1jb6",
+        "1l2y",
+        "2ds7",
+        "4hhb",
+    ]
+
+
+def test_fold_run_config_validates_use_sampling_weights() -> None:
+    assert FoldRunConfig().use_sampling_weights is True
+    assert FoldRunConfig(use_sampling_weights=False).use_sampling_weights is False
+    with pytest.raises(ValueError, match="use_sampling_weights"):
+        FoldRunConfig(use_sampling_weights=1)  # ty: ignore[invalid-argument-type]

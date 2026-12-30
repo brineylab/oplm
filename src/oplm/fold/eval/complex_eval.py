@@ -30,6 +30,7 @@ from oplm.fold.diffusion import weighted_rigid_align
 from oplm.fold.eval.targets import TargetCoverage
 from oplm.fold.losses import _parse_csr_sym_groups
 from oplm.fold.modeling_fold import FoldOutput
+from oplm.fold.permutation import align_chain_permutations, build_homomer_reference
 from oplm.fold.trunk import fp32_autocast_off
 
 if TYPE_CHECKING:
@@ -87,6 +88,7 @@ class ComplexEvalTarget:
     target_set: str
     entry_id: str
     complex: MolecularComplex
+    scored_ligand_chains: tuple[str, ...] | None = None
 
     @property
     def key(self) -> str:
@@ -257,15 +259,27 @@ def load_complex_targets(
     loaded: list[ComplexEvalTarget | None] = [None] * len(eligible)
     prev_shard: int | None = None
     pf_sel: pq.ParquetFile | None = None
+    has_scored_col = False
     for shard_idx, rg_idx in sorted(by_rg):
         if shard_idx != prev_shard:
             pf_sel = pq.ParquetFile(shards[shard_idx])
+            has_scored_col = "scored_ligand_chains" in pf_sel.schema_arrow.names
             prev_shard = shard_idx
         assert pf_sel is not None
         rg_table = pf_sel.read_row_group(rg_idx)
+        scored_col = rg_table.column("scored_ligand_chains") if has_scored_col else None
         for out_idx, row_idx in by_rg[(shard_idx, rg_idx)]:
             comp = _copy_complex(table_row_to_complex(rg_table, row_idx))
-            loaded[out_idx] = ComplexEvalTarget(target_set=name, entry_id=comp.id, complex=comp)
+            scored_chains: tuple[str, ...] | None = None
+            if scored_col is not None:
+                raw = scored_col[row_idx].as_py()
+                scored_chains = None if raw is None else tuple(str(x) for x in raw)
+            loaded[out_idx] = ComplexEvalTarget(
+                target_set=name,
+                entry_id=comp.id,
+                complex=comp,
+                scored_ligand_chains=scored_chains,
+            )
         del rg_table
 
     targets = [t for t in loaded if t is not None]
@@ -672,16 +686,33 @@ def score_complex_target(
         atom_mol = f.mol_type[0, f.atom_to_token[0]][real].long()
         polymer_heavy = (atom_mol != int(MolType.LIGAND)) & (atom_elem > 1)
 
-        ligand_specs: list[tuple[Tensor, Tensor, list[Tensor]]] = []
+        hom_ref = build_homomer_reference(comp, comp)
+        if hom_ref is not None:
+            aligned_ref_coords, aligned_ref_res, _ = align_chain_permutations(
+                coords_all,
+                ref_coords.unsqueeze(0),
+                ref_resolved.unsqueeze(0),
+                torch.ones((1, comp.num_atoms), dtype=torch.float32),
+                [hom_ref],
+            )
+        else:
+            aligned_ref_coords = ref_coords.unsqueeze(0).expand(coords_all.shape[0], -1, -1)
+            aligned_ref_res = ref_resolved.unsqueeze(0).expand(coords_all.shape[0], -1)
+
+        ligand_specs: list[tuple[Tensor, list[Tensor]]] = []
         for c_idx, ch in enumerate(comp.chains):
             if ch.mol_type != MolType.LIGAND:
                 continue
-            lig_atoms = ((atom_asym == c_idx) & (atom_elem > 1)).nonzero(as_tuple=True)[0]
-            if lig_atoms.numel() == 0:
+            if (
+                target.scored_ligand_chains is not None
+                and ch.chain_id not in target.scored_ligand_chains
+            ):
                 continue
-            pocket = _pocket_mask_for_ligand(ref_coords, ref_resolved, polymer_heavy, lig_atoms)
+            lig_atoms = ((atom_asym == c_idx) & (atom_elem > 1)).nonzero(as_tuple=True)[0]
+            if lig_atoms.numel() < 2:
+                continue
             sym_perms = _ligand_sym_perms(comp, lig_atoms)
-            ligand_specs.append((lig_atoms, pocket, sym_perms))
+            ligand_specs.append((lig_atoms, sym_perms))
 
         n_poly_chains = sum(1 for ch in comp.chains if ch.mol_type != MolType.LIGAND)
         run_dockq = settings.compute_dockq and n_poly_chains >= 2 and _has_dockq()
@@ -706,18 +737,28 @@ def score_complex_target(
                 )
             for s in range(coords_all.shape[0]):
                 pred_s = coords_all[s]
+                ref_coords_s = aligned_ref_coords[s]
+                ref_resolved_s = aligned_ref_res[s]
                 clash_s = bool(has_clash_all[s].item())
                 b_vals: list[float] = []
                 l_vals: list[float] = []
                 ok_vals: list[float] = []
-                for lig_atoms, pocket, sym_perms in ligand_specs:
+                for lig_atoms, sym_perms in ligand_specs:
+                    pocket_s = _pocket_mask_for_ligand(
+                        ref_coords_s, ref_resolved_s, polymer_heavy, lig_atoms
+                    )
                     b = bisy_rmsd(
-                        pred_s, ref_coords, ref_resolved, pocket, lig_atoms, sym_perms=sym_perms
+                        pred_s,
+                        ref_coords_s,
+                        ref_resolved_s,
+                        pocket_s,
+                        lig_atoms,
+                        sym_perms=sym_perms,
                     )
                     l_score = lddt_pli(
                         pred_s,
-                        ref_coords,
-                        ref_resolved,
+                        ref_coords_s,
+                        ref_resolved_s,
                         polymer_heavy,
                         lig_atoms,
                         sym_perms=sym_perms,

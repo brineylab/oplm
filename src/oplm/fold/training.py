@@ -402,6 +402,7 @@ class FoldTask:
                 shuffle_rows=cfg.data.shuffle_rows,
                 drop_remainder=cfg.data.drop_last,
                 atom_pad_multiple=atom_pad_multiple,
+                use_sampling_weights=run.use_sampling_weights,
             )
             for entry in entries
         ]

@@ -3,7 +3,9 @@
 Standard Bondi (1964) / Mantina et al. (2009) / Alvarez (2013) van der Waals radii (Å) are used
 for heavy-atom overlap checks (hydrogen and padding atoms are excluded). Unannotated disulfide
 bonds (~2.03 Å) are permitted by checking S–S pairs against ``ss_min_dist`` (1.03 Å) rather than
-the van der Waals overlap cutoff (2 × 1.80 − 1.50 = 2.10 Å).
+the van der Waals overlap cutoff (2 × 1.80 − 1.50 = 2.10 Å). Inter-chain pairs containing a metal
+atom are checked against ``metal_min_dist`` (1.30 Å) so coordination bonds pass while severe
+collapses are still flagged.
 """
 
 from __future__ import annotations
@@ -61,6 +63,27 @@ VDW_RADII: tuple[float, ...] = (
     2.00, 2.00, 2.00, 2.00, 2.00, 2.00, 2.00, 2.00, 2.00, 2.00, 2.00, 2.00, 2.00, 2.00, 2.00,
     1.70, 1.70, 1.70, 1.70, 1.70, 1.70, 1.70, 1.70, 1.70,
 )  # fmt: skip
+
+_METAL_ELEMENTS: frozenset[int] = frozenset(
+    (
+        3,
+        4,
+        11,
+        12,
+        13,
+        19,
+        20,
+        *range(21, 31),
+        37,
+        38,
+        *range(39, 49),
+        55,
+        56,
+        *range(57, 72),
+        *range(72, 81),
+    )
+)
+_METAL_LOOKUP: tuple[bool, ...] = tuple(z in _METAL_ELEMENTS for z in range(len(VDW_RADII)))
 
 
 def element_symbol(atomic_number: int) -> str:
@@ -134,21 +157,30 @@ def compute_has_clash(
     atom_bonds_mask: Tensor | None = None,
     overlap_tolerance: float = 1.5,
     ss_min_dist: float = 1.03,
+    metal_min_dist: float = 1.30,
     tile: int = 1024,
 ) -> Tensor:
     """Flag samples with any non-bonded inter-chain heavy-atom steric clash ``(N,) bool``.
 
     Checks upper-triangle tiled pairs of valid heavy atoms (``ref_element > 1``) on distinct
     chains (``asym_id``), avoiding any ``(N, A, A)`` or ``(N, L, L)`` allocation. A pair clashes
-    when its distance is strictly below ``max(r_vdw_i + r_vdw_j - overlap_tolerance, 0)``, or
-    strictly below ``ss_min_dist`` when both atoms are sulfur (``atomic_number == 16``), unless
-    excluded by an explicit masked-in bond in ``atom_bonds_*`` or ``token_bonds_*`` (undirected).
-    Base-batch ``(B, ...)`` tensors are broadcast to ``N = coords.shape[0]``.
+    when its distance is strictly below ``max(r_vdw_i + r_vdw_j - overlap_tolerance, 0)``,
+    strictly below ``ss_min_dist`` when both atoms are sulfur (``atomic_number == 16``), or
+    strictly below ``metal_min_dist`` when either atom is a metal (with ``ss_min_dist`` taking
+    precedence for S–S pairs), unless excluded by an explicit masked-in bond in ``atom_bonds_*``
+    or ``token_bonds_*`` (undirected). Base-batch ``(B, ...)`` tensors are broadcast to
+    ``N = coords.shape[0]``.
     """
     if not math.isfinite(overlap_tolerance) or overlap_tolerance < 0.0:
         raise ValueError(f"overlap_tolerance must be finite and >= 0; got {overlap_tolerance!r}")
     if not math.isfinite(ss_min_dist) or ss_min_dist <= 0.0:
         raise ValueError(f"ss_min_dist must be finite and > 0; got {ss_min_dist!r}")
+    if (
+        isinstance(metal_min_dist, bool)
+        or not math.isfinite(metal_min_dist)
+        or metal_min_dist <= 0.0
+    ):
+        raise ValueError(f"metal_min_dist must be finite and > 0; got {metal_min_dist!r}")
     if isinstance(tile, bool) or tile < 1:
         raise ValueError(f"tile must be >= 1; got {tile!r}")
     tok_triplet = _validate_bond_triplet(
@@ -172,7 +204,9 @@ def compute_has_clash(
         safe_a2t = torch.where(valid_heavy, a2t.long(), 0)
         atom_asym = asym.gather(1, safe_a2t)
         vdw_table = torch.tensor(VDW_RADII, dtype=torch.float32, device=device)
+        metal_table = torch.tensor(_METAL_LOOKUP, dtype=torch.bool, device=device)
         ss_t = torch.tensor(float(ss_min_dist), dtype=torch.float32, device=device)
+        metal_t = torch.tensor(float(metal_min_dist), dtype=torch.float32, device=device)
         tol = float(overlap_tolerance)
         stride_a = max(A, 1)
         stride_l = max(L, 1)
@@ -189,6 +223,7 @@ def compute_has_clash(
             e_c = elem_l[n, idx]
             r_idx = torch.where(e_c < len(VDW_RADII), e_c, 0)
             r_c = vdw_table[r_idx]
+            m_c = metal_table[r_idx]
             tok_c: Tensor | None = None
             keys_loaded = False
             atom_keys: Tensor | None = None
@@ -197,10 +232,16 @@ def compute_has_clash(
 
             for i0 in range(0, k, tile):
                 i1 = min(i0 + tile, k)
-                ci, ai, ei, ri = c[i0:i1], asym_c[i0:i1], e_c[i0:i1], r_c[i0:i1]
+                ci, ai, ei, ri, mi = c[i0:i1], asym_c[i0:i1], e_c[i0:i1], r_c[i0:i1], m_c[i0:i1]
                 for j0 in range(i0, k, tile):
                     j1 = min(j0 + tile, k)
-                    cj, aj, ej, rj = c[j0:j1], asym_c[j0:j1], e_c[j0:j1], r_c[j0:j1]
+                    cj, aj, ej, rj, mj = (
+                        c[j0:j1],
+                        asym_c[j0:j1],
+                        e_c[j0:j1],
+                        r_c[j0:j1],
+                        m_c[j0:j1],
+                    )
                     diff_chain = ai[:, None] != aj[None, :]
                     if i0 == j0:
                         pos = torch.arange(i1 - i0, device=device)
@@ -208,7 +249,9 @@ def compute_has_clash(
                     if not bool(diff_chain.any()):
                         continue
                     is_ss = (ei[:, None] == 16) & (ej[None, :] == 16)
-                    thresh = torch.where(is_ss, ss_t, (ri[:, None] + rj[None, :] - tol).clamp(0.0))
+                    is_metal = mi[:, None] | mj[None, :]
+                    vdw_thresh = (ri[:, None] + rj[None, :] - tol).clamp(0.0)
+                    thresh = torch.where(is_ss, ss_t, torch.where(is_metal, metal_t, vdw_thresh))
                     d2 = ((ci[:, None, :] - cj[None, :, :]) ** 2).sum(-1)
                     hit = diff_chain & (d2 < thresh * thresh)
                     if not bool(hit.any()):

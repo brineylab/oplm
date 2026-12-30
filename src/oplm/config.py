@@ -673,6 +673,7 @@ class FoldRunConfig:
     ligand_mse_weight: float = 10.0
     min_distillation_plddt: float = 0.7
     freeze_trunk: bool = False
+    use_sampling_weights: bool = True
 
     def __post_init__(self) -> None:
         """Validate the block (LM name, crop size, bucketing, probabilities, counts, weights)."""
@@ -744,6 +745,10 @@ class FoldRunConfig:
             )
         if not isinstance(self.freeze_trunk, bool):
             raise ValueError(f"fold.freeze_trunk must be a bool, got {self.freeze_trunk!r}")
+        if not isinstance(self.use_sampling_weights, bool):
+            raise ValueError(
+                f"fold.use_sampling_weights must be a bool, got {self.use_sampling_weights!r}"
+            )
         if self.freeze_trunk and self.loss_confidence <= 0.0:
             raise ValueError(
                 "fold.freeze_trunk=true requires fold.loss_confidence > 0 "

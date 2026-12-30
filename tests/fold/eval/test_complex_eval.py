@@ -602,3 +602,246 @@ def test_complex_score_csv_round_trip_and_summarize(tmp_path: Path) -> None:
     assert summary["dockq"] == pytest.approx(0.5)
     assert summary["oracle_bisy_rmsd"] == pytest.approx(1.5)
     assert math.isnan(summarize_complex_scores([])["bisy_rmsd"])
+
+
+def _append_ligand_chain(
+    base: MolecularComplex,
+    chain_id: str,
+    entity_id: int,
+    sym_id: int,
+    coords: np.ndarray,
+    atom_names: tuple[str, ...],
+    elements: tuple[int, ...],
+) -> MolecularComplex:
+    n_atoms = base.num_atoms
+    n_toks = base.num_tokens
+    m = coords.shape[0]
+    chain_idx = len(base.chains)
+    lig_atom_indices = np.arange(n_atoms, n_atoms + m, dtype=np.int32)
+    ref_pos = coords - coords.mean(axis=0, keepdims=True)
+    name_chars = np.asarray([encode_atom_name(n) for n in atom_names], dtype=np.uint8)
+    elem_arr = np.asarray(elements, dtype=np.uint8)
+    return MolecularComplex(
+        id=base.id,
+        is_distillation=base.is_distillation,
+        token_res_type=np.concatenate(
+            [base.token_res_type, np.full(m, UNK_RES_TYPE, dtype=np.int8)]
+        ),
+        token_mol_type=np.concatenate(
+            [base.token_mol_type, np.full(m, int(MolType.LIGAND), dtype=np.int8)]
+        ),
+        token_asym_id=np.concatenate([base.token_asym_id, np.full(m, chain_idx, dtype=np.int32)]),
+        token_entity_id=np.concatenate(
+            [base.token_entity_id, np.full(m, entity_id, dtype=np.int32)]
+        ),
+        token_sym_id=np.concatenate([base.token_sym_id, np.full(m, sym_id, dtype=np.int32)]),
+        token_residue_index=np.concatenate([base.token_residue_index, np.zeros(m, dtype=np.int32)]),
+        token_center_atom=np.concatenate([base.token_center_atom, lig_atom_indices]),
+        token_rep_atom=np.concatenate([base.token_rep_atom, lig_atom_indices]),
+        token_atom_start=np.concatenate([base.token_atom_start, lig_atom_indices]),
+        token_atom_count=np.concatenate([base.token_atom_count, np.ones(m, dtype=np.int32)]),
+        token_frame_atoms=np.concatenate(
+            [base.token_frame_atoms, np.zeros((m, 3), dtype=np.int32)], axis=0
+        ),
+        token_frame_valid=np.concatenate([base.token_frame_valid, np.zeros(m, dtype=np.bool_)]),
+        token_lm_pos=np.concatenate([base.token_lm_pos, np.full(m, -1, dtype=np.int32)]),
+        atom_coords=np.concatenate([base.atom_coords, coords.astype(np.float32)], axis=0),
+        atom_resolved=np.concatenate([base.atom_resolved, np.ones(m, dtype=np.bool_)]),
+        atom_plddt=np.concatenate([base.atom_plddt, np.ones(m, dtype=np.float32)]),
+        atom_element=np.concatenate([base.atom_element, elem_arr]),
+        atom_charge=np.concatenate([base.atom_charge, np.zeros(m, dtype=np.int8)]),
+        atom_name_chars=np.concatenate([base.atom_name_chars, name_chars], axis=0),
+        atom_ref_pos=np.concatenate([base.atom_ref_pos, ref_pos.astype(np.float32)], axis=0),
+        atom_ref_space_uid=np.concatenate([base.atom_ref_space_uid, np.full(m, n_toks, np.int32)]),
+        token_bonds_src=base.token_bonds_src,
+        token_bonds_dst=base.token_bonds_dst,
+        atom_bonds_src=base.atom_bonds_src,
+        atom_bonds_dst=base.atom_bonds_dst,
+        chains=[*base.chains, ChainInfo(chain_id, int(MolType.LIGAND), "")],
+        sym_atom_groups=base.sym_atom_groups,
+        sym_group_offsets=base.sym_group_offsets,
+    )
+
+
+def _chain_atom_indices(comp: MolecularComplex, chain_id: str) -> np.ndarray:
+    c_idx = next(i for i, ch in enumerate(comp.chains) if ch.chain_id == chain_id)
+    toks = comp.chain_tokens(c_idx)
+    return np.concatenate(
+        [
+            np.arange(
+                int(comp.token_atom_start[t]),
+                int(comp.token_atom_start[t] + comp.token_atom_count[t]),
+            )
+            for t in toks
+        ]
+    )
+
+
+def test_score_complex_skips_monoatomic_ions_respects_scored_ligand_chains_and_aligns_homomers(
+    tmp_path: Path,
+) -> None:
+    import pyarrow as pa
+
+    conformers = ReferenceConformers.load()
+    seq = "ACDE"
+    chain_coords: list[np.ndarray] = []
+    for chain_idx in range(2):
+        for res_idx, letter in enumerate(seq):
+            code = {"A": "ALA", "C": "CYS", "D": "ASP", "E": "GLU"}[letter]
+            tmpl = conformers[code]
+            shift = np.array([res_idx * 4.5, chain_idx * 20.0, 0.0], dtype=np.float32)
+            chain_coords.append(tmpl.positions.numpy().astype(np.float32) + shift)
+    prot_coords = np.concatenate(chain_coords, axis=0)
+    comp = protein_complex_from_sequences(
+        "homomer_zn",
+        ["A", "B"],
+        [seq, seq],
+        prot_coords,
+        np.ones(prot_coords.shape[0], dtype=np.bool_),
+        conformers=conformers,
+    )
+    # Two identical 4-atom target ligands L1 (near A) and L2 (near B), entity_id=1.
+    lig_local = np.array(
+        [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0]],
+        dtype=np.float32,
+    )
+    comp = _append_ligand_chain(
+        comp,
+        "L1",
+        entity_id=1,
+        sym_id=0,
+        coords=lig_local + np.array([5.0, 4.0, 0.0], dtype=np.float32),
+        atom_names=("C1", "C2", "O1", "O2"),
+        elements=(6, 6, 8, 8),
+    )
+    comp = _append_ligand_chain(
+        comp,
+        "L2",
+        entity_id=1,
+        sym_id=1,
+        coords=lig_local + np.array([5.0, 24.0, 0.0], dtype=np.float32),
+        atom_names=("C1", "C2", "O1", "O2"),
+        elements=(6, 6, 8, 8),
+    )
+    # Coordinated Zn2+ ion Z1 at 2.05 Å from chain A's first N atom (atom 0).
+    a_n_pos = comp.atom_coords[0]
+    zn_pos = (a_n_pos + np.array([0.0, 0.0, 2.05], dtype=np.float32))[None, :]
+    comp = _append_ligand_chain(
+        comp,
+        "Z1",
+        entity_id=2,
+        sym_id=0,
+        coords=zn_pos,
+        atom_names=("ZN",),
+        elements=(30,),
+    )
+    # Bystander 4-atom glycan chain G1 well away from receptor/ligands/ion.
+    comp = _append_ligand_chain(
+        comp,
+        "G1",
+        entity_id=3,
+        sym_id=0,
+        coords=lig_local + np.array([0.0, -25.0, 0.0], dtype=np.float32),
+        atom_names=("C1", "C2", "O1", "O2"),
+        elements=(6, 6, 8, 8),
+    )
+
+    table = rows_to_table([complex_to_row(comp)]).append_column(
+        "scored_ligand_chains", pa.array([["L1", "L2"]], type=pa.list_(pa.string()))
+    )
+    shard = tmp_path / "homomer.parquet"
+    pq.write_table(table, shard, row_group_size=1)
+
+    loaded, _ = load_complex_targets(shard, target_set="val")
+    assert len(loaded) == 1
+    target = loaded[0]
+    assert target.scored_ligand_chains == ("L1", "L2")
+
+    # Build prediction with A<->B and L1<->L2 swapped, G1 shifted by +10 Å in x.
+    pred = torch.from_numpy(comp.atom_coords.copy()).float()
+    idx_a = _chain_atom_indices(comp, "A")
+    idx_b = _chain_atom_indices(comp, "B")
+    idx_l1 = _chain_atom_indices(comp, "L1")
+    idx_l2 = _chain_atom_indices(comp, "L2")
+    idx_g1 = _chain_atom_indices(comp, "G1")
+    pred[idx_a] = torch.from_numpy(comp.atom_coords[idx_b]).float()
+    pred[idx_b] = torch.from_numpy(comp.atom_coords[idx_a]).float()
+    pred[idx_l1] = torch.from_numpy(comp.atom_coords[idx_l2]).float()
+    pred[idx_l2] = torch.from_numpy(comp.atom_coords[idx_l1]).float()
+    pred[idx_g1] = pred[idx_g1] + torch.tensor([10.0, 0.0, 0.0])
+
+    class _PredModel(torch.nn.Module):
+        def __init__(self, coords_out: torch.Tensor) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(
+                atom_pad_multiple=32, inference_num_loops=1, inference_num_steps=2
+            )
+            self._coords_out = coords_out
+            self.device = torch.device("cpu")
+
+        def forward(self, f: object, **kwargs: object) -> object:
+            from oplm.fold.modeling_fold import FoldOutput
+
+            A = f.num_atoms  # type: ignore[attr-defined]
+            L = f.num_tokens  # type: ignore[attr-defined]
+            padded = torch.zeros((1, A, 3), dtype=torch.float32)
+            padded[0, : self._coords_out.shape[0]] = self._coords_out
+            return FoldOutput(
+                distogram_logits=None,
+                coords=padded,
+                confidence=None,
+                s_inputs=torch.zeros((1, L, 1)),
+                pair=None,
+            )
+
+    row = score_complex_target(
+        _PredModel(pred).eval(),  # type: ignore[arg-type]
+        target,
+        ComplexEvalSettings(compute_dockq=False),
+    )
+    assert row.status == "ok", row.error
+    assert row.has_clash == 0.0
+    assert row.bisy_rmsd < 1e-4
+    assert row.lddt_pli == pytest.approx(1.0)
+    assert row.ligand_success == 1.0
+
+    # Empty scored_ligand_chains=() disables ligand scoring.
+    empty_target = ComplexEvalTarget(
+        target_set="val", entry_id=comp.id, complex=comp, scored_ligand_chains=()
+    )
+    empty_row = score_complex_target(
+        _PredModel(pred).eval(),  # type: ignore[arg-type]
+        empty_target,
+        ComplexEvalSettings(compute_dockq=False),
+    )
+    assert empty_row.status == "ok", empty_row.error
+    assert math.isnan(empty_row.bisy_rmsd)
+    assert math.isnan(empty_row.ligand_success)
+
+    # Protein + single 1-atom ZN ion with scored_ligand_chains=None skips the monoatomic ion.
+    prot_only_coords = prot_coords[: prot_coords.shape[0] // 2]
+    prot_only = protein_complex_from_sequences(
+        "zn_only",
+        ["A"],
+        [seq],
+        prot_only_coords,
+        np.ones(prot_only_coords.shape[0], dtype=np.bool_),
+        conformers=conformers,
+    )
+    zn_only = _append_ligand_chain(
+        prot_only,
+        "Z1",
+        entity_id=1,
+        sym_id=0,
+        coords=(prot_only.atom_coords[0] + np.array([0.0, 0.0, 2.05], dtype=np.float32))[None, :],
+        atom_names=("ZN",),
+        elements=(30,),
+    )
+    zn_row = score_complex_target(
+        _PredModel(torch.from_numpy(zn_only.atom_coords).float()).eval(),  # type: ignore[arg-type]
+        ComplexEvalTarget("val", zn_only.id, zn_only, scored_ligand_chains=None),
+        ComplexEvalSettings(compute_dockq=False),
+    )
+    assert zn_row.status == "ok", zn_row.error
+    assert zn_row.has_clash == 0.0
+    assert math.isnan(zn_row.bisy_rmsd)
