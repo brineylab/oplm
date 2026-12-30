@@ -7,32 +7,23 @@ Canon convolutions, or partial RoPE actually do), see
 [evaluation.md](evaluation.md). For the training loop, see
 [training.md](training.md). For the data behind `data.*`, see [data.md](data.md).
 
-## Two config namespaces
+## Top-level blocks
 
-A run config has three top-level blocks, each mapping to a different object:
+A run config composes three required blocks plus four optional blocks:
 
-| Block     | Backing object                              | Notes |
-|-----------|---------------------------------------------|-------|
-| `model.*` | `oplm.model.OplmConfig` (a HuggingFace `PretrainedConfig`) | The model architecture. Serialized into `config.json`. |
-| `train.*` | `oplm.config.TrainConfig` (dataclass)        | Optimizer, schedule, logging, checkpointing. |
-| `data.*`  | `oplm.config.DataConfig` (dataclass)         | Datasets, masking, DataLoader. |
+| Block | Backing object | Notes |
+| --- | --- | --- |
+| `model.*` | `oplm.model.OplmConfig` (HF `PretrainedConfig`) | Model architecture; serialized into `hf/config.json`. |
+| `train.*` | `oplm.config.TrainConfig` | Optimizer, schedule, logging, checkpointing, parallelism. |
+| `data.*` | `oplm.config.DataConfig` | Datasets, masking, packing, DataLoader, `data.eval`. |
+| `distill.*` | `oplm.config.DistillConfig` | Optional 1D/2D teacher distillation ([Distillation fields](#distillation-fields-distill)). |
+| `fold.*` | `oplm.config.FoldRunConfig` (+ `fold.model` → `FoldConfig`) | Optional structure-head run ([Fold fields](#fold-fields-fold)). |
+| `evo.*` | `oplm.config.EvoRunConfig` | Optional `OPLM.evo` annealing ([Evo fields](#evo-fields-evo)). |
+| `slurm.*` | `oplm.slurm.config.SlurmConfig` | Optional Slurm rendering block; tolerated by `load_config` and omitted by `serialize_config` ([slurm.md, *The `slurm:` block*](slurm.md#the-slurm-block)). |
 
-Structure-head runs add an optional fourth block, `fold.*`
-(`oplm.config.FoldRunConfig`; see [Fold fields](#fold-fields-fold)), distillation
-runs add `distill.*` (`oplm.config.DistillConfig`; see [Distillation fields](#distillation-fields-distill)),
-and evolutionary annealing runs add `evo.*` (`oplm.config.EvoRunConfig`; see
-[Evo fields](#evo-fields-evo)). All three optional blocks are `null` for plain MLM runs.
-
-Only the `model.*` block travels with a saved model. `train.*` and `data.*`
-describe a *run* and are not part of the `hf/` export.
-
-> **Unknown `model.*` keys are rejected.** `load_config()` validates `model.*`
-> keys against the `OplmConfig` constructor signature (plus the HuggingFace
-> metadata keys a serialized config carries), so a misspelled key such as
-> `hidden_dimm` or `cannon_enabled` under `model:` raises at load time rather than
-> being silently retained. `train.*` and `data.*` are likewise validated against
-> their dataclasses. (`OplmConfig.from_pretrained()` stays permissive so saved
-> checkpoints with extra metadata still load.)
+Only `model.*` travels with a saved HF model (`hf/config.json`). Unknown keys in `model.*`,
+`train.*`, `data.*`, `distill.*`, `fold.*`, `fold.model`, and `evo.*` raise `ValueError` at
+`load_config()` time (`OplmConfig.from_pretrained()` stays permissive for legacy checkpoint metadata).
 
 ## Merge order
 
@@ -56,36 +47,23 @@ Notes:
 
 ## Config assembly
 
-`oplm.config.OplmConfig` is the run config, composing `{model, train, data}` (plus the optional
-`fold`). `train` and `data` are OmegaConf-structured dataclasses. `model` is an untyped mapping so
-OmegaConf can carry arbitrary HF field keys without a parallel schema. `load_config` merges the
-sources in the order above, resolves the `model` subtree to a plain dict and instantiates
-`oplm.model.OplmConfig(**model_dict)`, so the HF config owns derivation and validation. Derived
-fields are simply omitted unless you set them. The root run config and the model config share a class
-name, so import sites alias the model one: `from oplm.model import OplmConfig as OplmModelConfig`.
-`train.eval_every` is the canonical global eval cadence.
+`oplm.config.OplmConfig` composes `{model, train, data}` plus optional `{distill, fold, evo}`
+(and tolerates top-level `slurm:`). `train`, `data`, `distill`, `fold`, and `evo` are OmegaConf
+dataclasses; `model` resolves to a dict and instantiates `oplm.model.OplmConfig(**model_dict)`,
+which owns derivation and validation (import sites alias it as `OplmModelConfig`).
 
 ## Override syntax
 
 ```bash
-# bare key=value positional overrides (train, info)
-oplm train --preset 170M \
-  train.max_steps=100_000 \
-  data.train=/data/train.parquet
-
+oplm train --preset 170M train.max_steps=100_000 data.train=/data/train.parquet
 oplm info --preset 1B model.num_hidden_layers=40
-
-# encode keeps --override, since its positional slot holds the sequences
-oplm encode SEQ1 SEQ2 --model outputs/base-run/checkpoint-10000 \
-  --override model.attention_dropout=0.0
-
-# the distributed entry point forwards trailing dotlist args to load_config()
-accelerate launch -m oplm.train --config configs/my_run.yaml \
-  train.resume_from=outputs/base-run/checkpoint-10000
+oplm encode SEQ1 SEQ2 --model outputs/run/checkpoint-10000 --override model.attention_dropout=0.0
+accelerate launch -m oplm.train --config configs/scaling.yaml train.resume_from=outputs/run/checkpoint-10000
 ```
 
-Flags: `--preset/-p` (size preset), `--config/-c` (YAML file), `--name/-n`
-(sets `train.wandb_run_name` unless explicitly set elsewhere).
+Flags: `--preset` (`-p` on Typer CLI), `--config` (`-c` on Typer CLI), and `--name` (`-n` on Typer
+CLI; sets **both** `train.wandb_run_name` and `train.output_dir=./<name>` unless explicitly set in
+YAML or CLI overrides; `load_config()` itself parses long flags only).
 
 ## Size presets
 
@@ -104,11 +82,9 @@ only the core dimensions; everything else inherits the defaults below.
 | `6B`    |       ~6B   |     80 |   2560 |    40 |       64 |
 | `12B`   |     ~12.5B  |    100 |   3200 |    50 |       64 |
 
-The recipes set only the core dimensions. The `1B`/`3B`/`6B`/`12B` YAMLs also
-carry a commented-out `gradient_checkpointing` block you can uncomment for the
-larger sizes; no preset enables it automatically. Run
-`oplm info --preset <name>` to print the resolved architecture and exact
-parameter count.
+The `800M`/`1B`/`3B`/`6B`/`12B` YAMLs also carry a commented-out `gradient_checkpointing` block
+you can uncomment for large runs; no preset enables it automatically. Run `oplm info --preset <name>`
+for exact parameter counts.
 
 ## Model fields (`model.*`)
 
@@ -124,7 +100,7 @@ from `src/oplm/configs/model/base.yaml` (the `400M` preset dimensions). The bare
 | `model.num_hidden_layers` | `int` | `32` | Number of transformer blocks. |
 | `model.num_attention_heads` | `int` | `16` | Standard multi-head attention (no GQA). |
 | `model.head_dim` | `int \| null` | derived | Defaults to `hidden_size // num_attention_heads`. |
-| `model.intermediate_size` | `int \| null` | derived | FFN inner width. Defaults to `round_up_to(8/3 · hidden_size, 256)`. |
+| `model.intermediate_size` | `int \| null` | derived | FFN inner width. Defaults to `round_up_to(8/3 · hidden_size, 256)` for `swiglu`/`geglu`, or `round_up_to(4 · hidden_size, 256)` for `relu2`. |
 | `model.max_position_embeddings` | `int` | `1024` | Context length used by train, eval, and inference. |
 
 ### Shared-layer looping
@@ -228,8 +204,8 @@ Consumed by `OplmForSequenceClassification` / `OplmForTokenClassification`.
 | --- | --- | --- | --- |
 | `model.initializer_range` | `float` | `0.02` | Truncated-normal init std. |
 | `model.gradient_checkpointing` | `bool` | `false` | Activation checkpointing in the encoder. |
-| `model.gradient_checkpointing_mode` | `str` | `full` | `full` \| `selective`. `full` recomputes the whole block (max memory savings, ~+30% compute); `selective` keeps matmul/SDPA/FlexAttention/varlen-attention outputs resident and recomputes only cheap ops (less memory savings, much less extra compute). Inert unless `gradient_checkpointing` is `true`. On multi-GPU with `train.compile` and `gradient_checkpointing=true`, `selective` makes the trainer auto-disable DDPOptimizer (`torch._dynamo.config.optimize_ddp = False`) so SAC isn't fragmented into a full recompute — see [training.md](training.md#what-a-training-step-does). |
-| `model.packed_attention` | `str` | `sdpa` | Attention kernel for packed batches (`data.pack_sequences`). `sdpa` passes a dense block-diagonal mask, so cost grows with the row width. `flex` uses FlexAttention with a block mask built once per forward, skipping the 128×128 blocks between sequences; it needs `train.compile` for speed on GPU (with `train.compile_dynamic: false` it recompiles per new batch shape), has no attention dropout, and has no backward on CPU. `varlen` runs variable-length FlashAttention directly on contiguous `(B, T, H, d)` Q/K/V using precomputed `cu_seqlens` (preferring `flash_attn`'s compile-safe varlen kernel on Ampere+ CUDA GPUs, falling back to PyTorch native `varlen_attn`, and to block-diagonal SDPA on pre-Ampere GPUs such as V100/T4, CPU, or fp32); it has no attention dropout and works with `train.compile_dynamic: false` without per-batch recompiles. Eval (unpacked) batches always use SDPA. |
+| `model.gradient_checkpointing_mode` | `str` | `full` | `full` \| `selective` (SAC; see [architecture.md](architecture.md#initialization-huggingface-integration-and-runtime-contract)). Inert unless `gradient_checkpointing=true`. |
+| `model.packed_attention` | `str` | `sdpa` | Packed-batch attention kernel: `sdpa`, `flex` (needs `train.compile`, no CPU backward), or `varlen` (Ampere+ CUDA `bf16`/`fp16`, `head_dim <= 256`). Both `flex` and `varlen` require `attention_dropout == 0`. See [architecture.md](architecture.md#attention). |
 | `model.pad_token_id` | `int` | `1` | `<pad>`. |
 | `model.bos_token_id` | `int` | `0` | `<cls>` (prepended to every sequence). |
 | `model.eos_token_id` | `int` | `2` | `<eos>`. |
@@ -276,7 +252,7 @@ recipe (`configs/train/esm-c.yaml`, AdamW-only μP).
 When omitted, derived fields resolve from the core dimensions:
 
 - `head_dim = hidden_size // num_attention_heads`
-- `intermediate_size = round_up_to(8/3 · hidden_size, 256)`
+- `intermediate_size = round_up_to(8/3 · hidden_size, 256)` (`round_up_to(4 · hidden_size, 256)` for `ffn_activation="relu2"`)
 - `rope_dim` and `nope_dim`: if either is set, the other resolves as `head_dim − other`; if both are omitted, `rope_dim` derives from `rope_fraction` (default `1.0` → full RoPE, rounded to the nearest even integer) and `nope_dim = head_dim − rope_dim`
 
 Config construction raises `ValueError` if any of these fail:
@@ -287,7 +263,10 @@ Config construction raises `ValueError` if any of these fail:
 - `rope_dim + nope_dim == head_dim`, both `≥ 0`, and `rope_dim` even
 - enum fields (`norm_type`, `norm_strategy`, `qk_norm_mode`, `residual_scaling`,
   `residual_gate`, `attn_output_gate`, `value_residual`, `ffn_activation`,
-  `mlm_head_activation`, `canon_activation`, `classifier_pool`) hold a valid value
+  `mlm_head_activation`, `canon_activation`, `classifier_pool`,
+  `gradient_checkpointing_mode`, `packed_attention`, `loop_strategy`,
+  `loop_input_injection`, `loop_gate`, `loop_step_conditioning`) hold valid values
+- `packed_attention in {"flex", "varlen"}` rejects `attention_dropout > 0`
 - `0 ≤ mask_dropout_reference_ratio < 1`
 - `qk_norm_l2_scale_init`, when set, is positive; `residual_gate_init` and
   `value_residual_lambda_init` are finite
@@ -340,20 +319,21 @@ Backed by `oplm.config.TrainConfig`.
 | `train.save_final` | `bool` | `true` | Write a final checkpoint when training completes, even if the last step is not a multiple of `save_every`. Skipped when the last step already saved. |
 | `train.save_every` | `int` | `10_000` | Checkpoint cadence (optimizer steps). |
 | `train.save_total_limit` | `int` | `3` | Rolling checkpoints to keep. Permanent checkpoints (see `keep_every_n_steps` / `keep_every_n_hours`) are exempt from both the count and rotation. |
-| `train.resume_from` | `str \| null` | `null` | Path to an Accelerate checkpoint directory. Explicit; always wins over `auto_resume` when both are set. |
-| `train.branch_from` | `str \| null` | `null` | Branch a new run off a checkpoint directory: restores model, optimizer state, step counters, and (if `data.train` is unchanged) the data position like `resume_from`, but the LR, `adamw_lr_mult`, weight decay, and schedule come from **this** config. Needs a fresh `output_dir`; mutually exclusive with `resume_from`/`init_from`; a resolved `auto_resume` checkpoint in `output_dir` takes precedence (requeued branches resume themselves). See [training.md, *Branching a decay off a checkpoint*](training.md#branching-a-decay-off-a-checkpoint). |
-| `train.save_every_minutes` | `int \| null` | `null` | Also checkpoint every N wall-clock minutes, in addition to (not instead of) the `save_every` step cadence. `null` disables the timer. Must be `> 0` when set. |
-| `train.keep_every_n_steps` | `int \| null` | `null` | Checkpoints whose step is a multiple of this value are permanent — excluded from `save_total_limit` rotation. `null` disables the exemption. Must be `> 0` when set. |
-| `train.keep_every_n_hours` | `float \| null` | `null` | Marks a checkpoint permanent at least this many wall-clock hours after the previous permanent one. Independent of `keep_every_n_steps`. `null` disables the exemption. Must be `> 0` when set. |
-| `train.auto_resume` | `bool` | `false` | Resume from the newest committed checkpoint under `output_dir` automatically at trainer start, with no `resume_from` needed. `oplm slurm generate` injects `true` into every rendered job (see [slurm.md, *Requeue semantics*](slurm.md#requeue-semantics-drain-budget-and-the-no-progress-guard)). |
-| `train.resume_data_position` | `bool` | `true` | **Data-exact resume.** When `true` and the checkpoint carries a data cursor, resume replays the exact row-level data position instead of restarting the current epoch from row 0 — no row re-seen or skipped, same order as an uninterrupted run. The cursor's recorded layout (world size, worker count, per-rank batch size, seed) must match the live run or resume raises. Set `false` to opt back into restart-from-row-0 (the escape hatch for a different layout, or an older checkpoint written before the data cursor existed). See [training.md, *Fault tolerance*](training.md#fault-tolerance). |
-| `train.dist_timeout_minutes` | `int` | `15` | Timeout (minutes) passed to Accelerate's `InitProcessGroupKwargs`, bounding every NCCL/gloo collective's wait. Must be `> 0`. |
-| `train.remote_checkpoint_uri` | `str \| null` | `null` | An fsspec URI (`s3://`, `gs://`, `file://`, ...) that every committed checkpoint is additionally mirrored to in the background, and that `auto_resume` also consults. `null` disables it entirely (zero behavior change). See [training.md, *Remote checkpoint mirror*](training.md#remote-checkpoint-mirror). |
-| `train.ema_decay` | `float \| null` | `null` | Exponential moving average of the trainable weights, updated once per successful optimizer step (never on accumulation micro-steps or a skipped fp16 step). Every checkpoint then also writes `ema.pt` (tracker state + update count, restored on resume) and an `hf_ema/` export next to `hf/`; a later stage selects it with `train.init_from=<ckpt>/hf_ema`. Must be in `(0, 1)` when set. `ddp` only (refused under `hsdp`). See [training.md, *Fault tolerance*](training.md#fault-tolerance). |
-| `train.parallelism` | `str` | `ddp` | `ddp` (one full model replica per rank, gradients all-reduced) or `hsdp` (FSDP2 `fully_shard` over a 2-D mesh: shard within a node, replicate across nodes; requires world size `> 1`). Checkpoints are parallelism-agnostic, so the same checkpoint resumes under either setting at any world size. `hsdp` refuses three combinations that would otherwise hang or silently diverge: configured `data.eval`, `mixed_precision=fp16`, and `stability_diagnostics` with `stability_probe_every > 0`. See [training.md, *Fault tolerance*](training.md#fault-tolerance) for the full memory/limitation picture. |
-| `train.ddp_bucket_cap_mb` | `int \| null` | `256` (in `train/base.yaml`; dataclass fallback `null`) | Optional `DistributedDataParallel` gradient all-reduce bucket cap in MB, passed via Accelerate's `DistributedDataParallelKwargs` alongside `gradient_as_bucket_view=True` and `broadcast_buffers=False`. `null` keeps PyTorch's 25 MB default. Raising it (default `256`) avoids NCCL small-message latency cliffs and reduces `DDPOptimizer` compiled subgraph count on large DDP runs. Must be an `int > 0` when set; ignored under `hsdp`. |
+| `train.init_from` | `str \| null` | `null` | Weights-only warm start for a fresh stage (looped stage or `OPLM.evo`) from a local HF export or `<ckpt>` (`hf/`). Restores weights/buffers only; mutually exclusive with `branch_from` and overridden by a resolved `resume_from`/`auto_resume`. See [training.md](training.md#training-a-separate-looped-stage). |
+| `train.resume_from` | `str \| null` | `null` | Path to a checkpoint directory. Explicit; wins over `auto_resume`. |
+| `train.branch_from` | `str \| null` | `null` | Branch a new run off a checkpoint's full state with **this** config's LR/schedule/weight decay; needs a fresh `output_dir` ([training.md](training.md#branching-a-decay-off-a-checkpoint)). |
+| `train.save_every_minutes` | `int \| null` | `null` | Optional wall-clock checkpoint interval in minutes (`> 0`), in addition to `save_every`. |
+| `train.keep_every_n_steps` | `int \| null` | `null` | Exempt checkpoints on multiples of N steps from `save_total_limit` rotation (`> 0`). |
+| `train.keep_every_n_hours` | `float \| null` | `null` | Exempt a checkpoint at least N wall-clock hours after the previous permanent one (`> 0`). |
+| `train.auto_resume` | `bool` | `false` | Resume from the newest committed checkpoint in `output_dir` (injected `true` by `oplm slurm generate`). |
+| `train.resume_data_position` | `bool` | `true` | Data-exact cursor replay (`false` restarts epoch at row 0; see [training.md, *Resuming on different hardware*](training.md#resuming-on-different-hardware)). |
+| `train.dist_timeout_minutes` | `int` | `15` | Process-group collective timeout in minutes (`> 0`). |
+| `train.remote_checkpoint_uri` | `str \| null` | `null` | Optional fsspec URI (`s3://`, `gs://`, `file://`) for background checkpoint mirroring ([training.md, *Remote checkpoint mirror*](training.md#remote-checkpoint-mirror)). |
+| `train.ema_decay` | `float \| null` | `null` | EMA decay in `(0, 1)` for trainable weights; adds `ema.pt` + `hf_ema/`. DDP only (refused under `hsdp`). |
+| `train.parallelism` | `str` | `ddp` | `ddp` or `hsdp` (FSDP2 2-D mesh, requires world size `> 1`). `hsdp` refuses **six** combinations: configured `data.eval`, `mixed_precision=fp16`, `stability_diagnostics` with `stability_probe_every > 0`, `ema_decay != null`, `weight_diag_every > 0`, and `muon_per_head=true` under `optimizer=muon` ([training.md, *Fault tolerance*](training.md#fault-tolerance)). |
+| `train.ddp_bucket_cap_mb` | `int \| null` | `256` | DDP gradient bucket cap in MB (run default `256`; dataclass fallback `null` → PyTorch 25 MB; ignored under `hsdp`). |
 | `train.seed` | `int` | `42` | Global seed. |
-| `train.output_dir` | `str` | `outputs` | Base dir for logs and checkpoints. |
+| `train.output_dir` | `str` | `outputs` | Base directory for logs and checkpoints (overridden to `./<name>` by `--name` unless set explicitly). |
 | `train.mixed_precision` | `str` | `bf16` | `bf16`, `fp16`, or `no`. |
 | `train.compile` | `bool` | `false` | Enable `torch.compile` (opt-in; adds first-step latency). |
 | `train.compile_mode` | `str` | `default` | Compile mode: `default` \| `reduce-overhead` \| `max-autotune` \| `max-autotune-no-cudagraphs`. |
@@ -386,38 +366,20 @@ Backed by `oplm.config.DataConfig`.
 | `data.num_workers` | `int` | `4` | DataLoader workers. |
 | `data.pin_memory` | `bool` | `true` | Pin host memory for batches. |
 | `data.prefetch_factor` | `int` | `4` | Batches prefetched per worker. |
-| `data.shuffle_shards` | `bool` | `true` | Shuffle shard order (sharded parquet directories). |
-| `data.shuffle_rows` | `bool` | `true` | Shuffle rows within each shard. |
-| `data.reshuffle_on_refill` | `bool` | `true` | A mixed source sampled above its row share runs out mid-epoch and is read again: `true` gives each such pass its own order, `false` replays the epoch's order every pass (the pre-October-2026 behavior, for replaying older runs' data streams). |
-| `data.drop_last` | `bool` | `true` | Give every (rank, worker) stream the same number of rows per epoch (dropping the remainder, fewer than `world_size × num_workers` rows) and drop each worker's partial last batch, so every rank runs the same number of full batches. `false` is the earlier behavior: up to one extra row per stream and short tail batches. |
+| `data.shuffle_shards` | `bool` | `true` | Shuffle row-group order across all shards (including single multi-row-group Parquet files). |
+| `data.shuffle_rows` | `bool` | `true` | Shuffle rows within each row group. |
+| `data.reshuffle_on_refill` | `bool` | `true` | Reshuffle exhausted mixed sources on refill (`false` replays epoch order). |
+| `data.drop_last` | `bool` | `true` | Equalize row counts across `(rank, worker)` streams and drop partial tail batches. |
 
 ### Training data format
 
-Training and sequence-eval data are parquet with `sequence_id` and `sequence` columns, plus
-`masking_weights` when `weighted_masking=true`; the column contract is in
-[data.md, *Dataset formats*](data.md#dataset-formats).
-
-`data.train` accepts a single `.parquet` file, a directory of shards, or a named
-multi-dataset map with fractional sampling (fractions normalize to 1.0; omitted
-fractions split the remainder evenly):
-
-```yaml
-data:
-  train:
-    uniref50: { path: /data/uniref50/, fraction: 0.6 }
-    bfd:      { path: /data/bfd/,      fraction: 0.4 }
-```
-
-`data.train.<name>.sample_members` (`false` | `true` | `"uniform"` | `"subcluster"` |
-`"subcluster_rep"`, default `false`) enables cluster-member or hierarchical subcluster sampling:
-each served row of a cluster-per-row dataset yields a sampled sequence instead of the cluster
-representative. `true` and `"uniform"` draw a member uniformly from `member_*`; `"subcluster_rep"`
-draws a uniform subcluster representative from `subcluster_rep_*`; `"subcluster"` draws a uniform
-subcluster via `subcluster_offsets`, then a uniform member within it (e.g., 50% cluster → 90%
-subcluster → 100% member). Only the columns required by the selected mode are read (see
-[data.md, *Dataset formats*](data.md#dataset-formats)), and it cannot be combined with
-`data.weighted_masking` or shards carrying `teacher_logits` / `teacher_contacts`. It is not part of
-the data fingerprint, so a `branch_from` that only flips the mode keeps the data cursor.
+`data.train` accepts a single `.parquet` file or shard directory, or a named map of either bare
+paths (`{name: "/path"}`) or `{path, fraction?, sample_members?}` entries (fractions normalize to
+`1.0`; omitted fractions split the remainder evenly). `sample_members` (`false` | `true` |
+`"uniform"` | `"subcluster"` | `"subcluster_rep"`) is incompatible with `data.weighted_masking`
+and distilled shards, and is excluded from `data_fingerprint` so flipping it on `branch_from`
+preserves the cursor. See [data.md, *Dataset formats*](data.md#dataset-formats) for Parquet
+schemas.
 
 ## Eval datasets
 
@@ -490,7 +452,7 @@ wild-type is reconstructed from `mutated_sequence`.
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `scoring` | `str` | `masked_marginals` | `masked_marginals` (mask each mutated position), `wt_marginals` (single wild-type forward), or `ctmc` (bidirectional CTMC rate ratio; requires `model.evo_enabled=true`). |
-| `mask_batch_size` | `int` | `64` | Sequences per forward pass (`masked_marginals` / `ctmc`); must be in `[1, 1024]`. |
+| `mask_batch_size` | `int` | `64` | Sequences per forward pass (`masked_marginals` / `ctmc`); in `[1, 1024]`. Also accepts fallback alias `batch_size`. |
 | `top_k_fraction` | `float` | `0.1` | Top fraction (by `DMS_score`) for `top_k_precision`; must be in `(0, 1]`. |
 | `max_assays` | `int \| null` | `null` | Optional cap on assays (CSV files) loaded. |
 | `t_vep` | `float` | `0.05` | Probe evolutionary time when `scoring=ctmc`; finite and `> 0`. |
@@ -504,7 +466,7 @@ clinical-substitution CSVs (`protein_sequence`, `mutant`, `DMS_bin_score`).
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `scoring` | `str` | `masked_marginals` | `masked_marginals` (mask each mutated position), `wt_marginals` (single wild-type forward), or `ctmc` (bidirectional CTMC rate ratio; requires `model.evo_enabled=true`). |
-| `mask_batch_size` | `int` | `64` | Sequences per forward pass (`masked_marginals` / `ctmc`); must be in `[1, 1024]`. |
+| `mask_batch_size` | `int` | `64` | Sequences per forward pass (`masked_marginals` / `ctmc`); in `[1, 1024]`. Also accepts fallback alias `batch_size`. |
 | `max_assays` | `int \| null` | `null` | Optional cap on assays (CSV files) loaded. |
 | `t_vep` | `float` | `0.05` | Probe evolutionary time when `scoring=ctmc`; finite and `> 0`. |
 
@@ -548,10 +510,18 @@ diagnostics. Requires `model.evo_enabled=true`.
 Structure-head evaluation on pre-tokenized `STRUCTURE_SCHEMA` v2 Parquet files or
 shard directories (run on `OplmForFolding` models during fold training or offline via
 `oplm fold eval --mode monomer|complex`). Metric definitions live in
-[FOLD.md, *Held-out evaluation*](FOLD.md#held-out-evaluation).
+[fold.md, *Held-out evaluation*](fold.md#held-out-evaluation).
 
-`fold_monomer` options: `max_targets`, `max_length`, `num_loops`, `num_steps`,
-`num_samples` (`1`), and `seed` (`0`).
+`fold_monomer` options:
+
+| Key | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `max_targets` | `int \| null` | `null` | Optional cap on monomer targets scored (`≥ 1` when set). |
+| `max_length` | `int \| null` | `null` | Optional max chain length (`null`: model `lm_max_chain_length`, default `1024`). |
+| `num_loops` | `int \| null` | `null` | Recurrence iterations (`null`: checkpoint default). |
+| `num_steps` | `int \| null` | `null` | Sampler steps (`null`: checkpoint default). |
+| `num_samples` | `int` | `1` | Diffusion samples per target. |
+| `seed` | `int` | `0` | Deterministic sampling seed. |
 
 `fold_complex` options:
 
@@ -609,12 +579,12 @@ are in [data.md, *Dataset formats*](data.md#dataset-formats).
 ## Fold fields (`fold.*`)
 
 Backed by `oplm.config.FoldRunConfig`; the structure-head training block
-([FOLD.md, *Losses and training*](FOLD.md#losses-and-training)). The
+([fold.md, *Losses and training*](fold.md#losses-and-training)). The
 block is absent (`null`) for MLM runs; when `fold:` is set, `oplm train` and
 `python -m oplm.train` automatically select `FoldTask` (`oplm.fold.training`). Unknown
 `fold.*` keys are rejected at load time. In a fold run every `data.train` entry is a
 self-contained `STRUCTURE_SCHEMA` Parquet shard directory
-(see [FOLD.md, *Training data*](FOLD.md#training-data)) and the
+(see [fold.md, *Training data*](fold.md#training-data)) and the
 top-level `model.*` block (the MLM architecture) is not used.
 
 | Override | Type | Default | Valid values / notes |
@@ -622,7 +592,7 @@ top-level `model.*` block (the MLM architecture) is not used.
 | `fold.lm` | `str \| null` | `esmc:esmc_600m` | The frozen language model: `esmc:<name>` (`esmc_300m`, `esmc_600m`, `esmc_6b`; needs `oplm[esmc]` on Python `≥ 3.12`; the `biohub/ESMC-*` weights are public, MIT-licensed and ungated), an OPLM checkpoint path, a Hub id, or `null` to omit the LM stack completely (`use_lm=false`). Must be non-empty when set. |
 | `fold.lm_revision` | `str \| null` | `null` | Hub revision of the LM weights; recorded in the saved head's config. |
 | `fold.lm_max_chain_length` | `int` | `1024` | Max protein chain length passed to the LM; longer chains are sliced to a centered window of this length with `token_lm_pos` remapped; `≥ 1`. |
-| `fold.model` | `dict` | `{}` | `FoldConfig` overrides (`pair_width`, `trimul_hidden_width`, `trunk_block_type`, `recurrence_type`, `edr_enabled`, `interaction_constraints_enabled`, `pair_ffn_type`, `moe_*`, `confidence_enabled`, ...; see [FOLD.md, *Model and prediction*](FOLD.md#model-and-prediction)). Keys are validated against `FoldConfig.__init__` at `load_config()` time and again in `build_fold_config()` (`oplm.fold.training`): unknown keys raise, the LM identity fields (`lm_name_or_path`, `lm_revision`, `lm_max_chain_length`) may not be set here, and `use_lm` may not conflict with `fold.lm`. `lm_hidden_size` and `lm_num_hidden_states` are inferred from the loaded LM when attached. |
+| `fold.model` | `dict` | `{}` | `FoldConfig` overrides (all keys listed in [Fold model fields](#fold-model-fields-foldmodel); see [fold.md, *Model and prediction*](fold.md#model-and-prediction)). Unknown keys raise; `lm_name_or_path`, `lm_revision`, and `lm_max_chain_length` may not be set here (owned by `fold.lm*`); `use_lm` may not conflict with `fold.lm`. `lm_hidden_size` and `lm_num_hidden_states` are inferred from the loaded LM when attached. |
 | `fold.crop_size` | `int` | `384` | Tokens per crop; `≥ 1` (token-axis padding for FlexAttention is handled by `fold.pad_tokens_to_multiple`). |
 | `fold.contiguous_prob` | `float` | `0.2` | Non-negative weight for AF3 SI §2.7 contiguous multi-chain crops; in `[0, 1]`. Normalized with `spatial_prob` and `interface_prob` (sum must be `> 0`). |
 | `fold.spatial_prob` | `float` | `0.4` | Non-negative weight for complex spatial crops around a random resolved token; in `[0, 1]`. Normalized with `contiguous_prob` and `interface_prob` (sum must be `> 0`). |
@@ -654,17 +624,29 @@ top-level `model.*` block (the MLM architecture) is not used.
 | `fold.freeze_trunk` | `bool` | `false` | Freeze every non-confidence submodule in `.eval()` mode, run the trunk under `torch.no_grad()`, skip the noisy diffusion training loop, and train only `confidence_head`. Requires `fold.loss_confidence > 0` and `confidence_enabled=true`. |
 
 When a non-null `fold:` block is present, `load_config` automatically layers packaged
-[`src/oplm/configs/fold/base.yaml`](../src/oplm/configs/fold/base.yaml) between
-`src/oplm/configs/train/base.yaml` and user YAML/CLI overrides, setting plain AdamW and μP-reset
-defaults (`train.optimizer: adamw`, `train.lr: 1e-3`, `train.adam_eps: 1e-8`,
-`train.adam_beta2: 0.95`, `train.adamw_lr_mult: 1.0`, `train.weight_decay_to_init: 0.0`,
-`train.embedding_weight_decay: 0.0`, `train.muon_adjust_lr_fn: match_rms_adamw`,
-`train.mup_depth_lr_exponent: 0.0`, `train.warmup_steps: 1000`, `train.ema_decay: 0.999`). User
-YAML or CLI overrides can switch freely between `train.optimizer=adamw` and `train.optimizer=muon`
-(see [FOLD.md, *Losses and training*](FOLD.md#losses-and-training) for tag-based AdamW/Muon routing).
-`validate_fold_compat` accepts both `adamw` and `muon` and rejects token mode (`train.batch_tokens`).
-[`configs/fold/proof-w256.yaml`](../configs/fold/proof-w256.yaml) is the reference pair-width-256
-fold run config.
+[`src/oplm/configs/fold/base.yaml`](../src/oplm/configs/fold/base.yaml) (plain AdamW, μP resets,
+EMA defaults — see that file for values) between `src/oplm/configs/train/base.yaml` and user
+YAML/CLI overrides. User overrides may freely switch `train.optimizer` between `adamw` and `muon`
+([fold.md, *Losses and training*](fold.md#losses-and-training)); token mode (`train.batch_tokens`)
+is rejected. [`configs/fold/proof-w256.yaml`](../configs/fold/proof-w256.yaml) is the reference
+pair-width-256 fold run config.
+
+### Fold model fields (`fold.model.*`)
+
+Backed by `oplm.fold.FoldConfig` (`src/oplm/fold/configuration_fold.py`). Pass any key below under
+`fold.model:` (except `lm_name_or_path`, `lm_revision`, and `lm_max_chain_length`, which are
+populated from `fold.lm*`):
+
+| Group | Keys (`default`) |
+| --- | --- |
+| **LM interface** | `use_lm` (`true`), `lm_mix_type` (`"static_softmax"` \| `"input_gated"` \| `"last_layer"`), `lm_hidden_size` (`768`, inferred), `lm_num_hidden_states` (`25`, inferred), `lm_pad_token_id` (`1`), `lm_bos_token_id` (`0`), `lm_eos_token_id` (`2`), `lm_mask_token_id` (`32`), `lm_input_mask_fraction` (`0.1`) |
+| **Vocab & atoms** | `num_res_types` (`33`), `max_atomic_number` (`128`), `atom_name_chars` (`4`), `atom_name_vocab` (`64`), `atom_pad_multiple` (`32`), `max_atoms_per_token` (`24`), `token_width` (`768`), `inputs_token_width` (`null` → `token_width // 2`), `atom_width` (`128`), `input_atom_width` (`null`), `input_atom_heads` (`null`), `diffusion_atom_width` (`null`), `atom_ffn_hidden_size` (`null`), `atom_attn_dtype` (`"bf16"` \| `"fp32"`), `atom_encoder_blocks` (`3`), `atom_encoder_heads` (`4`), `atom_window` (`128`), `spatial_rope_base` (`20.0`), `spatial_rope_pairs_per_axis` (`2`), `uid_rope_pairs` (`10`), `uid_rope_base` (`10000.0`), `relpos_r_max` (`32`), `relpos_s_max` (`2`) |
+| **Trunk & modularity** | `pair_width` (`256`), `trimul_hidden_width` (`null` → `pair_width`), `trunk_block_type` (`"pair_only"` \| `"pairformer"`), `single_width` (`384`), `single_heads` (`16`), `tri_attn_heads` (`4`), `tri_attn_head_dim` (`32`), `trunk_blocks` (`24`), `lm_encoder_blocks` (`4`), `coda_blocks` (`2`), `transition_expansion` (`4`), `norm_type` (`"layernorm"` \| `"rmsnorm"`), `layer_norm_eps` (`1e-5`), `dropout_mode` (`"row_shared"` \| `"line"` \| `"none"`), `pair_dropout` (`0.25`), `trunk_dropout` (`0.0`), `pair_ffn_type` / `single_ffn_type` / `diffusion_ffn_type` (`"swiglu"` \| `"geglu"` \| `"relu2"` \| `"moe"`), `interaction_constraints_enabled` (`false`) |
+| **Geometric MoE** | `moe_num_shared` (`1`), `moe_num_routed` (`8`), `moe_top_k` (`2`), `moe_expert_hidden_size` (`null`), `moe_diversity_floor` (`4.0`), `moe_bias_lr_global` (`1e-3`), `moe_bias_lr_group` (`1e-4`), `moe_bias_leak` (`0.99`), `moe_bias_clip` (`0.05`) |
+| **Recurrence** | `recurrence_type` (`"contractive"` \| `"residual"` \| `"none"`), `recurrence_distribution` (`"poisson"` \| `"uniform"`), `recurrence_poisson_mean` (`3.0`), `recurrence_min_loops` (`1`), `recurrence_max_loops` (`6`), `recurrence_grad_loops` (`2`), `inference_num_loops` (`10`) |
+| **Diffusion, EDR & sampler** | `sigma_data` (`16.0`), `fourier_dim` (`256`), `diffusion_blocks` (`12`), `diffusion_heads` (`16`), `diffusion_transition_multiplier` (`2`), `diffusion_atom_blocks` (`3`), `diffusion_atom_heads` (`4`), `edr_enabled` (`false`), `edr_sigma_threshold` (`16.0`), `edr_train_max_passes` (`10`), `edr_eval_passes` (`2`), `train_noise_log_mean` (`-1.2`), `train_noise_log_std` (`1.5`), `inference_num_steps` (`14`), `inference_sigma_max` (`160.0`), `inference_sigma_min` (`4e-4`), `inference_rho` (`7.0`), `inference_sigma_cap` (`256.0`), `gamma_0` (`0.8`), `gamma_min` (`1.0`), `noise_scale` (`1.003`), `step_scale` (`1.5`), `inference_num_samples` (`1`) |
+| **Distogram & confidence** | `distogram_bins` (`64`), `distogram_min_dist` (`2.0`), `distogram_max_dist` (`22.0`), `confidence_enabled` (`true`), `confidence_block_type` (`"pair_only"` \| `"pairformer"`), `confidence_single_residual` (`true`), `confidence_blocks` (`4`), `plddt_bins` (`50`), `pae_bins` (`64`), `pde_bins` (`64`), `pae_max_dist` (`32.0`), `confidence_dist_bins` (`39`), `confidence_min_dist` (`3.25`), `confidence_max_dist` (`50.75`) |
+| **Kernels & chunking** | `trimul_backend` (`"auto"` \| `"reference"`, also controls `TriangleAttention`), `trimul_chunk_size` (`64`), `inference_chunk_size` (`128`), `attention_backend` (`"auto"` \| `"flex"` \| `"dense"`) |
 
 ## Evo fields (`evo.*`)
 
@@ -691,91 +673,5 @@ Backed by `oplm.config.EvoRunConfig`; the evolutionary annealing training block
 | `evo.eps_u` | `float` | `0.02` | Upper endpoint exclusion when drawing bridge progress `u ~ Uniform[0, 1 - eps_u]`; finite, in `(0, 1)`. |
 | `evo.diag_every` | `int` | `100` | Cadence (optimizer steps) for `EvoDiagnosticsCallback` (`evo_diag/*` per-group grad norms, FiLM scale/shift/weight RMS, and backbone/`lm_head` relative weight drift). `0` disables. DDP / single-GPU only (skipped with a warning under `hsdp`). |
 
-## Examples
-
-### Minimal CPU smoke train
-
-```yaml
-model:
-  hidden_size: 64
-  num_hidden_layers: 2
-  num_attention_heads: 4
-  max_position_embeddings: 128
-
-train:
-  max_steps: 10
-  batch_size: 4
-  warmup_steps: 0
-  wandb_enabled: false
-  mixed_precision: no
-  output_dir: outputs/smoke
-
-data:
-  train: tests/fixtures/training/test_sequences.parquet
-  num_workers: 0
-  pin_memory: false
-```
-
-### Train with eval
-
-```yaml
-train:
-  eval_every: { steps: 500 }
-
-data:
-  train: /data/train_sequences.parquet
-  eval:
-    heldout:
-      path: /data/eval_sequences.parquet
-      type: sequence
-    structures:
-      path: /data/pdb
-      type: structure
-      every: { steps: 2_000 }
-      contact_threshold: 8.0
-      categorical_jacobian_sample_size: 12
-```
-
-### Checkpoint resume
-
-```yaml
-train:
-  output_dir: outputs/base-run
-  resume_from: outputs/base-run/checkpoint-10000
-```
-
-### Inference / embedding extraction
-
-CLI:
-
-```bash
-oplm encode MKWVTFISLLLLFSSAYS MLPGLALLLLAAWTARA \
-  --model outputs/base-run/checkpoint-10000 \
-  --output embeddings.pt
-```
-
-Python:
-
-```python
-import torch
-from oplm import OplmForMaskedLM, LogitsConfig
-
-model = OplmForMaskedLM.from_pretrained("outputs/base-run/checkpoint-10000").eval()
-
-with torch.no_grad():
-    out = model.logits(
-        ["MKWVTFISLLLLFSSAYS"],
-        LogitsConfig(sequence=True, return_embeddings=True),
-    )
-
-out.sequence_logits   # (1, T, 33)
-out.embeddings        # (1, T, hidden_size)
-```
-
-See [inference.md](inference.md) for more inference examples.
-
-`train.init_from` (default `null`) initializes a fresh training stage from a local
-HF export or a checkpoint directory containing `hf/`. Only weights and persistent
-model buffers transfer. Configure a new output directory and stage-local LR,
-warmup, and step budget. A resolved full-state resume always takes precedence and
-never reads the initialization source. See [the staged training example](training.md#training-a-separate-looped-stage).
+For worked training, resume, branching, and inference examples, see [training.md](training.md) and
+[inference.md](inference.md).

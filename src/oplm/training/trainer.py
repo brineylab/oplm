@@ -710,8 +710,7 @@ class Trainer:
         # built from ShardedProteinDataset, which already stripes rows over the
         # joint (rank, worker) index. Passing it through accelerator.prepare would
         # wrap it in accelerate's own IterableDatasetShard, striping a second time
-        # and silently dropping rows (confirmed in
-        # .superpowers/sdd/TODOS/task-0.1-report.md). DeviceDataLoader below
+        # and silently dropping rows. DeviceDataLoader below
         # supplies the only two things prepare was providing for the dataloader:
         # device placement and set_epoch forwarding.
         #

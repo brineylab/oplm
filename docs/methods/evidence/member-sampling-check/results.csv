@@ -1,2 +1,2 @@
-arm,wandb_run,job_id,commit,config,step
-members,gxjs1i2j,34399,628d7bf,configs/members.yaml,10000
+arm,wandb_run,job_id,commit,step
+members,gxjs1i2j,34399,628d7bf,10000

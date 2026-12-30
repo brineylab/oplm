@@ -1,4 +1,4 @@
-# Pair-width 256 fold head training config (docs/FOLD.md). Point data.train and
+# Pair-width 256 fold head training config (docs/fold.md). Point data.train and
 # data.eval.valid.path at self-contained Parquet shard directories in STRUCTURE_SCHEMA v2
 # (32-column pre-tokenized all-atom schema; oplm.fold.data.complex).
 # Launch on Slurm via `oplm slurm generate --config configs/fold/proof-w256.yaml --name fold-proof-w256 --out <dir>`

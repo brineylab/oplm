@@ -1,10 +1,12 @@
 # OPLM
 
-One open project, two models:
+One open project, three model capabilities:
 
 - **OPLM** is a protein language model. Give it protein sequences and it gives back per-residue
   and per-protein embeddings, plus amino-acid logits.
-- **OPLMFold** predicts protein structure on top of OPLM.
+- **OPLM.evo** adds continuous-time evolutionary annealing on top of OPLM for trajectory sampling
+  and indel/substitution variant-effect prediction ([docs/evo.md](docs/evo.md)).
+- **OPLMFold** predicts all-atom biomolecular structures on top of OPLM ([docs/fold.md](docs/fold.md)).
 
 The weights, the exact training data and how it was built, and the full recipe are all open
 (weights and data are being published now).
@@ -51,8 +53,9 @@ the `transformers` `Auto*` classes are covered in [docs/inference.md](docs/infer
 
 ### Predict a structure
 
-**Coming soon.** OPLMFold is not usable yet. This section will hold the structure-prediction
-quickstart when it ships.
+The OPLMFold all-atom architecture, `fold()` / `fold_complex()` Python API, and
+`oplm fold predict|eval|compare` CLI are implemented in `oplm.fold` ([docs/fold.md](docs/fold.md));
+trained OPLMFold weights are not published yet.
 
 ## Models
 
@@ -74,12 +77,16 @@ Today:
   ([docs/inference.md](docs/inference.md)).
 - `oplm encode`: per-residue embeddings for a list of sequences, written to a file
   ([docs/inference.md, *Command line*](docs/inference.md#command-line)).
+- `oplm eval`: standalone evaluation of saved checkpoints
+  ([docs/evaluation.md, *Offline evaluation*](docs/evaluation.md#offline-evaluation)).
+- `OPLM.evo` continuous-time evolutionary annealing, sampling, and indel/substitution VEP
+  ([docs/evo.md](docs/evo.md)).
+- `OPLMFold` all-atom structure prediction head, training, and `oplm fold predict|eval|compare`
+  ([docs/fold.md](docs/fold.md)).
 
 Coming:
 
-- Standalone evaluation of a saved checkpoint, #57
-  ([docs/evaluation.md, *Offline evaluation*](docs/evaluation.md#offline-evaluation)).
-- Structure prediction with OPLMFold.
+- Published OPLM and OPLMFold weights on the Hugging Face Hub (#62).
 
 ## Training and reproducing
 

@@ -14,19 +14,14 @@ data:
   # parquet must have columns sequence_id, sequence.
   train: null
 
-  # Evaluation dataset(s). Named map; each entry needs `path` and `type`
-  # (sequence, structure, proteingym, tape, proteinglue, everest). Per-dataset
-  # cadence (`every`): exactly one of {steps: N} | {tokens: N}, optional
-  # at_start (default false) / at_end (default true); datasets that omit `every`
-  # use train.eval_every. Task-specific keys sit at the same level as
-  # `path`/`type`. See docs/evaluation.md, `data.eval` schema.
-  #   eval:
-  #     heldout:    { path: /data/eval.parquet, type: sequence, every: { tokens: 20_000_000 } }
-  #     structures: { path: /data/pdb, type: structure, every: { steps: 20_000 },
-  #                   categorical_jacobian_sample_size: 12 }
-  #     proteingym: { path: /data/proteingym_dms_monitor, type: proteingym, every: { steps: 5_000 },
-  #                  scoring: wt_marginals, top_k_fraction: 0.1 }
+  # Evaluation dataset(s). Named map; each entry needs `path` and `type` (see
+  # docs/evaluation.md for all registered types and `data.eval` schema). Per-dataset
+  # cadence (`every`): exactly one of {steps: N} | {tokens: N}, optional at_start
+  # (default false) / at_end (default true); omitted `every` inherits train.eval_every.
   eval: null
+
+  # Optional anchor training dataset(s) for EvoTask (MLM or distillation anchor).
+  anchor_train: null
 
   # Collation padding: null = pad to batch-longest; N = pad to smallest multiple of N >= batch-longest.
   pad_to_multiple_of: null
@@ -46,6 +41,8 @@ data:
   pin_memory: true
   prefetch_factor: 4
 
-  # Shard iteration behavior (only affects sharded parquet directories)
+  # Row-group and within-row-group iteration behavior (Parquet shards/files)
   shuffle_shards: true
   shuffle_rows: true
+  reshuffle_on_refill: true
+  drop_last: true

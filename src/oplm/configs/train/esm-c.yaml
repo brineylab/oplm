@@ -75,6 +75,14 @@ model:
 
   initializer_range: 0.02
 
+  evo_enabled: false
+  evo_cond_dim: 128
+  evo_t_min: 0.005
+  evo_t_max: 2.5
+  evo_prior_sub_rate: 0.5
+  evo_prior_indel_rate: 0.05
+  evo_max_rate: 500.0
+
 train:
   optimizer: adamw
   lr: 0.0008 # 24k-step ESM-C μP campaign (oplm-mup-esmc-4M; base LR at width 768)

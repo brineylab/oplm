@@ -14,8 +14,8 @@ history. Git history is the history.
   - [evaluation.md](evaluation.md)
   - [fold.md](fold.md)
 - **Evidence records** live in `evidence/<slug>/`, one directory per decision: a `README.md`, a
-  `results.csv`, a `configs/` directory with each arm's resolved config, and a `curves.csv` only
-  when the figure is a curve.
+  `results.csv`, and a downsampled `curves.csv` (or named summary CSV) only when the figure needs
+  more than `results.csv`.
 
 ## Rules
 
@@ -66,18 +66,15 @@ Anything unmatched between arms, anything measured at a proxy scale, anything no
 
 ## CSV conventions
 
-A record that reuses another record's runs points its `config` column at that record's `configs/`
-instead of copying the files.
-
-`results.csv` has one row per run, with these columns first and the metrics after them:
+`results.csv` has one row per run, with these columns first, followed by the varied arm settings
+and metrics:
 
 | Column | Content |
 |---|---|
 | `arm` | Short name of the arm, as used in the record's table. |
-| `wandb_run` | W&B run ID (the 8-character ID, not the display name). |
+| `wandb_run` | W&B run ID (the 8-character ID, not the display name), which stores the full resolved run config. |
 | `job_id` | Slurm job ID, empty if none. |
-| `commit` | Commit the run was launched from. |
-| `config` | `configs/<arm>.yaml`: the run's resolved config (`output/config.yaml` from the run directory), committed next to the CSV. |
+| `commit` | Commit the run was launched from (pins `src/oplm/configs/` defaults). |
 | `step` | Step the metrics were read at. |
 
 Metric columns use the W&B metric name where the number was read from W&B, and a descriptive

@@ -124,10 +124,17 @@ artifact is named; deepclust70 re-cut values come from `deepclust70/train/summar
 
 uniref70 was built by `oplm data uniref70` (oplm 0.4.1.dev252+ga400dfede; MMseqs2
 18.8cc5c), seed 0, 32 threads. Clustering ran 2026-10-30 at commit `ea4b33a`; the eval
-screen ran at `e6f331c` and the write at `a400dfe`; output written 2026-11-01. The
-`oplm_version` in `summary.json` was corrected by hand: the editable install's metadata
-was stale (`summary.json`, `oplm_version_note`). Design and rationale:
-`docs/superpowers/specs/2026-10-30-sequence-pretraining-dataset-design.md`.
+screen ran at `e6f331c` and the write at `a400dfe`; output written 2026-11-01.
+
+### Data build CLI (`oplm data`)
+
+`src/oplm/data/build/cli.py` exposes five dataset-preparation commands (`oplm data <cmd> --help`):
+
+- `oplm data uniref70 --uniref90 FASTA --release TAG --deepclust70 DIR --workdir DIR --out DIR` — cluster UniRef90 at 70% id / 80% cov, globally shuffle, screen held-out eval/test sets, and write Parquet shards.
+- `oplm data deepclust70-heldout <orig-dir> <out-dir> --deepclust70 DIR --uniref70 DIR --workdir DIR` — screen DeepClust70 eval/test pools against both training sets.
+- `oplm data deepclust70-return <orig-dir> <out-dir> --uniref70 DIR --workdir DIR` — screen unused DeepClust70 candidates against eval/test and return survivors to the final train shard.
+- `oplm data reshard <src-dir> <out-dir> --rows-per-shard N` — re-cut Parquet shards while preserving global row order and extra columns.
+- `oplm data manifest <dataset-dir>` — write `manifest.parquet` (path, rows, bytes, sha256).
 
 ### Primary sources
 
@@ -285,18 +292,10 @@ Eval and test are disjoint and are not in `train/`; candidates not chosen go bac
 Of the 500,000 candidates, 412,231 hit deepclust70 and 214,223 hit another uniref70
 cluster (a candidate can hit both).
 
-The build stops if a stratum's survival is under 5%, because the survivors are then a
-narrow slice. gte2 tripped it. On 2026-11-01 the user chose to use the survivors anyway,
-since 10,832 is enough for 5,000 eval and 5,000 test, and reran with
-`--min-survival 0.04` (commit `a400dfe`). So the gte2 eval and test sets come from the
-4.3% of multi-member clusters with no ≥ 70%-identity relative anywhere in training. They
-are a narrower slice than a random gte2 draw: clusters with a close relative elsewhere
-in training are excluded. A bigger pool would not help: the pool is a uniform draw from the
-stratum, so 4.3% estimates the share of all gte2 clusters with no relative, and more
-candidates give more survivors at the same rate and of the same kind.
-
-The old `uniref70/eval.parquet` is dropped: its provenance is unknown and it is not
-published. Loss on the new evals is not comparable with earlier runs' curves.
+The build stops if a stratum's survival is under 5%; gte2 (4.3%) ran with
+`--min-survival 0.04` (commit `a400dfe`) because 10,832 survivors suffice for 5,000 eval
+and 5,000 test clusters. The gte2 eval/test sets are therefore clusters with no ≥ 70%-id
+relative anywhere in training.
 
 **deepclust70 held-out** (`oplm data deepclust70-heldout`; values from
 `deepclust70/heldout.json`). deepclust70's original held-out files (15,000 eval and
@@ -359,17 +358,12 @@ Provenance for the methods section: every value is copied from the build artifac
 named beside it.
 
 Sets: `casp15_16`, `cameo`, `pdb40`, and the seed-42 subsets `cameo_256`, `pdb40_2048`
-and `pdb40_256`. They were built with the historical `oplm fold eval-sets` tool
-([`build.py` at `33825b4`](https://github.com/brineylab/oplm/blob/33825b4/src/oplm/fold/evalsets/build.py))
-and published as the Hugging Face dataset
-[`brineylab/oplm-structure-evals`](https://huggingface.co/datasets/brineylab/oplm-structure-evals).
-They are scored by the `structure` eval type (see *Scoring* below).
-
-Built 2026-10-27 at commit [`33825b4`](https://github.com/brineylab/oplm/blob/33825b4/src/oplm/fold/evalsets/build.py)
-(oplm 0.4.1.dev180+gc0b5f08aa; MMseqs2 18.8cc5c, installed from bioconda). Output: `$OPLM_DATA/hf/structure-evals/2026-10-12/`,
-with a `README.md`, `summary.json` (per-stage counts) and `manifest.parquet` (one row per
-structure, with its sha256). Design and rationale:
-`docs/superpowers/specs/2026-10-27-structure-eval-sets-design.md`.
+and `pdb40_256`. They were built on 2026-10-27 with the historical `oplm fold eval-sets`
+tool ([`build.py` at `33825b4`](https://github.com/brineylab/oplm/blob/33825b4/src/oplm/fold/evalsets/build.py),
+MMseqs2 18.8cc5c) and published as
+[`brineylab/oplm-structure-evals`](https://huggingface.co/datasets/brineylab/oplm-structure-evals)
+(tag `2026-10-12`, commit `08f188a3`; see [evaluation.md, *Published structure eval sets*](evaluation.md#published-structure-eval-sets)
+for usage and scoring). Output includes `README.md`, `summary.json`, and `manifest.parquet`.
 
 #### Sources
 
@@ -418,13 +412,8 @@ structure, with its sha256). Design and rationale:
    fraction, then entry and chain id. Up to five candidates were tried in that order; the first
    passing the curation rules became the cluster's representative.
 8. **Subsets.** Seed-42 random subsets of chains ≤ 512 residues: `cameo_256`, `pdb40_2048`
-   and `pdb40_256`, with `pdb40_256` contained in `pdb40_2048`.
-9. **Scoring** (the `structure` eval type). Unsupervised contact precision from the model's
-   categorical Jacobian (20 single-substitution forward passes per residue of the full input
-   sequence; centered, symmetrized, APC-corrected), reported as precision at L, L/2 and L/5 over
-   long-range pairs (sequence separation ≥ 24). Pairs involving a residue without backbone
-   coordinates are excluded, and L is the number of residues with N, Cα and C coordinates, not
-   the full sequence length.
+   and `pdb40_256`, with `pdb40_256` contained in `pdb40_2048`. For scoring details, see
+   [evaluation.md, *structure*](evaluation.md#structure).
 
 #### Counts
 
@@ -451,51 +440,30 @@ from PDB40. Both counts are reported; nothing is removed.
 
 #### Distribution
 
-Published 2026-10-27 as the Hugging Face dataset
-[`brineylab/oplm-structure-evals`](https://huggingface.co/datasets/brineylab/oplm-structure-evals),
-folder `2026-10-12/`, tag `2026-10-12` (commit `08f188a3`). The Hub limits a directory to
-10,000 files, so `pdb40/` is distributed as `2026-10-12/pdb40.tar.gz` (29,429 files; sha256
-`2aa92cc7a9b715d7374df1af04bb068be468fabb4afd73b73ff1e2615cc4cc08`), which extracts to `pdb40/`;
-the other sets are plain folders, byte-identical to the build output. Licenses: `cameo` and
-`pdb40` derive from the wwPDB archive (CC0 1.0); `casp15_16` and the CASP files in `sources/`
-fall under the Protein Structure Prediction Center's terms.
+Published 2026-10-27 at [`brineylab/oplm-structure-evals`](https://huggingface.co/datasets/brineylab/oplm-structure-evals)
+(tag `2026-10-12`, commit `08f188a3`; `pdb40.tar.gz` sha256
+`2aa92cc7a9b715d7374df1af04bb068be468fabb4afd73b73ff1e2615cc4cc08`). `cameo`/`pdb40` derive from
+wwPDB (CC0 1.0); `casp15_16` falls under the Prediction Center's terms. See
+[evaluation.md, *Published structure eval sets*](evaluation.md#published-structure-eval-sets) for
+context-length minimums and extraction.
 
 ### Coevolution data
 
-MSA-derived Potts contact maps for `casp15_16`, `cameo_256`, `pdb40_256` and `pdb40_2048`. They
-back the `coevo_*` and `p_at_L_*` structure-eval metrics ([evaluation.md](evaluation.md)). They
-were built into a `coevolution/` folder beside the sets using the historical
-`oplm fold eval-coevolution` pipeline
+MSA-derived Potts contact maps for `casp15_16`, `cameo_256`, `pdb40_256`, and `pdb40_2048`,
+backing the `coevo_*` and `p_at_L_*` structure-eval metrics ([evaluation.md](evaluation.md#coevolution-metrics)).
+Built 2026-11-10 at commit `6b7c06c` with the historical `oplm fold eval-coevolution` pipeline
 ([`coevolution.py` at `2f2e33b`](https://github.com/brineylab/oplm/blob/2f2e33b/src/oplm/fold/evalsets/coevolution.py)).
-Design and rationale:
-`docs/superpowers/specs/2026-11-07-coevolution-eval-design.md`.
-
-Built 2026-11-10 at commit `6b7c06c` (oplm 0.4.1.dev290+g6b7c06cdb). The build's `README.md`
-and `summary.json` carry this commit.
 
 1. **Sequences.** The 2,372 distinct full sequences across the four sets, keyed by sha256.
    `pdb40_256` is inside `pdb40_2048`, and CAMEO and CASP overlap PDB40, so files are shared.
    CASP domains use the full target sequence.
-2. **MSAs.** MSAs were fetched from the lab's ColabFold-API server
-   ([mmseqs2-server-randy](https://github.com/brineylab/mmseqs2-server-randy),
-   `http://randy.scripps.edu:8765`) on 2026-11-09/10 (23:00–02:43 UTC), in batches of 100
-   sequences.
-   - Mode `env`: the UniRef30 2302 hits, then the ColabFoldDB 2023 environmental hits. The query
-     appears once.
-   - The server runs ColabFold's own search and filtering, which caps and diversifies hits
-     (about 3,000 per identity band, at most 95% identity to each other).
-   - Stored as returned in `msas/<sha256>.a3m.gz`.
-   - Median depth is 6,092 rows. 16 sequences got no hits; their maps come from the query
-     alone and fall in the `low` bin.
-3. **Preprocessing.**
-   - Insertions (lowercase) are removed, and the first 20,000 rows are kept.
-   - Non-standard residues are treated as gaps.
-   - Rows covering less than 75% of the query are dropped (as hhfilter `-cov 75`). This keeps a
-     median 51% of rows.
-   - Columns with 50% or more gaps are dropped (GREMLIN_TF's cutoff).
-   - ColabFold MSAs are full of local hits. An earlier fit that only dropped columns more than
-     25% gapped kept no columns for 205 sequences, and lowered long-range Potts P@L from 0.32
-     to 0.20 on 100 `pdb40_256` chains.
+2. **MSAs.** Fetched in mode `env` (UniRef30 2302 + ColabFoldDB 2023 environmental hits,
+   ColabFold filtering capping ~3,000 per identity band at ≤ 95% pairwise identity) via a local
+   ColabFold MMseqs2 server and stored in `msas/<sha256>.a3m.gz`. Median depth is 6,092 rows;
+   16 sequences got no hits and fall in the `low` bin.
+3. **Preprocessing.** Remove lowercase insertions, keep first 20,000 rows, treat non-standard
+   residues as gaps, drop rows covering `< 75%` of the query (hhfilter `-cov 75`, median 51%
+   retained), and drop columns with `≥ 50%` gaps (GREMLIN_TF cutoff).
 4. **Neff.** Each row is weighted by 1 / (number of rows at ≥ 80% identity over the kept
    columns, gaps included). Neff is the sum of the weights.
 5. **Potts fit.** A GREMLIN pseudolikelihood fit, a PyTorch port of GREMLIN_TF v2.1 with its
@@ -592,49 +560,34 @@ ignored by training and sequence-eval loaders and preserved by `oplm data reshar
 files with `oplm data reshard` changes shard and row indices, and so the members drawn.
 
 Optional distillation shards carry `teacher_logits` and/or `teacher_contacts` (plus
-`teacher_neff` and/or `teacher_neff_sqrt_l` when runtime gating is configured via
+`teacher_neff` / `teacher_neff_sqrt_l` when runtime `Neff` gating is set; see
 [config.md, *Distillation fields (`distill.*`)*](config.md#distillation-fields-distill)).
-When `distill:` is unset, these columns are ignored. When `distill:` is set, distilled
-sources may be interleaved freely with plain sources (including plain `sample_members`
-sources); shards that carry `teacher_logits` or `teacher_contacts` themselves reject
-`sample_members` and require any configured `Neff` gate column at dataset construction.
-Rows with null, non-finite, or below-threshold `Neff` values fall back to plain CE (and
-drop contact supervision). During 1D collation, only `<mask>`-replaced canonical
-amino-acid positions are decoded (aligned to the pre-truncation prefix if the sequence is
-clipped to `model.max_position_embeddings - 2`); BERT's kept-unchanged and random-AA
-replacement positions, non-canonical residues (`X`, `B`, `U`, `Z`, `O`), and any position
-with a non-finite (`NaN`/`±inf`) teacher channel stay on plain CE so query-masked teacher
-logits only supervise `<mask>` inputs (also supporting partial-fold teachers like `K=2`).
-During 2D collation (`distill.contact_weight > 0`), valid `teacher_contacts` payloads are
-decoded for `min(seg_res_len, stored_len)` prefix residues at `contact_min_sep ≥ stored_min_sep`,
-length-sorted, and packed into `teacher_contact_meta` (list of `(row_idx, start_pos,
-seg_res_len, contact_len, value_offset)` tuples) plus one flat `uint8` tensor
-`teacher_contact_values` for both unpacked and packed batches. When `distill.contact_max_residues`
-is set to `M` and `contact_len > M`, `M` sorted residue indices are sampled without replacement,
-packing the `k = 1` upper triangle (`0` where `orig_j - orig_i < contact_min_sep`) and appending
-the sorted `int32` original residue indices as a 6th tuple element on `teacher_contact_meta`.
-Evaluation dataloaders never load teacher logits or contacts.
+Use `oplm.data.sequence.collate.encode_teacher_contacts(probs, *, min_sep=6)` and
+`decode_teacher_contacts(...)` for the 2D payload; `collate.py` enforces exact `teacher_logits`
+byte length `len(sequence) * 40` (fill uncovered tail/fold sites with `NaN`, not truncated) and
+contact header bounds `1 <= stored_min_sep <= 255`, `stored_len <= min(len(sequence), 65535)`.
+Distilled sources interleave freely with plain sources, reject `sample_members` on distilled
+shards, route non-finite / non-canonical / non-`<mask>` positions back to plain CE, and emit
+`teacher_logits` / `teacher_mask` and `teacher_contact_meta` / `teacher_contact_values` (with
+optional `distill.contact_max_residues` subsampling). Eval loaders never load teacher columns.
 
-Only the needed columns are read, one row group at a time
-(`ParquetFile.read_row_group(rg_idx, columns=[...])`). There is no
-HuggingFace `datasets` integration; parquet is the only on-disk format.
+Only needed columns are read, one row group at a time (`ParquetFile.read_row_group`), with no
+HuggingFace `datasets` wrapper. `ShardedProteinDataset` is a streaming `IterableDataset`: it
+reads Parquet footers at init, shuffles row-group order across shards (`data.shuffle_shards`) and
+rows within each row group (`data.shuffle_rows`) per epoch, and partitions the logical stream into
+disjoint contiguous slices across `(world_rank, worker_id)` (`~1×` read amplification).
+`InterleavedDataset` mixes multiple sources by normalized `fraction` (refilling exhausted sources
+in a fresh order when `data.reshuffle_on_refill=true` and equalizing stream counts when
+`data.drop_last=true`). World-size-independent cursor replay (`DataCursor`, `Reshard` interval
+back-projection, and path-independent `train_data_fingerprint`) is described in
+[training.md, *Resuming on different hardware*](training.md#resuming-on-different-hardware).
+Training loaders wrap the PyTorch `DataLoader` in `DeviceDataLoader` (`src/oplm/data/sequence/loaders.py`)
+rather than `accelerator.prepare()`, preventing Accelerate's `IterableDatasetShard` from
+double-sharding to `1/N²` (and injecting CPU `valid_tokens` on unpacked dict batches).
 
-`ShardedProteinDataset` is an `IterableDataset` (streaming, not map-style). It
-discovers shards and their non-empty row groups from parquet footer metadata at
-construction (no data loaded), shuffles per epoch via `set_epoch(epoch)` at two
-independent granularities (row-group order across shards, and within-row-group
-row order), and partitions the surviving logical stream into disjoint, gap-free
-**contiguous slices** across the joint `(world_rank, worker_id)` index
-independent of launcher behavior. Each worker therefore reads only the row
-groups overlapping its slice (rather than every worker reading every shard),
-keeping read amplification near `1×` and bounding per-worker memory to a single
-row group. `InterleavedDataset` mixes multiple sources by sampling fraction
-(normalized to 1.0); exhausted sources re-initialize so unequal sizes keep
-mixing at the target ratio. With `data.reshuffle_on_refill` (the default) each
-such refill reads the source in a fresh order, so an oversampled source is not
-replayed as the same sequence of rows. With `data.drop_last` (the default) every
-`(rank, worker)` stream gets the same number of rows per epoch and partial
-batches are dropped, so all ranks run the same number of full batches per epoch.
+Two task-specific Parquet pipelines also subclass `ShardedProteinDataset`: `StructureDataset`
+(`STRUCTURE_SCHEMA` v2 all-atom complexes, see [fold.md, *Training data*](fold.md#training-data))
+and `EvoPairDataset` (Layer 2 evolutionary pairs, see [evo.md, *Recipe*](evo.md#recipe)).
 
 ## Tokenizer
 
@@ -655,11 +608,9 @@ The 20 canonical amino acids occupy IDs 4–23 (`canonical_amino_acid_ids()` in
 tokens. The data layer uses this one tokenizer, so data token IDs are exactly the IDs
 the model's embedding table expects. Every downstream constant (`mask_token_id`,
 `pad_token_id`, `non_maskable_ids`, the canonical-AA set) is derived from the live
-tokenizer instance, never hardcoded (`src/oplm/data/tokenizer.py`). The canonical-AA
-set is also the random-replacement pool for masking and the masked-marginal scoring
-pool for eval. An earlier data-side tokenizer defined a different, off-by-one
-vocabulary (its IDs did not match the model's embedding rows) and was removed;
-`tests/data/test_tokenizer.py` checks every derived constant against the live tokenizer.
+tokenizer instance, never hardcoded (`src/oplm/data/tokenizer.py`). The canonical-AA set is also the random-replacement pool for masking and the masked-marginal
+scoring pool for eval (`tests/data/test_tokenizer.py` checks every derived constant against the
+live tokenizer).
 
 Per-residue features (such as masking weights) follow the same truncation,
 `<cls>`/`<eos>` insertion and padding as `input_ids` via `align_per_residue`
@@ -667,30 +618,36 @@ Per-residue features (such as masking weights) follow the same truncation,
 
 ## Collation
 
-Two composable pieces (`src/oplm/data/sequence/collate.py`):
+Three composable pieces (`src/oplm/data/sequence/collate.py`, `batching.py`):
 
-- **`tokenize_and_pad(batch)`**: the shared primitive. Truncates each raw
-  sequence to `max_length - 2` (room for `<cls>`/`<eos>`), tokenizes, pads to the
-  batch max with `<pad>`, and returns `{input_ids, attention_mask}`. No masking,
-  no labels. Reused by the variant/structure/downstream consumers.
-- **`MLMCollator`**: calls the primitive, applies masking, and adds `labels`.
+- **`tokenize_and_pad(batch)`**: truncates each raw sequence to `max_length - 2` (room for
+  `<cls>`/`<eos>`), tokenizes, pads to batch-max (or `data.pad_to_multiple_of`) with `<pad>`,
+  and returns `{input_ids, attention_mask}`. Reused by variant/structure/downstream consumers.
+- **`MLMCollator`**: calls `tokenize_and_pad`, applies dynamic (or deterministic eval) masking,
+  and adds `labels` (plus optional teacher distillation tensors and `sequence_ids` when
+  `keep_sequence_ids=True`).
+- **`TokenBatcher` + `RowFiller`** (production token mode: `train.tokens_per_step` /
+  `train.batch_tokens`): wraps `ShardedProteinDataset` / `InterleavedDataset` inside each worker
+  (`batch_size=None`, `_identity_collate`), packing rows in-order (`first_fit`) into fixed
+  `(pack_rows, model.max_position_embeddings)` shapes and attaching `stream_position` for
+  world-size-independent cursor replay.
 
-Every sequence batch (train and eval) has exactly three keys:
+Base keys on every sequence batch:
 
-| Key | Shape | Dtype | Notes |
-| --- | --- | --- | --- |
-| `input_ids` | `(B, T)` | long | canonical IDs, `<cls>…<eos>`, padded |
-| `attention_mask` | `(B, T)` | long | `1` = real token, `0` = pad |
-| `labels` | `(B, T)` | long | original id at masked positions, `-100` elsewhere |
+| Key | Shape / type | Notes |
+| --- | --- | --- |
+| `input_ids` | `(B, T)` long | canonical IDs, `<cls>…<eos>`, padded |
+| `attention_mask` | `(B, T)` long | `1` = real token, `0` = pad |
+| `labels` | `(B, T)` long | original ID at masked positions, `-100` elsewhere |
+| `valid_tokens` | `int` | real non-pad token count (added by `_pack()` and by `DeviceDataLoader` on unpacked train batches) |
 
-`T` is the batch-max length, capped at `model.max_position_embeddings`.
-`masking_weights`, when used, are consumed inside the collator and never emitted.
-
-With `data.pack_sequences: true` (training only), the collator masks as above and
-then packs the rows: each batch's sequences go back to back into as few rows of
-at most `model.max_position_embeddings` tokens as first-fit-decreasing finds. The
-batch then has `R ≤ B` rows and two more keys: `segment_ids` `(R, T)` long (`1..n`
-for the sequences in a row, `0` at pads) and `num_sequences` (a plain `int`, `B`).
+With `data.pack_sequences: true` (training only), `_pack()` packs masked sequences back-to-back
+(first-fit-decreasing in sequence mode into `R <= B` rows; in-order `RowFiller` in token mode into
+exact `(pack_rows, max_position_embeddings)`) and adds four keys: `segment_ids` `(R, T)` long
+(`1..n` per sequence, `0` at pads), `cu_seqlens` `(N_segs + 1,)` int32 (consumed by
+`model.packed_attention="varlen"`), `num_sequences` (`int`), and `valid_tokens` (`int`), plus
+`stream_position` in token mode and `teacher_*` keys when distillation is active. `masking_weights`
+are consumed inside the collator and never emitted.
 
 ## Masking
 
@@ -754,8 +711,8 @@ The sequence-eval builder also turns shard and row shuffling off.
 
 - **Truncation**: raw sequences are clipped to `max_length - 2` residues before
   tokenization.
-- **Padding**: batches pad to the batch-max length with `<pad>`; the emitted
-  `attention_mask` marks real vs pad positions.
+- **Padding**: unpacked batches pad to the batch-max length (or up to the next multiple of
+  `data.pad_to_multiple_of` when set) with `<pad>`; `attention_mask` marks real vs pad positions.
 - **Packing**: opt-in for training batches (`data.pack_sequences`; see
   [config.md](config.md)). The model keeps packed sequences apart: a
   block-diagonal attention mask, and Canon taps that would cross a sequence
@@ -778,28 +735,24 @@ below only load. The harness gets all its data through `oplm.data`; there is no
   `(L,3,3)` backbone N, CA, C with NaN for missing atoms, `chain_id`) for the
   contact-prediction eval task, via `load_structures(directory, max_structures=None)`.
   Parsing policy: first model, first chain; modified residues mapped to canonical
-  parents (`MSE→M`, `SEP→S`, `PTR→Y`); other heteroatoms skipped; unparseable files
-  skipped with a warning; results sorted by filename. BioPython is imported lazily,
-  so `import oplm.data` never hard-requires it.
+  parents (`MSE→M`, `SEP→S`, `PTR→Y`, `SEC→C`, `CSE→C`, `TPO→T`); coordinates placed onto the full
+  `SEQRES` sequence with `NaN` for unmodeled residues when PDB numbering fits; other heteroatoms
+  skipped; unparseable files skipped with a warning; results sorted by filename. BioPython is
+  imported lazily.
 - **Variant** (`src/oplm/data/variant/`): zero-shot variant-effect assays loaded
-  and validated from CSV (one per assay). The wild-type comes from, in order: an explicit
-  override (`EvalDatasetEntry.extra["wildtype"]` or a sidecar), then a constant
-  `wildtype` column (`protein_sequence` for clinical assays), then reconstruction from
-  `mutated_sequence`. DMS-substitution assays (`mutant`, `DMS_score`) load via
-  `load_variant_assays`, which reconstructs the wild-type from `mutated_sequence`
-  when no explicit WT is given and reads the optional `DMS_score_bin` column into
-  `VariantAssay.bin_labels` (used for AUROC). ProteinGym **clinical**-substitution
-  assays (`mutant`, `DMS_bin_score` = `Pathogenic`/`Benign`, `protein_sequence`)
-  load via `load_clinical_variant_assays`, which takes the wild-type directly from
-  the constant `protein_sequence` column (no reconstruction) and maps labels to
-  `1.0`/`0.0`. Scoring is masked-marginal with position-specific masking, not
-  `MLMCollator`.
-- **Downstream / embedding** (`src/oplm/data/downstream/`): labeled sequences
-  (TAPE, ProteinGLUE) with per-residue or sequence-level labels for
-  probing/fine-tuning, stored as parquet/CSV with a `sequence` column plus label
-  column(s). Per-residue labels are aligned to non-special positions and padded
-  with `-100`; sequence-level labels are one scalar (regression) or class index
-  (classification) per sequence.
+  and validated from CSV (one per assay). Wild-types resolve from a Python `wildtypes` dict
+  argument (when passed directly to the loader), a constant `wildtype` / `protein_sequence` column
+  (or companion FASTA / `reference_files/clinical_indels.csv`), or reconstruction from
+  `mutated_sequence`. `load_variant_assays` loads DMS substitution assays (`mutant`, `DMS_score`,
+  `mutated_sequence`, optional `DMS_score_bin`); `load_clinical_variant_assays` loads clinical
+  substitution assays (`protein_sequence`, `mutant`, `DMS_bin_score` → `1.0`/`0.0`); and
+  `load_indel_variant_assays` loads DMS and clinical indel assays into `IndelVariantAssay`
+  (supporting companion reference files and consensus WT inference). Eval tasks score via
+  `masked_marginals`, `wt_marginals`, or `ctmc` ([evaluation.md](evaluation.md#proteingym-and-proteingym_clinical)).
+- **Downstream / embedding** (`src/oplm/data/downstream/`): labeled sequence loader
+  (`load_downstream_dataset`, `collate_downstream_labels`) for parquet/CSV datasets with
+  per-residue (padded with `-100`) or sequence-level labels. Currently backs the `tape` and
+  `proteinglue` eval stubs (which raise `NotImplementedError`).
 
 ## Why the data is shuffled
 

@@ -36,8 +36,8 @@ arms show the same direction on every column.
 
 ## Runs
 
-- W&B project `oplm-170M-overfit`; IDs, Slurm jobs and resolved configs are in `results.csv` and
-  `configs/`. Run directories: `~/projects/oplm/mup_redo/runs/overfit-1of35*/` on the cluster.
+- W&B project `oplm-170M-overfit`; IDs, Slurm jobs, and commits are in `results.csv`. Run
+  directories: `~/projects/oplm/mup_redo/runs/overfit-1of35*/` on the cluster.
 - Discussion: issues #58 and #78.
 
 ## Caveats

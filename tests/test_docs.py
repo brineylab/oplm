@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import dataclasses
 import re
 from pathlib import Path
@@ -34,16 +35,17 @@ RETIRED: list[str] = [
     "OVERVIEW.md",
     "docs/fold/",
     "proof-w128",
+    "FOLD.md",
+    "docs/superpowers",
 ]  # tasks append retired doc names as they delete them
-# New docs are lowercase; the old uppercase docs (about to be deleted) are never checked.
 TREE_DOCS = [
     p
     for p in [
         REPO / "README.md",
         REPO / "AGENTS.md",
-        REPO / "docs" / "FOLD.md",
         REPO / "docs" / "README.md",
         *sorted(p for p in (REPO / "docs").glob("*.md") if p.name == p.name.lower()),
+        *sorted((REPO / "docs" / "methods").rglob("*.md")),
     ]
     if p.exists()
 ]
@@ -101,6 +103,20 @@ def test_no_references_to_retired_docs() -> None:
     assert not hits, "\n".join(hits)
 
 
+def test_retired_paths_do_not_exist() -> None:
+    lingering = []
+    for entry in RETIRED:
+        if "/" in entry:
+            dest = REPO / entry.rstrip("/")
+            if dest.exists():
+                lingering.append(str(dest.relative_to(REPO)))
+        elif entry.endswith(".md"):
+            for candidate in (REPO / entry, REPO / "docs" / entry):
+                if candidate.exists():
+                    lingering.append(str(candidate.relative_to(REPO)))
+    assert not lingering, f"retired paths still exist on disk: {', '.join(lingering)}"
+
+
 def test_documented_cli_commands_exist() -> None:
     runner = CliRunner()
     failures = []
@@ -112,7 +128,11 @@ def test_documented_cli_commands_exist() -> None:
                 if not m:
                     continue
                 argv = [m.group(1)]
-                if argv[0] in {"sweep", "slurm", "fold"} and m.group(2) and m.group(2)[0] != "-":
+                if (
+                    argv[0] in {"sweep", "slurm", "fold", "data"}
+                    and m.group(2)
+                    and m.group(2)[0] != "-"
+                ):
                     argv.append(m.group(2))
                 checked += 1
                 if runner.invoke(app, [*argv, "--help"]).exit_code != 0:
@@ -182,3 +202,27 @@ def test_pending_markers_have_the_exact_form() -> None:
             ):
                 bad.append(f"{doc.relative_to(REPO)}: {joined}")
     assert not bad, "\n".join(bad)
+
+
+def test_methods_evidence_csv_conventions() -> None:
+    evidence_root = REPO / "docs" / "methods" / "evidence"
+    records = sorted(p for p in evidence_root.iterdir() if p.is_dir())
+    assert records, "no docs/methods/evidence/ records found"
+    expected_leading = ["arm", "wandb_run", "job_id", "commit", "step"]
+    failures = []
+    for rec in records:
+        if not (rec / "README.md").is_file():
+            failures.append(f"{rec.relative_to(REPO)}: missing README.md")
+        csv_path = rec / "results.csv"
+        if not csv_path.is_file():
+            failures.append(f"{rec.relative_to(REPO)}: missing results.csv")
+        else:
+            with csv_path.open(newline="", encoding="utf-8") as f:
+                header = next(csv.reader(f), [])
+            if header[: len(expected_leading)] != expected_leading:
+                rel = csv_path.relative_to(REPO)
+                failures.append(f"{rel}: leading columns {header[:5]} != {expected_leading}")
+        for forbidden in ("configs", "raw"):
+            if (rec / forbidden).exists():
+                failures.append(f"{rec.relative_to(REPO)}: forbidden subdirectory {forbidden}/")
+    assert not failures, "\n".join(failures)

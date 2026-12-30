@@ -150,3 +150,6 @@ train:
   # Every N optimizer steps log per-group weight RMS and update/weight RMS ratio
   # under diag/* (0 = off; use a multiple of log_every; ddp only).
   weight_diag_every: 0
+  # Opt-in profiling windows written to <output_dir>/profile/ (null = disabled).
+  profile_start: null
+  profile_steps: 20

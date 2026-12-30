@@ -1,185 +1,117 @@
 # Running OPLM training on Slurm
 
-A practical guide to turning an ordinary oplm training config into Slurm job scripts and
-submitting them, using `oplm.slurm` — a general layer with no μP or sweep concepts in it. It
-targets a CoreWeave SUNK (Slurm-on-Kubernetes) cluster with Pyxis/enroot containers, but nothing
-about the schema is CoreWeave-specific.
+A practical guide to turning an oplm training config into Slurm job scripts and submitting them
+via `oplm.slurm` — a general layer with no μP or sweep concepts in it. It targets Slurm clusters
+with Pyxis/enroot containers, though nothing about the schema is vendor-specific.
 
-This is the *how-to* for the general layer. Related references:
+Related pages:
 
-- [training.md](training.md) — training itself (config, launch, checkpointing).
-- [config.md](config.md) — every `model.*` / `train.*` / `data.*` field.
-- [mup-lr.md](mup-lr.md) — the μP learning-rate sweep, a higher-level tool built on top of
-  this layer (per-phase job arrays, ranking, resubmission). Nothing on this page requires it.
-- [testing.md](testing.md#cluster-recovery-drills) — six opt-in failure-injection scripts for testing
-  checkpoint rollback, W&B continuity, automatic requeue, and replacement of failed nodes.
-
----
+- [training.md](training.md) — launching, schedules, checkpointing, resume, and fault tolerance.
+- [config.md](config.md) — every `model.*`, `train.*`, `data.*`, `distill.*`, `fold.*`, and `evo.*` field.
+- [mup-lr.md](mup-lr.md) — the μP learning-rate sweep built on top of this layer.
+- [testing.md](testing.md#cluster-recovery-drills) — opt-in failure-injection drills exercising recovery.
 
 ## Overview
 
 Add a `slurm:` block to any oplm training config, then run `oplm slurm generate` to write an
-`sbatch` script for it. `oplm slurm submit` queues the scripts a `generate` call wrote, and
-`oplm slurm status` reports which of them are still known to the scheduler.
+`sbatch` script and `jobs.json` manifest, `oplm slurm submit` to queue it, and `oplm slurm status`
+to inspect scheduler state.
 
-The `slurm:` block is validated but otherwise inert to everything else in the config: `load_config`
-accepts it as an unrecognized top-level key, and `serialize_config` (the writer used for a
-resolved, re-loadable run config) omits it — so a `slurm:` block never leaks into a training run's
-own saved config, and adding one to `configs/scaling.yaml` changes nothing about how that config
-trains.
+`load_config` tolerates `slurm:` as a top-level block and `serialize_config` omits it, so Slurm
+settings never leak into a run's saved `config.yaml`:
 
 ```bash
 oplm slurm generate --config configs/scaling.yaml --preset 400M --out jobs/400M train.batch_tokens=32768
 ```
 
-writes `jobs/400M/oplm-400M.sbatch` plus a small `jobs.json` manifest, ready for `oplm slurm
-submit jobs/400M` ([`oplm slurm generate`, `submit` and `status`](#oplm-slurm-generate-submit-and-status) has the full worked example).
-
----
-
 ## The `slurm:` block
 
-Every field, its type, and its default (`SlurmConfig` in `src/oplm/slurm/config.py`):
+Every field, type, and default (`SlurmConfig` in `src/oplm/slurm/config.py`):
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `partition` | string | *required* | Slurm partition (`#SBATCH --partition`). |
-| `time_limit` | scalar or table | *required* | Wall-clock limit(s). Four accepted forms, see [`nodes` and `time_limit`](#nodes-and-time_limit-four-accepted-forms). |
-| `nodes` | scalar or table | *required* | Node count(s). Same four forms. |
-| `max_batch_size` | map of preset → int | `{}` | Per-preset memory cap on per-device batch, consumed by the batch-plan derivation ([Per-device batch](#per-device-batch-and-gradient-accumulation-are-derived-not-configured)). |
-| `max_batch_tokens` | map of preset → int | `{}` | Per-preset memory cap on a device's token micro-batch, consumed by the token-mode plan (`resolve_token_plan`). Only token-mode sweeps and token-mode `scale` read it. |
+| `partition` | string | *required* | `#SBATCH --partition`. |
+| `time_limit` | scalar or table | *required* | Wall-clock limit(s); see [`nodes` and `time_limit`](#nodes-and-time_limit-four-accepted-forms). |
+| `nodes` | scalar or table | *required* | Node count(s); same four forms. |
+| `max_batch_tokens` | map of preset → int | `{}` | Per-preset memory cap on a device's token micro-batch (`resolve_token_plan`; read by token-mode sweeps and `scale`). |
+| `max_batch_size` | map of preset → int | `{}` | Per-preset memory cap on per-device sequence batch (`resolve_batch_plan`). |
 | `log_dir` | path | *required* | Directory for `--output`/`--error` logs. |
-| `env_file` | path | *required* | Shell script `source`d at job start; creates the job's node-local `$JOB_WORK_DIR` and exports object-storage / W&B credentials. |
+| `env_file` | path | *required* | Shell script `source`d on the batch node at job start; exports `$JOB_WORK_DIR` and storage/W&B credentials. |
 | `container_image` | path | *required* | Enroot/Pyxis `.sqsh` container image (`--container-image`). |
-| `container_mounts` | list of `host:container` strings | *required* | Extra bind mounts, **beyond** the automatic home-directory mount (see below). |
-| `install` | string | *required* | Shell command run in-container before training (e.g. `pip install oplm[train]`) — no baked-in dependency beyond a working Python + CUDA stack. |
-| `gpus_per_node` | positive int | `8` | GPUs requested per node (`--gres=gpu:N`). |
+| `container_mounts` | list of `host:container` | *required* | Extra bind mounts beyond the automatic `/mnt/home/${SLURM_JOB_USER}` mount added at render time. |
+| `install` | string | *required* | Shell command run in-container before training (e.g. `pip install oplm[train]`). |
+| `gpus_per_node` | positive int | `8` | `--gres=gpu:N`. |
 | `cpus_per_task` | positive int | `128` | `--cpus-per-task`. |
-| `mem` | string | `"0"` | `--mem`; the conventional Slurm meaning of `"0"` is "all memory on the node." |
-| `exclusive` | bool | `true` | Whether to pass `--exclusive`. |
-| `max_concurrent` | positive int | `4` | Array-job throttle: rendered as `--array=0-N%max_concurrent` ([Job arrays](#job-arrays-and-the-homogeneous-resource-constraint)). |
-| `account` | string or null | `null` | Optional `--account` for billing/allocation; omitted from the header when unset. |
-| `max_requeues` | positive int | `20` | Requeue budget consulted by the rendered requeue wrapper, see [Requeue semantics](#requeue-semantics-drain-budget-and-the-no-progress-guard). |
-| `nccl_debug` | string | `"WARN"` | Value exported as `NCCL_DEBUG`. Set `INFO` for verbose rendezvous/topology logging; noisy for routine production runs. |
+| `mem` | string | `"0"` | `--mem` (`"0"` = all node memory). |
+| `exclusive` | bool | `true` | Pass `--exclusive`. |
+| `max_concurrent` | positive int | `4` | Array-job throttle (`--array=0-N%max_concurrent`). |
+| `account` | string or null | `null` | Optional `--account`. |
+| `max_requeues` | positive int | `20` | Requeue budget for the rendered wrapper. |
+| `nccl_debug` | string | `"WARN"` | Exported as `NCCL_DEBUG` (`INFO` for verbose rendezvous logs). |
 
-The real, working block is the `slurm:` section of [`configs/scaling.yaml`](../configs/scaling.yaml).
-Its partition, paths and container are placeholders to edit for your site. That file is the home
-for the values; this page documents the schema, not a copy of them.
-
-`bool` values are rejected everywhere an int is expected (`gpus_per_node`, `cpus_per_task`,
-`max_concurrent`, every `max_batch_size` entry) even though Python's `bool` is an `int` subclass —
-YAML's bare `true`/`false` would otherwise silently coerce to `1`/`0`.
-
-### The automatic home mount
-
-Every job additionally mounts `/mnt/home/${SLURM_JOB_USER}:/mnt/home/${SLURM_JOB_USER}` — the
-submitting user's own home directory — ahead of whatever `container_mounts` lists. This is added
-at render time (it is user-specific, so it cannot live in a shared config), not configured, and it
-is why `container_mounts` only needs to list *shared* paths like a data or scratch volume.
-
----
+See the `slurm:` block of [`configs/scaling.yaml`](../configs/scaling.yaml) for a complete example
+(replace cluster-specific partition, paths, and container for your site). `bool` values are
+rejected everywhere an int is expected (`gpus_per_node`, `cpus_per_task`, `max_concurrent`,
+`max_requeues`, and every `max_batch_size` / `max_batch_tokens` entry).
 
 ## `nodes` and `time_limit`: four accepted forms
 
-Both fields share one small format (`PhaseTable` in `oplm/slurm/config.py`), because both need to
-vary per model-size preset and, for tools that generate several related jobs, per phase:
+Both fields use `PhaseTable` (`src/oplm/slurm/config.py`):
 
 ```yaml
-nodes: 4                                          # one value for every job
-nodes: {170M: 1, 400M: 4}                         # per preset
-nodes: {default: {170M: 1}, bridge: {170M: 4}}    # per phase, then per preset
-time_limit: {default: "168:00:00", analyze: "1:00:00"}   # per phase, no preset dimension
+nodes: 4                                                # scalar for every job
+nodes: {170M: 8, 400M: 8}                               # per preset
+nodes: {default: {170M: 8}, confirm: {800M: 8}}         # per phase, then per preset
+time_limit: {default: "168:00:00", analyze: "01:00:00"} # per phase, no preset dimension
 ```
 
-The presence of a `default` key is what distinguishes the last two forms from the second — a
-bare per-preset map with no `default` key is the second form, not a one-entry "phase" table.
-Resolution looks in the requesting phase's own table first (exact preset match, then a `*`
-wildcard for "any preset in this phase"), then falls back to the `default` table the same way. A
-phase's own wildcard beats `default`'s exact-preset entry — the phase's table is exhausted
-completely before `default` is ever consulted.
+A `default` key distinguishes phase tables from a bare per-preset map. Resolution searches the
+requested phase first (exact preset, then `*` wildcard), then falls back to `default` the same way.
+`oplm slurm generate` resolves with `phase=None` (scalar or `default`/per-preset only); phase-aware
+callers such as `oplm sweep` pass a phase name. If `nodes` has no `default`/wildcard entry (as in
+`configs/scaling.yaml`), `--preset` is required unless `--nodes` is passed explicitly.
 
-**`oplm slurm generate` never resolves by phase** — it has no `--phase` concept, so it always
-resolves with `phase=None`, meaning only a bare scalar or the `default` table (or its own
-top-level per-preset form) is reachable. The per-phase form exists for phase-aware callers built
-on this layer — e.g. the μP sweep's phase generator, which resolves `nodes`/`time_limit` once per
-named phase (`smoke`, `refine`, `confirm`, …; see [mup-lr.md, *Commands*](mup-lr.md#commands)). A plain training
-config normally only needs the scalar or per-preset form.
+## Token and batch plan derivation
 
-Because `configs/scaling.yaml`'s `nodes` table has no `default`/wildcard entry, `--preset` is
-required there — omitting it raises `nodes has no entry for phase=None preset=None` rather than
-picking an arbitrary preset.
+Phase-aware generators (such as `oplm sweep`) derive per-device micro-batch size and gradient
+accumulation from node count and memory caps, raising `ValueError` if a global budget is not
+divisible by `world_size = nodes * gpus_per_node`:
 
----
+- **Token mode (production default):** `resolve_token_plan(*, global_tokens, world_size, max_batch_tokens, width)`
+  in `src/oplm/slurm/config.py` splits `global_tokens` across `world_size` replicas into whole
+  `width`-token (`model.max_position_embeddings`) packed rows and picks the smallest accumulation
+  factor keeping per-device `batch_tokens <= max_batch_tokens`. For example, `4,194,304` tokens
+  across `32` GPUs at width `2048` with cap `65,536` resolves to `batch_tokens=65536`,
+  `gradient_accumulation_steps=2` (and at `64` GPUs, `batch_tokens=65536`, accumulation `1`).
+- **Sequence mode:** `resolve_batch_plan(*, global_examples, world_size, max_batch_size)` finds the
+  smallest accumulation dividing `global_examples // world_size` so `per_device_batch <= max_batch_size`.
 
-## Per-device batch and gradient accumulation are derived, not configured
+**`oplm slurm generate` does not call either planner** — it renders the `train.batch_tokens` /
+`train.batch_size` / `train.gradient_accumulation_steps` from your config and CLI overrides.
 
-`oplm.slurm.config.resolve_batch_plan(*, global_examples, world_size, max_batch_size)` turns a
-target **global** batch (in examples per optimizer step), a world size, and a per-preset memory
-cap into a `BatchPlan(per_device_batch, gradient_accumulation_steps, world_size)`:
+## Rendered launcher and environment
 
-1. `base = global_examples // world_size` — the batch each process would train per accumulation
-   cycle before any accumulation is applied.
-2. Search `accum = 1, 2, 3, …` for the **smallest** value such that `base` divides evenly by it
-   *and* `base // accum <= max_batch_size`.
-3. That `accum` is `gradient_accumulation_steps`; `base // accum` is `per_device_batch`.
+Every rendered job — single-node or multi-node — uses the same `srun` + `accelerate launch` body
+(`src/oplm/slurm/render.py:render_job`):
 
-Node counts are chosen for wall time (`nodes`, above); per-device batch is a *consequence* of that node count,
-never configured directly — so a preset can move to more nodes without anyone hand-editing its
-batch size. An **indivisible** configuration (the global batch does not divide evenly by the world
-size at all) is a hard error, never a silently adjusted global batch:
-
-```pycon
->>> from oplm.slurm.config import resolve_batch_plan
->>> resolve_batch_plan(global_examples=4096, world_size=24, max_batch_size=256)
-Traceback (most recent call last):
-    ...
-ValueError: global batch 4096 is not divisible by world size 24
-```
-
-Worked examples using the node counts of `configs/scaling.yaml`'s `nodes` table (`gpus_per_node=8`, so
-`world_size = nodes * 8`) and example `max_batch_size` caps (256, and 128 for `1B`), verified by calling
-the function directly. `scaling.yaml` itself sets `max_batch_tokens` (token mode), not `max_batch_size`:
-
-| Preset | Nodes | World size | Global examples | Per-device batch | Accum |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `170M` | 4 | 32 | 4096 | 128 | 1 |
-| `170M` | 4 | 32 | 16384 | 256 | 2 |
-| `400M` | 8 | 64 | 4096 | 64 | 1 |
-| `400M` | 8 | 64 | 16384 | 256 | 1 |
-| `800M` | 16 | 128 | 4096 | 32 | 1 |
-| `1B` | 16 | 128 | 16384 | 128 | 1 |
-
-**`oplm slurm generate` itself does not call this.** It renders whatever `train.batch_size` /
-`train.gradient_accumulation_steps` your config already specifies (the packaged defaults are
-`batch_size=32`, `gradient_accumulation_steps=1`, unaffected by node count) — a plain training job
-sets its own per-device batch directly, the ordinary way (see [training.md](training.md)).
-`max_batch_size` and `resolve_batch_plan` are the mechanism a phase-aware tool built on this layer
-uses to plan `train.batch_size`/`train.gradient_accumulation_steps` *before* writing each job's
-config — the μP sweep's phase generator is the current example (see [mup-lr.md](mup-lr.md#sweep-config));
-both fields are part of the general schema so any similar tool can reuse the same derivation.
-
-`oplm.slurm.config.resolve_token_plan(*, global_tokens, world_size, max_batch_tokens, width)` is
-the token-mode counterpart (`train.tokens_per_step` / `train.batch_tokens`; see [training.md, *Token-budget batching*](training.md#token-budget-batching-traintokens_per_step-trainbatch_tokens)). A device's micro-batch is a whole number of `width`-token rows
-(`model.max_position_embeddings`). The budget must split into whole rows per replica, and the
-smallest accumulation that keeps a device at or under `max_batch_tokens` wins. For example,
-4,194,304 tokens over 32 GPUs at width 2048 with a 65,536 cap gives `batch_tokens=65536`,
-accumulation 2.
-
----
-
-## One launcher form for every job
-
-Every rendered job — one node or many — uses the same `srun` + `accelerate launch` body
-(`oplm.slurm.render.render_job` / `accelerate_command`):
+1. **Rendezvous and per-node workdir:** On the batch node, `render_job` sources `env_file`,
+   computes `MASTER_ADDR=$(hostname --ip-address)` and `MASTER_PORT=$((10000 + SLURM_JOB_ID % 50000))`
+   (separate assignment + `export` so `set -euo pipefail` catches failures), creates `$JOB_WORK_DIR`
+   on every allocated node via `srun --nodes=$SLURM_NNODES --ntasks-per-node=1 mkdir -p "$JOB_WORK_DIR"`,
+   and exports NCCL/OMP diagnostics (`NCCL_DEBUG`, `TORCH_NCCL_ASYNC_ERROR_HANDLING=1`,
+   `TORCH_NCCL_TRACE_BUFFER_SIZE=2000`, `TORCH_NCCL_DUMP_ON_TIMEOUT=1`,
+   `TORCH_FR_DUMP_TEMP_FILE`, `OMP_NUM_THREADS=1`).
+2. **Training step with signal forwarding:**
 
 ```bash
 srun --nodes=$SLURM_NNODES --ntasks-per-node=1 \
+  --kill-on-bad-exit=1 \
   --export=ALL \
   --container-image=<container_image> \
-  --container-mounts=<mounts> \
+  --container-mounts=<home-mount>,<mounts> \
   --container-workdir="$JOB_WORK_DIR" \
   --no-container-mount-home \
-  bash -c '<install> && \
+  bash -c 'trap "" USR1; <install> || exit; \
     accelerate launch \
     --multi_gpu \
     --mixed_precision bf16 \
@@ -189,212 +121,52 @@ srun --nodes=$SLURM_NNODES --ntasks-per-node=1 \
     --main_process_ip "$MASTER_ADDR" \
     --main_process_port $MASTER_PORT \
     -m oplm.train \
-    --config <config>'
+    --config <config> & \
+    L=$!; trap "pkill -USR1 -P \$L" USR1; while kill -0 $L 2>/dev/null; do wait $L; done; wait $L'
 ```
 
-`$SLURM_NNODES`, `$SLURM_PROCID`, and `$MASTER_ADDR` are left unexpanded at render time on
-purpose — the whole training command is wrapped in *single* quotes so the container's own shell
-resolves them (they reach it via `--export=ALL`), once per array/job task, on every node the
-allocation actually has. That is also why there is no separate single-node code path: at
-`SLURM_NNODES=1` the same `srun --nodes=$SLURM_NNODES` degrades to a single-process launch
-correctly, with nothing to special-case.
+Wrapping the container command in single quotes delays expansion of `$SLURM_NNODES`, `$SLURM_PROCID`,
+and `$MASTER_ADDR` until each node's container shell runs.
 
-Three lines above the `srun` set up distributed rendezvous once per job, on the rank-0 (batch)
-node:
+## Job arrays and dependencies
 
-```bash
-MASTER_ADDR=$(hostname --ip-address)
-export MASTER_ADDR
-export MASTER_PORT=$((10000 + SLURM_JOB_ID % 50000))
-```
-
-`SLURM_JOB_ID` is unique per array task, so concurrent jobs (including different tasks of the same
-array) cannot collide on a rendezvous port. The assignment and the `export` are deliberately two
-statements, not one `export VAR=$(cmd)` line — bash would otherwise report `export`'s own (always
-zero) exit status instead of the command substitution's, silently defeating `set -euo pipefail` if
-the hostname lookup ever failed.
-
----
-
-## Job arrays and the homogeneous-resource constraint
-
-A Slurm job array shares one `#SBATCH` header — including `--nodes` — across every task in it, so
-an array can only ever hold jobs that need the *same* resources. `JobSpec` (`oplm.slurm.render`)
-supports this directly: give it `array_size` (task count) and `array_index_file` (one identifier
-per line, one per array task) and `render_job` adds the `--array=0-N%<max_concurrent>` header plus
-a small lookup that maps `$SLURM_ARRAY_TASK_ID` to that line:
-
-```bash
-# --- array ---
-#SBATCH --array=0-2%4
-
-# Map this array index to its run. One run id per line; index = line number - 1.
-BASE_DIR="<phase-output-dir>"
-INDEX_FILE="<phase-output-dir>/jobs/<preset>.jobs"
-RUN_ID=$(awk "NR==$((SLURM_ARRAY_TASK_ID + 1))" "$INDEX_FILE")
-if [ -z "$RUN_ID" ]; then
-  echo "no run for array index $SLURM_ARRAY_TASK_ID" >&2
-  exit 1
-fi
-export RUN_DIR="$BASE_DIR/runs/$RUN_ID"
-```
-
-`max_concurrent` throttles how many array tasks run at once (the `%4` above), independent of
-how many tasks exist in total.
-
-Consequence: a set of jobs that differ in node count (e.g. different presets on different node
-counts) needs one array *per resource shape*, not one array across all of them. `oplm slurm
-generate` only ever emits a single, non-array job per invocation; array-job generation is a
-capability of the `oplm.slurm.render` layer for tools that need to fan a phase of work out across
-many homogeneous cells — the μP sweep's phase generator is the concrete, in-repo example (one
-array per preset, since node count varies by preset there; see [mup-lr.md](mup-lr.md#status-resubmission-and-phase-artifacts)).
-
-A job that needs no GPU at all (e.g. a lightweight post-processing step run after an array
-finishes) can omit `--gres` entirely — `JobSpec.gres` defaults to `True` but can be set `False`.
-
----
-
-## Job dependencies: `afterany`, not `afterok`
-
-`render_submit_script` renders a `submit.sh` that submits every job in order and threads job IDs
-into `--dependency`:
-
-```bash
-A_170M=$(sbatch --parsable jobs/170M.sbatch)
-echo "submitted jobs/170M.sbatch: $A_170M"
-ANALYZE=$(sbatch --parsable --dependency=afterany:$A_170M jobs/analyze.sbatch)
-echo "submitted jobs/analyze.sbatch: $ANALYZE"
-```
-
-Dependencies use `afterany`, never `afterok`. A downstream job that inspects the outputs of one or
-more upstream jobs should run even if an upstream job failed or diverged — its own logic decides
-what to do with a bad or missing result, and that failure should be *visible* there rather than
-hidden. Under `afterok`, the first upstream job that exits non-zero would leave its dependent stuck
-in `DependencyNeverSatisfied` forever, with no job ever running to report why.
-
----
+- **Arrays:** `JobSpec` supports `array_size` + `array_index_file` (one run ID per line), adding
+  `#SBATCH --array=0-N%<max_concurrent>` and mapping `$SLURM_ARRAY_TASK_ID` to `RUN_DIR`. Because
+  one array shares one `#SBATCH --nodes`, jobs with different resource shapes need separate arrays
+  (as `oplm sweep` emits per preset). Setting `JobSpec.gres=False` omits `--gres` for CPU-only
+  post-processing jobs.
+- **Dependencies:** `render_submit_script` chains dependent jobs with `--dependency=afterany:<id>`
+  (never `afterok`), so downstream analysis scripts still run to report failed or diverged upstream
+  tasks instead of sticking in `DependencyNeverSatisfied`.
 
 ## Requeue semantics: drain, budget, and the no-progress guard
 
-Every generated job carries `#SBATCH --requeue` unconditionally. This tells Slurm it may
-automatically resubmit the job (same job ID) if it is preempted or the node otherwise fails —
-without an operator noticing or intervening. Two more header lines cooperate with the training
-process itself:
+Every generated script includes `#SBATCH --requeue`, `#SBATCH --signal=USR1@600`, and
+`#SBATCH --open-mode=append` (preserving logs across restarts).
 
-```bash
-#SBATCH --signal=USR1@600
-#SBATCH --open-mode=append
-```
-
-`--signal=USR1@600` asks Slurm to deliver `SIGUSR1` 600 seconds before the job's time limit, so
-the trainer can drain (checkpoint and exit) instead of being `SIGTERM`'d mid-step by the scheduler.
-`--open-mode=append` means a requeued job reuses the same `%j`/`%A_%a` log path and appends to it
-rather than truncating it, so the pre-requeue tail — including whatever diagnosis led to the
-requeue — survives across restarts.
-
-### The trainer side: drain, the `.drained` marker, and exit 85
-
-`oplm.train`'s `Trainer` installs a drain trigger (`oplm.training.signals.DrainSignal`) that goes
-true on `SIGUSR1`, `SIGTERM`, **or** a wall-clock margin computed from Slurm's
-`SLURM_JOB_END_TIME` (600 s before the time limit — the same margin the `--signal` header uses, so
-either path can catch the job). Once true, the trainer finishes the in-flight optimizer step,
-saves a checkpoint, logs a warning, writes a `.drained` marker file into `train.output_dir`
-(`oplm.training.signals.DRAIN_MARKER_NAME`), and exits with `DRAIN_EXIT_CODE` (`85`) — a code
-reserved exclusively for "drained cleanly, resume expected," distinct from `0` (reached
-`max_steps`) and any other nonzero exit (a crash). See
-[training.md, *Fault tolerance*](training.md#fault-tolerance) for the full knob table and what a resume restores.
-
-**Forcing a drain by hand** (for example, to exercise resume once per run): `scancel
---signal=USR1 <jobid>`. Without `--batch`, Slurm signals only the job steps, so the batch
-wrapper survives to requeue. The trainer ranks checkpoint, write `.drained` and exit 85;
-`accelerate launch` reports that as `exit=1`. The wrapper then logs `requeueing (exit=1,
-drained=1, ...)` and requeues, and the next attempt logs `restart_count=1` and `Auto-resuming
-from checkpoint-<N>`.
-
-The marker exists because the exit code does not survive the production launch stack: the rank
-processes exit 85, but `accelerate launch --multi_gpu` reports any worker failure as its **own**
-exit `1` (torchelastic's `ChildFailedError` is re-raised inside the launcher), so the sbatch
-script's `$?` never sees the 85 on a real multi-GPU job. The wrapper below therefore keys its
-drain branch on *marker-present OR exit 85* and **consumes** (deletes) the marker every time it
-acts on one; the trainer additionally clears a stale marker at startup (possible only when the
-batch node died before the wrapper ran and Slurm itself requeued the job), so a leftover marker
-can never misclassify a later genuine crash as a drain.
-
-Two more delivery details make the drain actually reach the trainer intact:
-
-- Slurm delivers `USR1` (scheduled or from `scancel`) only to the srun task's process group:
-  the `bash -c` task wrapper and `accelerate launch`. torchelastic starts every rank in its own
-  session, so the ranks never see it. The rendered task command therefore launches `accelerate
-  launch` in the background with `USR1` ignored (unhandled, it would kill the launcher and
-  slurmstepd would tear the step down mid-checkpoint), and the wrapper bash traps `USR1` and
-  forwards it to the launcher's children — the ranks — with `pkill -USR1 -P`. The ranks still
-  catch it because `signal.signal()` overrides an inherited ignore.
-- Triton's bundled LLVM replaces the C-level `SIGUSR1` handler the first time it compiles a
-  kernel, and its handler swallows the signal (`signal.getsignal()` still reports Python's).
-  The trainer calls `DrainSignal.reassert()` every optimizer step to take it back.
-- `SIGTERM` is deliberately **not** forwarded or ignored — `scancel`'s TERM→KILL teardown
-  semantics should stay unchanged.
-
-### The wrapper side: budget-capped, progress-aware requeue
-
-The training `srun` uses `--kill-on-bad-exit=1`: if one node's launcher exits nonzero,
-Slurm terminates the remaining tasks in that step so the batch shell can reach its
-requeue wrapper. This overrides the cluster's `KillOnBadExit` default; otherwise a
-surviving node stuck in NCCL can keep `srun` waiting after a rank failure.
-
-After the training `srun` exits, every generated job script runs a requeue wrapper
-(`oplm.slurm.render._requeue_wrapper`) that decides what happens next from the exit status and
-the `.drained` marker:
+- **Signal delivery:** Slurm delivers `SIGUSR1` (600 s before wall-time or via
+  `scancel --signal=USR1 <jobid>`) to the task wrapper, not to torchelastic's rank sessions.
+  The rendered command ignores `USR1` in `accelerate launch` and traps `USR1` in the wrapper shell
+  to forward it to the ranks via `pkill -USR1 -P $L`. (`SIGTERM` is left untouched for `scancel`.)
+  The trainer also reasserts its `SIGUSR1` handler every step against Triton/LLVM overwrites and
+  checks `SLURM_JOB_END_TIME` directly ([training.md, *Fault tolerance*](training.md#fault-tolerance)).
+- **`.drained` marker vs exit 85:** Training ranks exit `85` on drain, which `accelerate launch`
+  flattens to exit `1`. The trainer therefore writes a `.drained` marker in `train.output_dir`; the
+  wrapper treats *marker present OR exit 85* as a clean drain and deletes the marker when acting on
+  it (and the trainer clears any stale marker at startup).
+- **`--kill-on-bad-exit=1`:** Ensures a rank failure on one node tears down peer nodes promptly so
+  the batch shell reaches its requeue wrapper instead of hanging in NCCL.
+- **Wrapper decisions (`oplm.slurm.render._requeue_wrapper`):**
 
 | Outcome | Wrapper behavior |
 | --- | --- |
-| exit `0` | Clean finish (`max_steps` reached, or `save_final`'s final save completed). Logs `training complete` and exits `0` — never requeued. |
-| drain (`.drained` marker present, or exit `85`) | Requeues **unconditionally**, as long as the requeue budget below is not exhausted. The no-progress guard is bypassed — a drain is not a crash, so there is nothing to diagnose. The marker is deleted as it is acted on. |
-| any other nonzero | Requeues only if the budget is not exhausted **and** checkpoint progress was made since the previous restart (the no-progress guard below). |
+| exit `0` | Clean completion; logs `training complete` and exits `0`. |
+| drain (`.drained` or exit `85`) | Deletes `.drained` and requeues unconditionally while `SLURM_RESTART_COUNT < max_requeues` (bypasses no-progress guard). |
+| other nonzero | Requeues only if `SLURM_RESTART_COUNT < max_requeues` **and** committed numeric `checkpoint-<step>` advanced past `.last_requeue_step` (always requeues on first restart `SLURM_RESTART_COUNT == 0`). |
 
-**Requeue budget** (`slurm.max_requeues`, default `20`): the wrapper reads
-`SLURM_RESTART_COUNT` (Slurm's own per-job restart counter) and refuses to requeue once it reaches
-`max_requeues`, exiting with the training process's own status instead — an unbounded requeue loop
-against a persistently broken node or config is not silently infinite.
-
-**No-progress guard** (crash-loop detection, non-drain exits only): the wrapper scans the job's
-output directory for `checkpoint-<step>` directories, keeps only the ones whose suffix is purely
-numeric (so in-progress `.tmp` and `.old` directories are excluded — the same committed-only rule
-the trainer's own discovery uses) and takes the highest step, then compares it to the step
-recorded at the *previous non-drain failure* (`.last_requeue_step`, written into the same
-directory). If the step has not advanced — i.e. this is already the second consecutive non-drain
-failure with zero checkpoint progress between them — the wrapper treats it as a crash loop and
-exits without requeueing, rather than repeatedly resubmitting a job that immediately dies again.
-A first restart (`SLURM_RESTART_COUNT == 0`) always requeues on budget alone, since there is no
-previous step to compare against yet. The drain path (marker or exit 85) neither reads nor writes
-`.last_requeue_step`: a preemption is not a failure, so a drain must not arm the guard against
-the *first* crash that happens to follow it. Jobs with no `progress_dir` (non-training jobs, e.g.
-a post-processing step) skip the guard entirely and requeue on budget alone — they get no drain
-marker check either.
-
-### Auto-resume: how a requeued job actually continues
-
-`--requeue` (and the wrapper's `scontrol requeue`) only get the job re-scheduled — whether the
-*training process* picks up where it left off is a property of `train.auto_resume`.
-`oplm slurm generate` injects `train.auto_resume=true` into the rendered command automatically, so
-every job it produces resumes from the newest committed checkpoint under `train.output_dir` on
-every restart, without an explicit `train.resume_from`. (`configs/scaling.yaml` also sets
-`train.auto_resume: true` explicitly in the YAML itself — this config only ever runs under Slurm,
-so there is no ambiguity about whether it should auto-resume.) An explicit `train.resume_from`
-always wins if both are set. See [training.md, *Fault tolerance*](training.md#fault-tolerance) for the resolution
-mechanics (main-rank scan + broadcast) and exactly what state a resume restores.
-
-**The end-to-end failure-recovery walkthrough:** a node fails or is preempted → the training
-process exits nonzero (drain: `.drained` marker + exit `85`, flattened to `1` by `accelerate
-launch`; crash: whatever it raised) → Slurm requeues the job (subject to
-`--requeue` and the wrapper's budget/no-progress checks above) → the new attempt's `Trainer` scans
-`train.output_dir` for the newest committed checkpoint and resumes from it (model, optimizers,
-schedulers, RNG, step counters) → the same W&B run continues (the persisted run id) rather than
-starting a new one. (Tooling that runs many short cells back-to-back, like the μP sweep's runner,
-implements its own analogous resume logic on top of this layer — see `oplm.sweep.run` — but that
-is specific to that runner, not this general layer.)
-
----
+`oplm slurm generate` injects `train.auto_resume=true` into the rendered command so every requeued
+attempt picks up from the newest committed checkpoint in `train.output_dir` (an explicit
+`train.resume_from` takes precedence).
 
 ## `oplm slurm generate`, `submit` and `status`
 
@@ -405,83 +177,36 @@ oplm slurm generate --config FILE --out DIRECTORY [--preset TEXT] [--nodes INT]
                      [--name TEXT] [--time-limit TEXT] [KEY=VALUE]...
 ```
 
-Writes one `<name>.sbatch` into `--out`, plus a `jobs.json` manifest `submit`/`status` read.
-Positional `KEY=VALUE` tokens are appended verbatim to the rendered training command (after
-the injected `train.auto_resume=true`), so one YAML can back many jobs, for example the decay
-branches in [training.md, *Worked example*](training.md#worked-example).
+Writes `<name>.sbatch` and `jobs.json` into `--out`. Rules and details:
 
-`generate` renders `train.*` as the config and overrides give it. In particular it does **not**
-derive `train.batch_tokens` from `slurm.max_batch_tokens` (only `oplm sweep` and token-mode `scale`
-do, through `resolve_token_plan`). `configs/scaling.yaml` sets `train.batch_tokens: 65536`, the 170M
-micro-batch, so every other preset needs `train.batch_tokens=<slurm.max_batch_tokens[preset]>` on
-the command line: 32768 for 400M, 16384 for 800M and 1B. Without it, 400M runs at twice its cap,
-and 800M and 1B fail at launch because 4,194,304 tokens per step is not a multiple of
-65,536 x 128 GPUs. Whether those caps fit in memory has not been checked on hardware.
-
-A `train.output_dir=` override also steers the requeue wrapper's no-progress guard, which
-scans that directory for committed checkpoints.
-`--config` is resolved to an absolute path before rendering (the job runs from a job-scoped
-working directory on a compute node, not wherever `generate` was invoked from, so a relative path
-would silently resolve to the wrong file there). `--nodes`/`--time-limit` override whatever the
-`slurm:` block's tables would otherwise resolve, and let you omit `--preset` entirely if you
-supply both.
-
-`generate` always launches `oplm.train` — including runs whose resolved config has a `fold:` block
-(`Trainer` selects `FoldTask` automatically; see [FOLD.md, *Losses and training*](FOLD.md#losses-and-training))
-— and refuses a relative `train.output_dir`: the job runs from a
-node-local `$JOB_WORK_DIR`, so a relative path would keep checkpoints only until the job ends and
-auto-resume would find nothing.
+- Positional `KEY=VALUE` overrides are appended verbatim after `train.auto_resume=true` and
+  **cannot contain single quotes `'`** (the container command is single-quoted `bash -c '...'`).
+- `generate` does **not** read `slurm.max_batch_tokens`; when generating presets from
+  `configs/scaling.yaml` other than `170M`, pass `train.batch_tokens=<cap>` from that file's
+  `slurm.max_batch_tokens` table (and verify node counts in `slurm.nodes` of `configs/scaling.yaml`).
+- `--config` is resolved to an absolute path, relative `train.output_dir` is refused (jobs run from
+  node-local `$JOB_WORK_DIR`), and a `train.output_dir=` override steers the no-progress guard.
+- Always launches `oplm.train` (auto-selecting `EvoTask`, `DistillMLMTask`, `FoldTask`, or
+  `MLMTask`; see [fold.md, *Losses and training*](fold.md#losses-and-training) and
+  [training.md, *Training tasks (`TrainTask`)*](training.md#training-tasks-traintask)).
 
 ```bash
 oplm slurm generate --config configs/scaling.yaml --preset 400M --out jobs/400M train.batch_tokens=32768
-# wrote jobs/400M/oplm-400M.sbatch (8 nodes, 168:00:00)
 ```
 
-The rendered script matches `configs/scaling.yaml`'s `nodes: {..., 400M: 8, ...}` exactly
-(`#SBATCH --nodes=8`), embeds the absolute `--config` path, and names the job `oplm-400M` by
-default (override with `--name`). Every other preset in that file resolves the same way:
-`170M` → 4 nodes, `800M` → 16 nodes, `1B` → 16 nodes. Pass each preset's `batch_tokens` cap as
-above (none needed for 170M).
-
-### `submit`
-
-```text
-oplm slurm submit DIRECTORY
-```
-
-Submits every script `generate` wrote into `DIRECTORY` (`sbatch --parsable`), records each job ID
-back into `jobs.json`, and prints them:
+### `submit` and `status`
 
 ```bash
-oplm slurm submit jobs/400M
-# JOB_0: 812345
+oplm slurm submit jobs/400M   # calls sbatch --parsable, records job IDs in jobs.json
+oplm slurm status jobs/400M   # queries squeue --jobs (30 s timeout)
 ```
 
-Requires a prior `generate` call in that directory (a clean error otherwise, not a traceback).
-
-### `status`
-
-```text
-oplm slurm status DIRECTORY
-```
-
-Reports which of the job IDs recorded in `jobs.json` the scheduler still knows about
-(`squeue --jobs`, 30 s timeout):
-
-```bash
-oplm slurm status jobs/400M
-# JOB_0 (812345): active
-```
-
-Before any `submit` call it reports `no jobs submitted yet`. If `squeue` is unreachable (absent
-from `PATH`, or a wedged controller past the query timeout), it says so explicitly and falls back
-to just listing the recorded job IDs — it never reports "finished" for a job it simply could not
-ask about, since that would look identical to the job having actually completed.
-
----
+`status` reports each recorded job as `active`, `finished or unknown`, or `no jobs submitted yet`
+before submission. If `squeue` is unavailable or times out, it reports that explicitly and lists
+the recorded IDs rather than claiming jobs finished.
 
 ## See also
 
-- [training.md](training.md) — training how-to: config, launch, checkpointing, resume.
+- [training.md](training.md) — training loop, checkpointing, resume, and fault tolerance.
 - [config.md](config.md) — full `model.*` / `train.*` / `data.*` reference.
-- [mup-lr.md](mup-lr.md) — the μP learning-rate sweep, built on this layer.
+- [mup-lr.md](mup-lr.md) — the μP learning-rate sweep built on this layer.

@@ -10,7 +10,8 @@ Full-scale training needs a multi-node GPU cluster. If you only want to try a di
 to [Starting from a published checkpoint](#starting-from-a-published-checkpoint), which is far
 cheaper.
 
-OPLMFold training will get its own path later. Its development notes are in [FOLD.md](FOLD.md).
+Post-training stages have their own docs: [fold.md](fold.md) for OPLMFold structure prediction and
+[evo.md](evo.md) for `OPLM.evo` continuous-time evolutionary annealing.
 
 ## 1. Get the training and eval data
 
@@ -45,8 +46,8 @@ The full funnel (coarse, refine, decay every cell, replicate, confirm at 800M) i
 [mup-lr.md, *Commands*](mup-lr.md#commands). How the best LR falls with training length is in
 [*LR vs training length*](mup-lr.md#lr-vs-training-length).
 
-The funnel's `train.lr` (0.0063, in `base.yaml`) is tuned for 24k steps. `configs/scaling.yaml`
-uses 0.002, the best LR for its 1.2M-step mini-prod horizon; see
+The funnel's `train.lr` (`src/oplm/configs/train/base.yaml`) is tuned for 24k steps.
+`configs/scaling.yaml` carries the horizon-adjusted `train.lr` for the mini-prod horizon; see
 [*LR vs training length*](mup-lr.md#lr-vs-training-length).
 
 > **Pending:** the production LR for a run of about 10M steps (waiting on #70).
@@ -55,8 +56,7 @@ uses 0.002, the best LR for its 1.2M-step mini-prod horizon; see
 
 Generate and submit the sbatch for your preset. The job auto-resumes after preemption, so submitting
 once is enough. The config's WSD schedule comes from `train.warmup_steps`, `train.stable_steps` and
-`train.max_steps`, and it includes its own decay tail at the 170M mini-prod horizon (998k stable
-plus a 200k decay), so rendering it
+`train.max_steps` in `configs/scaling.yaml`, which already includes a decay tail, so rendering it
 as-is runs the whole schedule. Splitting the stable phase from the decay is what the branching in
 step 4 does.
 
@@ -68,11 +68,10 @@ oplm slurm submit jobs/170M
 oplm slurm status jobs/170M
 ```
 
-`generate` renders the config's `train.batch_tokens` (65536, the 170M micro-batch) for every
-preset; it does not read `slurm.max_batch_tokens`. For any other preset, pass that preset's cap on
-the command line, for example `train.batch_tokens=32768` for 400M. Without it, 400M runs at twice
-its cap and 800M and 1B fail at launch. Whether those caps fit in memory has not been checked on
-hardware.
+`generate` renders the config's `train.batch_tokens` directly without reading
+`slurm.max_batch_tokens` (see [slurm.md, *`oplm slurm generate`, `submit` and `status`*](slurm.md#oplm-slurm-generate-submit-and-status)).
+For any preset other than `170M`, pass that preset's cap from `slurm.max_batch_tokens` in
+`configs/scaling.yaml`:
 
 ```bash
 oplm slurm generate --config configs/scaling.yaml --preset 400M --out jobs/400M train.batch_tokens=32768
@@ -98,9 +97,10 @@ oplm slurm generate --config decay-50k.yaml --preset 170M --out jobs/decay-50k \
   train.stable_steps=2498000 train.max_steps=2550000
 ```
 
-The data cursor carries over only if `data.train` in that config matches the checkpoint's exactly,
-absolute paths included, so keep the training set at the paths the checkpoint names (mirror or
-symlink them). Otherwise the branch restarts the data stream from row 0 of the epoch.
+Checkpoints identify `data.train` by a path-independent `data_fingerprint` (SHA-256 over source
+fractions and shard Parquet footers), so pointing `data.train.*.path` at local copies of the same
+dataset tag keeps the data cursor without symlinking. Switching to a different source mix (such as
+the decay anneal mix) changes the fingerprint and intentionally starts the decay stream from row 0.
 
 The example is hypothetical, not a published run. Mechanics and rules:
 [training.md, *Branching a decay off a checkpoint*](training.md#branching-a-decay-off-a-checkpoint).
@@ -112,11 +112,18 @@ The production decay is 20% of the stable steps, `wsd_linear`, to `min_lr: 0.0`
 
 ## 5. Evaluate
 
-Evaluation runs inside training through `data.eval`, on its own cadence per dataset: held-out
-sequence loss, structure contact precision@L and ProteinGym. Give the run the eval sets from
-step 1, then read the logged metrics. What each task computes and how to schedule it:
-[evaluation.md](evaluation.md#tasks-and-metrics) and
-[*Scheduling during training*](evaluation.md#scheduling-during-training). Per-task keys are in
+Evaluation runs inside training through `data.eval` (in `configs/scaling.yaml`: held-out `sequence`,
+`antibody_cdr3`, and `structure` + `coevolution` tasks), and offline on any saved checkpoint via
+`oplm eval`:
+
+```bash
+oplm eval <run>/checkpoint-2550000 --config configs/scaling.yaml --output results.jsonl
+```
+
+What each task computes, how to schedule it, and offline `oplm eval` usage:
+[evaluation.md](evaluation.md#tasks-and-metrics),
+[*Scheduling during training*](evaluation.md#scheduling-during-training), and
+[*Offline evaluation*](evaluation.md#offline-evaluation). Per-task keys are in
 [config.md, *Eval datasets*](config.md#eval-datasets). To embed sequences with the result, see
 [inference.md](inference.md).
 
@@ -135,17 +142,18 @@ checkpoint, or a 20k decay off the 1.5M checkpoint. Only the plateau end and the
 
 1. Pick a checkpoint from [training.md, *Published checkpoints*](training.md#published-checkpoints).
    It lists what a checkpoint contains and which training-set tag its data cursor refers to.
-2. Download that training-set tag (step 1) and put it at the absolute paths the checkpoint's
-   `config.yaml` lists under `data.train` (mirror or symlink them). The cursor is kept only when
-   `data.train` matches the checkpoint's exactly, paths included; any difference restarts the stream
-   from row 0.
+2. Download that training-set tag (step 1) and point `data.train` in the branch config at your local
+   directories. When keeping the same source mix, `data_fingerprint` preserves the cursor across
+   different local paths; switching to the decay anneal mix restarts the decay stream from row 0.
 3. Branch the decay with the commands in step 4, building the config from the checkpoint's own
    `config.yaml`, not from `configs/scaling.yaml`, whose LR, mix and horizon may differ from the
    published run. Point its `data.eval` paths at your copies of the eval sets
    (those paths do not affect the cursor). What must match the original run, and what can
    change freely (decay length, shape, LR floor, decay data mix), is in
    [training.md, *Branching a decay off a checkpoint*](training.md#branching-a-decay-off-a-checkpoint).
-4. With fewer GPUs than the original run, data-exact resume is not possible. The limit and the
-   workaround (`train.resume_data_position=false`) are in
-   [training.md, *Resuming on different hardware*](training.md#resuming-on-different-hardware).
+4. **Different GPU count:** Production token-mode cursors reshard data-exactly onto any GPU count
+   (fewer or more) and worker count with the same `train.seed`. Because `config.yaml` records the
+   parent run's derived `train.gradient_accumulation_steps`, pass `train.gradient_accumulation_steps=1`
+   (and a fitting `train.batch_tokens` if needed) when changing GPU count so accumulation is
+   re-derived; see [training.md, *Resuming on different hardware*](training.md#resuming-on-different-hardware).
 5. Evaluate as in step 5.

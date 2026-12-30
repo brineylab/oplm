@@ -31,7 +31,7 @@ _VALID_ATOM_ATTN_DTYPES = ("bf16", "fp32")
 class FoldConfig(PretrainedConfig):
     """Configuration for :class:`~oplm.fold.modeling_fold.OplmForFolding`.
 
-    Widths and block counts follow ESMFold2-Fast (docs/FOLD.md, *Model and prediction*) with
+    Widths and block counts follow ESMFold2-Fast (docs/fold.md, *Model and prediction*) with
     modular overrides for all-atom capacity (``max_atoms_per_token=24``), asymmetric triangular
     multiplication (``trimul_hidden_width``), Pairformer trunks (``trunk_block_type``),
     decoupled input/diffusion atom encoders (``input_atom_width``, ``input_atom_heads``,
@@ -46,7 +46,7 @@ class FoldConfig(PretrainedConfig):
     training target's bin range (AF3/Boltz: 64 bins over 2-22 Å); they do not change the released
     head. ``inference_chunk_size`` is how many pair rows the per-position work processes at a time
     when gradients are off (``None``: whole tensor); it bounds inference memory and does not change
-    results (docs/FOLD.md, *Inference memory and maximum length*).
+    results (docs/fold.md, *Inference memory and maximum length*).
     """
 
     model_type = "oplm_fold"

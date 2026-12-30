@@ -21,10 +21,9 @@ One line per doc. Start with the group that matches what you want to do.
 
 - [config.md](config.md): every `model.*`, `train.*`, `data.*`, `distill.*`, `fold.*`, and `evo.*` field.
 - [architecture.md](architecture.md): the OPLM model architecture.
-- [FOLD.md](FOLD.md): developer architecture doc (fold work in progress).
+- [fold.md](fold.md): structure prediction head (`OPLMFold`), all-atom data and losses, and `oplm fold` CLI.
 
 ## Contribute
 
 - [AGENTS.md](../AGENTS.md): instructions for agents and contributors: commands, architecture and documentation rules.
 - [testing.md](testing.md): running the test suite, end-to-end scenarios and cluster recovery drills.
-- [superpowers/](superpowers/): dated design specs and plans, kept as design records.

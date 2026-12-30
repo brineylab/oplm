@@ -33,9 +33,8 @@ except casp under cosine. Linear is kept because it was already the default.
 
 ## Runs
 
-- W&B project `oplm-170M-overfit`; IDs, Slurm jobs and commits are in `results.csv`, resolved
-  configs in `configs/`. Run directories: `~/projects/oplm/mup_redo/runs/overfit-1of35/` on the
-  cluster.
+- W&B project `oplm-170M-overfit`; IDs, Slurm jobs, and commits are in `results.csv`. Run
+  directories: `~/projects/oplm/mup_redo/runs/overfit-1of35/` on the cluster.
 - Discussion and the mid-decay curves: issue #81, PR #83 (the `wsd_sqrt` code), PR #87 (docs).
 
 ## Caveats

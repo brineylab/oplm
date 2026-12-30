@@ -39,15 +39,15 @@ At step 800k:
 | div3 | 1.9982 | 2.0330 | 2.1176 | 2.1975 | 0.1545 |
 | div10 | 1.9999 | 2.0381 | 2.1209 | 2.2008 | 0.1453 |
 
-`curves.csv` has every evaluation (every 5k steps) for all four runs.
+`curves.csv` holds downsampled evaluation trajectories (every 25k steps for the dense 5k-step series, plus endpoints) for all four runs.
 
 ## Runs
 
 - W&B `thebrineylab/oplm-scaling`. Cluster: `~/projects/oplm/scaling/170M-v2-adamdiv{3,10}/`
   (first 80k steps; the 800k output directories are no longer on disk).
-- `configs/` holds the resolved config of each first leg. The 800k branches used the same config
-  with `train.branch_from` set to the step-80k checkpoint, `train.max_steps=800000` and
-  `train.stable_steps=795000`.
+- The 800k branches used the first leg's settings with `train.branch_from` set to the step-80k
+  checkpoint, `train.max_steps=800000` and `train.stable_steps=795000`. Full resolved configs live
+  on the W&B runs in `results.csv`.
 - How the multiplier is applied: [mup-lr.md](../../../mup-lr.md).
 
 ## Caveats

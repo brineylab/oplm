@@ -26,8 +26,9 @@ No measurable cost: the two arms are within 0.0005 held-out loss, well inside th
 
 ## Runs
 
-`results.csv` lists the four cells; their configs are in `../base-lr-funnel/configs/`. The
-mechanism is described in [training.md](../../../training.md), *Optimizer and schedule*.
+`results.csv` lists the four cells (shared runs from
+[base-lr-funnel](../base-lr-funnel/README.md)). The mechanism is described in
+[training.md](../../../training.md), *Optimizer and schedule*.
 
 ## Caveats
 

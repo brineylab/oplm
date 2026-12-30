@@ -67,7 +67,7 @@ fold = [
     # staged PyTorch reference runs without it; CPU tests never import it. The cu13
     # ops wheel matches the torch cu130 builds. Floor 0.12.0: the version whose own
     # backward was verified at widths 128 and 256 on a B200 with torch 2.11.0+cu130
-    # (docs/FOLD.md, *Triangle multiplication*).
+    # (docs/fold.md, *Triangle multiplication*).
     "cuequivariance-torch>=0.12.0",
     "cuequivariance-ops-torch-cu13>=0.12.0",
     # mmCIF output (oplm.fold.predict.write_mmcif).
@@ -83,7 +83,7 @@ fold-eval = [
 ]
 esmc = [
     # Temporary frozen ESM-C stand-in for pilot fold runs before an OPLM checkpoint is ready
-    # (oplm.fold.esmc; docs/FOLD.md, *Model and prediction*). Needs Python >= 3.12 and
+    # (oplm.fold.esmc; docs/fold.md, *Model and prediction*). Needs Python >= 3.12 and
     # transformers < 5, both inside this repo's ranges; GPU jobs build a 3.12 venv.
     "esm==3.4.1.post1",
 ]

@@ -49,6 +49,6 @@ slurm:
   container_mounts:
     - /mnt/data:/mnt/data
     - /tmp:/tmp
-  # Pin the release so every requeued attempt installs the same OPLM version.
-  install: pip install "oplm[train]==0.3.1"
+  # Pin the release (or edit to a pinned version/checkout) so every requeued attempt installs the same code.
+  install: pip install "oplm[train]"
   max_requeues: 3

@@ -27,7 +27,7 @@ seed range of the gated cells (0.0016), and the sign is not consistent. It is of
 
 ## Runs
 
-`results.csv` lists these cells; their configs are in `../base-lr-funnel/configs/`.
+`results.csv` lists these cells (shared runs from [base-lr-funnel](../base-lr-funnel/README.md)).
 
 ## Caveats
 

@@ -12,8 +12,9 @@ Evaluations run in-loop during training and offline on saved checkpoints via
 ## Tasks and metrics
 
 Eval tasks are registered by a string `type` with `@register_eval_task(...)`
-(`src/oplm/eval/registry.py`) and resolved at config-parse time. Every task subclasses
-`EvalTask` (`src/oplm/eval/tasks/base.py`) and implements
+(`src/oplm/eval/registry.py`) and resolved when `Evaluator` (or `oplm eval`) instantiates them
+(`fold_monomer` and `fold_complex` register lazily when `oplm.fold.eval` is imported on fold runs).
+Every task subclasses `EvalTask` (`src/oplm/eval/tasks/base.py`) and implements
 `evaluate(model, accelerator) -> dict[str, float]` returning bare metric names. The
 evaluator namespaces them as `eval/<task_name>/<metric>`. Metrics go to W&B and to
 callbacks (`on_eval_end`); there are no eval output files.
@@ -26,7 +27,7 @@ callbacks (`on_eval_end`); there are no eval output files.
 | `proteingym` | implemented | `spearman`, `spearman_single`, `spearman_multi`, `auroc`, `top_k_precision` | ProteinGym DMS variant-effect prediction by per-position log-likelihood ratio (`masked_marginals`, `wt_marginals`, or `ctmc`), with single- and multi-mutant Spearman stratification. |
 | `proteingym_clinical` | implemented | `auroc` | ProteinGym clinical pathogenicity (Pathogenic vs Benign) by per-position log-likelihood ratio (`masked_marginals`, `wt_marginals`, or `ctmc`). |
 | `proteingym_indels` | implemented | `spearman`, `auroc`, `top_k_precision` (+ `pooled_auroc` when `clinical: true`) | ProteinGym DMS or clinical indel variant-effect prediction via bidirectional CTMC rate ratio (`score_variants_ctmc`). |
-| `evo_bridge` | implemented | `loss`, `loss_mode1a`, `loss_mode1b`, `ins_del_ratio`, `rate_calibration_ratio`, `rate_cal_*`, `sub_aa_entropy`, `ins_aa_entropy`, `mode1a_budget_mae`, `ck_*`, `rollout_*` (+ optional `mini_tree_*`) | Held-out Layer 2 pair bridge loss (distance-bin, operation, and Mode 1a/1b breakdowns), calibration/entropy diagnostics, Chapman–Kolmogorov consistency, Mode 1b/1a rollout probes, and opt-in mini-tree evaluation. |
+| `evo_bridge` | implemented | `loss`, `loss_{short,medium,deep}`, `loss_{sub,del,ins}`, `loss_mode1a`, `loss_mode1b`, `ins_del_ratio`, `rate_calibration_ratio`, `rate_cal_*`, `sub_aa_entropy`, `ins_aa_entropy`, `mode1a_budget_mae`, `ck_*`, `rollout_*` (+ optional `mini_tree_*`; `rollout_*` omitted when `rollout_num_sequences: 0`) | Held-out Layer 2 pair bridge loss (distance-bin, operation, and Mode 1a/1b breakdowns), calibration/entropy diagnostics, Chapman–Kolmogorov consistency, Mode 1b/1a rollout probes, and opt-in mini-tree evaluation. |
 | `fold_monomer` | implemented | `tm_score`, `lddt_ca`, `lddt`, `plddt`, `ptm`, `clash_rate`, `targets`, `failed` | Held-out monomer accuracy and clash rate on `OplmForFolding` models over `STRUCTURE_SCHEMA` v2 Parquet sets. |
 | `fold_complex` | implemented | `ptm`, `iptm`, `plddt`, `complex_iplddt`, `clash_rate`, `bisy_rmsd`, `lddt_pli`, `ligand_success`, `dockq`, `dockq_success`, `dockq_clash_free_success`, `oracle_*`, `targets`, `failed` | Held-out all-atom complex accuracy (Top-1 and Oracle; optional lazy `DockQ` via `oplm[fold-eval]`) on `OplmForFolding` models over `STRUCTURE_SCHEMA` v2 Parquet sets. |
 | `tape`, `proteinglue`, `everest` | stub | | Registered so configs parse; they raise `NotImplementedError` when run. |
@@ -213,7 +214,7 @@ models on pre-tokenized `STRUCTURE_SCHEMA` v2 Parquet datasets (`fold_monomer` a
 `fold_complex` adds symmetry-aware BiSyRMSD, lDDT-PLI, clash-penalized joint ligand success, and
 optional lazy `DockQ` via `oplm[fold-eval]`, reporting both Top-1 and Oracle metrics). Metric
 definitions and offline commands (`oplm fold eval --mode monomer|complex`) live in
-[FOLD.md, *Held-out evaluation*](FOLD.md#held-out-evaluation); per-task keys live in
+[fold.md, *Held-out evaluation*](fold.md#held-out-evaluation); per-task keys live in
 [config.md](config.md), *fold_monomer and fold_complex*.
 
 ## Scheduling during training
@@ -250,9 +251,8 @@ shared steps.
   ones. Set `at_end: false` to opt a costly task out.
 - Resume is safe with nothing to persist: a checkpoint at step K already fired any eval
   due at K, and the crossing test excludes K on resume.
-- Epoch cadence is not supported (a mid-epoch checkpoint restarts the dataloader at
-  the epoch start, so it cannot be exact). `every: {epochs: N}` is rejected at parse
-  time.
+- Epoch cadence is not supported (in token mode ranks roll epochs independently). `every: {epochs: N}`
+  is rejected at parse time.
 
 **Rank-sync invariant.** Eval tasks run collectives (`accelerator.reduce`,
 `all_gather_object`), which complete only when every rank enters them. Every
@@ -287,7 +287,8 @@ data:
 - `every`: optional cadence (see *Scheduling during training*).
 - `metrics`: optional list of metric names to keep (defaults to the task's).
 - Task-specific keys sit at the same level as `path` and `type`, not under `extra:`.
-  Each task validates them once in its constructor.
+  `fold_monomer` and `fold_complex` reject unknown task keys; LM tasks validate known option values
+  in their constructors.
 
 The per-task key tables (names, types, defaults) live in [config.md](config.md),
 *Eval datasets*. The recipe's eval entries are in `data.eval` of
@@ -330,22 +331,27 @@ checkpoint and task: `ckpt`, `task`, `seconds`, then the task's metrics under th
 ```bash
 oplm eval outputs/run/checkpoint-10000 outputs/run/checkpoint-20000 \
   --config eval.yaml --only casp15_16,uniref70_gte2 --output results.jsonl
+
+# Multi-GPU offline eval (e.g. structure, proteingym_indels, evo_bridge)
+accelerate launch -m oplm eval outputs/run/checkpoint-10000 --config eval.yaml --output results.jsonl
 ```
 
 - `--config` is a training config or a YAML holding only `data:`. Without it, each checkpoint's
   own `config.yaml` is used, which reproduces that run's in-loop evals. An HSDP run's config has
   no `data.eval`, so pass one.
+- Passing `<ckpt>` resolves `<ckpt>/hf` (live weights). To score EMA weights offline (matching
+  in-loop eval when `train.ema_decay` is set), pass `<ckpt>/hf_ema --config <ckpt>/config.yaml`.
 - The model architecture always comes from the `hf/` export, so one config can score checkpoints
   of different architectures.
 - `--only` limits the run to the named tasks, `--output` appends the lines to a file, and
   `--override KEY=VALUE` changes a config value, such as a dataset `path`.
-- Precision follows `train.mixed_precision` unless `--precision` is given.
+- Precision follows `train.mixed_precision` (from the first checkpoint's config when scoring
+  multiple checkpoints) unless `--precision` is given.
 
-Expect agreement with the in-loop numbers to about three decimal places, not bit equality.
-`sequence` metrics depend on the number of ranks, because each batch's mask is seeded from a
-per-rank batch counter; a run scored on 1 GPU and in-loop on 32 ranks differ by a few thousandths
-of loss. `structure` metrics are the same for any number of ranks.
+`sequence` eval masks are seeded deterministically per sequence via Blake2b (`drop_last=False`),
+so offline 1-GPU and multi-rank in-loop evals mask the exact same positions; expect agreement to
+within bf16 reduction noise (~1e-4). `structure` metrics are identical for any number of ranks.
 
 `fold_monomer` and `fold_complex` are not supported here: they score an `OplmForFolding` model,
 which this command does not load. Run them offline with `oplm fold eval --mode monomer|complex`
-([FOLD.md, *Offline evaluation and comparison*](FOLD.md#offline-evaluation-and-comparison)).
+([fold.md, *Offline evaluation and comparison*](fold.md#offline-evaluation-and-comparison)).

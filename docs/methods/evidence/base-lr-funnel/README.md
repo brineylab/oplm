@@ -48,9 +48,9 @@ Output multiplier, 170M seed 42 after the decay:
 
 ## Runs
 
-- Cluster: `~/projects/oplm/mup_redo/sweeps/<phase>/`. W&B IDs and resolved configs for all 53
-  cells are in `results.csv` and `configs/`. Slurm job IDs were not recovered (the phases ran as
-  job arrays).
+- Cluster: `~/projects/oplm/mup_redo/sweeps/<phase>/`. W&B IDs, commits, and varied settings for
+  all 53 cells are in `results.csv`. Slurm job IDs were not recovered (the phases ran as job
+  arrays).
 - Procedure: [mup-lr.md](../../../mup-lr.md), *Commands*.
 
 ## Caveats
