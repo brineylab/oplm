@@ -582,52 +582,52 @@ bootstrap 95% CI.
 
 ## Inference memory and maximum length
 
-**Recipe.** [`docs/fold/inference_length_sweep.py`](fold/inference_length_sweep.py) measures peak
-allocated GPU memory per prediction phase against token length, for pair widths 128 and 256 and
-1 and 5 diffusion samples. It doubles up to 8192 tokens until a configuration runs out of memory.
-The head is randomly initialized and the frozen-LM states are random (memory does not depend on
-the weights; the LM is excluded); otherwise the run is `oplm.fold.predict.fold`'s path. Loops and
-steps are cut to 2, which the script checks leaves the peak unchanged.
+**What to check.** Peak memory on long complexes is governed by *pair units*: one bf16 pair tensor
+(`L² × pair_width × 2` bytes, with `L` padded to a multiple of 128 on CUDA). From ~1,536 tokens
+upward, peak allocated memory scales as a constant multiple of pair units, so the maximum length
+on a device of `M` GiB is approximately `sqrt(M · 2³⁰ / (units · pair_width · 2))`.
 
-**Commands.**
+**Current.**
 
-```bash
-# on the cluster login node, with the commit pushed:
-OPLM_REF=<commit> sbatch docs/fold/inference-length-sweep.sbatch
-```
+*All-atom v1 B200 measurements* (measured at `8533d66` on one NVIDIA B200 with 178.4 GiB, PyTorch
+2.13.0+cu130, `cuequivariance-ops-torch-cu13`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`,
+4-chain protein + RNA + DNA + ligand complexes, `pair_width=256`, `trimul_hidden_width=128`):
 
-Results land in `/mnt/home/briney/fold-lensweep/<jobid>/` (`sweep.json`, `versions.txt`).
+- **5,120-token chunked inference** (`trunk_blocks=12`, `coda_blocks=2`, `diffusion_blocks=8`,
+  `confidence_blocks=4`, `inference_chunk_size=128`, `return_pair_logits=False`): **138.2 GiB**
+  allocated (`18.4 s`) for dense SwiGLU and **138.3 GiB** (`23.1 s`) for pair `GeometricMoE`.
+- **2,048-token checkpointed training** (`batch_size=1`, `trunk_blocks=12`, `diffusion_blocks=8`,
+  `diffusion_samples=4`, `diffusion_microbatch=2`, `confidence_enabled=False`): **110.2 GiB**
+  allocated (`22.6 s`) for `pair_only` contractive and **163.6 GiB** (`34.5 s`) for
+  `pairformer + GeometricMoE` residual with `SITE`/`CONTACT` constraints.
 
-**What to check.** Report peaks in *pair units*, one bf16 pair tensor (`L² × pair_width × 2`
-bytes, `L` padded to 128), recorded per case as `pair_unit_gib`. From 1536 tokens up the peak is a
-constant number of units, so the maximum length on a device of `M` GiB is about
-`sqrt(M · 2³⁰ / (units · pair_width · 2))`. Compare phases by `start_gib` (pair state held when the
-phase begins) and `peak_gib` (its transient high-water mark).
-
-**Current** (measured at `65bbf5a`, flyloft job `d2d16f24` on `coreweave-barcelona`; one NVIDIA B200
-with 178.4 GiB, PyTorch 2.11.0+cu130, cuEquivariance 0.14.0, `expandable_segments:True`;
-[`fold/inference-memory/65bbf5a.json`](fold/inference-memory/65bbf5a.json)):
+*24-block dense `pair_only` length-ceiling and crop-scaling reference* (measured at `65bbf5a` on
+one NVIDIA B200 with 178.4 GiB, PyTorch 2.11.0+cu130, cuEquivariance 0.14.0,
+`expandable_segments:True`; raw sweeps archived at
+[`65bbf5a.json`](https://github.com/brineylab/oplm/blob/ddf4c2e/docs/fold/inference-memory/65bbf5a.json)
+and
+[`65bbf5a-training.json`](https://github.com/brineylab/oplm/blob/ddf4c2e/docs/fold/inference-memory/65bbf5a-training.json)):
 
 | Width | Samples | Largest that ran | First OOM | OOM phase | Peak (units) |
 | --- | --- | --- | --- | --- | --- |
 | 256 | 1 | 5632 (167.8 GiB) | 6144 | `lm_encoder` / `parcae.run` | 11 |
 | 256 | 5 | 5632 (167.8 GiB) | 6144 | `lm_encoder` / `parcae.run` | 11 |
 
-At width 256, 5632 tokens (`pair_unit_gib = 15.125 GiB`), peak allocated memory is identical for 1
-and 5 samples (`167.84 GiB`, reserved `169.27 GiB`, `< 0.9%` fragmentation overhead): `parcae.run`
-enters with 2 held units (`inj_pair` and `z0`) and peaks at 11 units (9 units transient for fused
-trimul + residual), `parcae.readout` and `confidence_head.forward` each enter with 1 held unit and
-peak at 10 units (`152.7–152.8 GiB`), and `structure_head.prepare` / `sample` peak at 3.8 / 1.8
-units (`58.8` / `28.3 GiB`). Compared to the earlier reference at `788fece`
-([`fold/inference-memory/788fece.json`](fold/inference-memory/788fece.json): width 256 capped at
-4096 tokens / 19 units for `S=1` and 3072 tokens / 23 units for `S=5`), peak memory at 4096 tokens
-drops from 149 GiB to 89.2 GiB (`S=1`) and maximum 5-sample complex length increases from 3072 to
-5632 tokens (+83%).
+At width 256 and 5,632 tokens (`pair_unit_gib = 15.125 GiB`), peak allocated memory is identical
+for 1 and 5 samples (`167.84 GiB`, reserved `169.27 GiB`, `< 0.9%` fragmentation overhead):
+`parcae.run` enters with 2 held units (`inj_pair` and `z0`) and peaks at 11 units (9 units
+transient for fused trimul + residual), `parcae.readout` and `confidence_head.forward` each enter
+with 1 held unit and peak at 10 units (`152.7–152.8 GiB`), and `structure_head.prepare` / `sample`
+peak at 3.8 / 1.8 units (`58.8` / `28.3 GiB`). Compared to the earlier reference at `788fece`
+([`788fece.json`](https://github.com/brineylab/oplm/blob/ddf4c2e/docs/fold/inference-memory/788fece.json):
+width 256 capped at 4,096 tokens / 19 units for `S=1` and 3,072 tokens / 23 units for `S=5`), peak
+memory at 4,096 tokens drops from 149 GiB to 89.2 GiB (`S=1`) and maximum 5-sample length
+increases from 3,072 to 5,632 tokens (+83%).
 
-**Single-GPU checkpointed training** (same B200 job `d2d16f24`, width 256, `batch_size=1`,
-`diffusion_samples=8`, `diffusion_microbatch=4`, `loops=3`, `grad_loops=2`,
-`atoms_per_token_budget=14` at that commit, full forward + backward + AdamW step;
-[`fold/inference-memory/65bbf5a-training.json`](fold/inference-memory/65bbf5a-training.json)):
+Single-GPU checkpointed 24-block dense training across crop lengths (same B200 run, width 256,
+`batch_size=1`, `diffusion_samples=8`, `diffusion_microbatch=4`, `loops=3`, `grad_loops=2`,
+protein-only 14 atoms/token at `65bbf5a`; current default `fold.atoms_per_token_budget` is `24`
+with coarse `fold.atom_bucket_multiple` `512`):
 
 | Crop | Peak allocated (GiB) | Peak reserved (GiB) | Step time (s) |
 | --- | --- | --- | --- |
@@ -639,42 +639,41 @@ drops from 149 GiB to 89.2 GiB (`S=1`) and maximum 5-sample complex length incre
 | 1792 | 118.8 | 128.9 | 24.17 |
 | 2048 | 154.3 | 164.8 | 30.84 |
 
-These numbers reflect the single-GPU inference and long-crop training memory pass:
-per-layer LM gather + commuted `layer_weights` mix + row-chunked bf16 `LanguageModelShim`,
-on-demand row-sliced `relpos_fn` (no held `emb.relpos`), early `lm_z`/`z_init`/`z` release,
-precomputed 12-layer bf16 DiT `pair_biases` broadcast inside `pair_biased_attention`, bf16
+These bounds come from: per-layer LM gather + commuted `layer_weights` mix + row-chunked bf16
+`LanguageModelShim`, on-demand row-sliced `relpos_fn`, sparse `token_bonds`, and sparse
+interaction constraints (no held dense `(B, L, L)` pair inputs), early `lm_z`/`z_init`/`z`
+release, precomputed bf16 DiT `pair_biases` broadcast inside `pair_biased_attention`, bf16
 `ConfidenceHead` base with row-chunked distance/readout projections, token-level contracted
-`plddt_weight`/`resolved_weight` readouts, `return_pair_logits=False` in `fold()` and `inference_length_sweep.py`, plus tiled sparse
-`< 15 Å` `smooth_lddt`, compacted `plddt_loss`, nested loop + module activation checkpointing, and
-`diffusion_microbatch = 4` (with `atoms_per_token_budget = 14` in that protein-only measurement;
-current default is `24` with coarse `atom_bucket_multiple = 512`).
+`plddt_weight`/`resolved_weight` readouts, `return_pair_logits=False` in `fold()` and
+`fold_complex()`, Blackwell SM100f `kv_lengths` `TriangleAttention`, coarse atom-length bucketing
+(`fold.atom_bucket_multiple`), tiled sparse `< 15 Å` / `< 30 Å` `smooth_lddt`, compacted
+`plddt_loss`, and `moe_checkpoint` nested loop + block activation checkpointing.
 
-**How to change it.** Everything here changes how prediction runs, not its results:
-`tests/fold/test_modeling.py::test_inference_chunk_size_matches_unchunked` checks chunked
-inference (`inference_chunk_size=3`) directly against unchunked inference (`None`). The knobs:
+**How to change it.** Inference memory knobs change execution footprint, not numerical outputs
+(`tests/fold/test_modeling.py::test_inference_chunk_size_matches_unchunked` checks chunked
+`inference_chunk_size=3` directly against unchunked `None`):
 
-- `inference_chunk_size` (`FoldConfig`, default 128 rows): per-position pair work (`LanguageModelShim`,
-  `InputsEmbedder`, pair transitions, diffusion pair conditioning and `pair_biases` projection,
-  confidence input embedder, distance-bin addition, row pooling, and PAE/PDE readouts) runs this
-  many rows at a time when gradients are off (`oplm.fold.trunk.map_rows`). `None` runs whole
-  tensors.
+- `inference_chunk_size` (`FoldConfig`, default 128 rows): per-position pair work
+  (`LanguageModelShim`, `InputsEmbedder`, dense and `GeometricMoE` pair transitions, diffusion
+  pair conditioning and `pair_biases` projection, confidence input embedder, distance-bin
+  addition, row pooling, and PAE/PDE readouts) runs this many rows at a time when gradients are
+  off (`oplm.fold.trunk.map_rows`). `None` runs whole tensors.
 - `return_pair_logits` (`OplmForFolding.forward` / `ConfidenceHead.forward`, default `True`, set
-  to `False` by `fold()` and `inference_length_sweep.py`): omits `distogram_logits`, final `pair`,
+  to `False` by `fold()` and `fold_complex()`): omits `distogram_logits`, final `pair`,
   `pae_logits`, and `pde_logits` after computing scalar/2D summary metrics so confidence memory
   stays independent of `num_samples`.
 - `oplm fold predict` / `eval` default `PYTORCH_CUDA_ALLOC_CONF` to `expandable_segments:True`
-  unless it is set (`oplm.fold.predict.prefer_expandable_segments`).
-- [`docs/fold/training_memory_sweep.py`](fold/training_memory_sweep.py) sweeps single-GPU
-  checkpointed training peak memory (forward + backward + AdamW step) across crop lengths
-  (`384`–`2048`).
+  unless it is already set (`oplm.fold.predict.prefer_expandable_segments`).
+- Training memory knobs: `fold.atoms_per_token_budget` (default `24`), `fold.atom_bucket_multiple`
+  (default `512`), and `fold.diffusion_microbatch`.
 
 Open work is on the board: the fused trimul's transient (#101) and multi-GPU inference, Fold-CP
-(#105). Rerun the sweep after each change and replace the table above.
+(#105).
 
-**Why and what was ruled out.** The baseline (job 35762, `28c97ac`;
-[`fold/inference-memory/28c97ac-baseline.json`](fold/inference-memory/28c97ac-baseline.json))
-peaked at 35 units with one sample and 131 with five; the largest inputs were 4096 / 2048 tokens
-(width 128 / 256, one sample) and 2048 / 1536 with five. The held pair state was never the
+**Why and what was ruled out.** The baseline (job 35762, `28c97ac`; archived at
+[`28c97ac-baseline.json`](https://github.com/brineylab/oplm/blob/ddf4c2e/docs/fold/inference-memory/28c97ac-baseline.json))
+peaked at 35 units with one sample and 131 with five; the largest inputs were 4,096 / 2,048 tokens
+(width 128 / 256, one sample) and 2,048 / 1,536 with five. The held pair state was never the
 problem; transients were:
 
 - The SwiGLU pair transition (18 of a pair block's 19 units: fp32 LayerNorm output 4, `gate_up`
