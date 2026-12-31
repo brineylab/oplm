@@ -382,21 +382,39 @@ def write_mmcif(result: FoldResult, path: Path, *, name: str = "pred") -> Path:
     structure = gemmi.Structure()
     structure.name = name
     chains = {chain_id: gemmi.Chain(chain_id) for chain_id in result.chain_ids}
+    chain_mol_by_id = (
+        dict(zip(result.chain_ids, result.chain_mol_types, strict=True))
+        if result.chain_mol_types and len(result.chain_mol_types) == len(result.chain_ids)
+        else {}
+    )
+    chain_res_names: dict[str, list[str]] = {chain_id: [] for chain_id in result.chain_ids}
     residues: dict[tuple[int, int], gemmi.Residue] = {}
     has_atom_res_names = bool(result.atom_residue_names)
     has_hetatm = bool(result.atom_is_hetatm)
     for i in range(result.coords.shape[0]):
         key = (int(result.atom_chain_index[i]), int(result.atom_residue_index[i]))
         if key not in residues:
+            chain_idx, res_idx = key
+            chain_id = result.chain_ids[chain_idx]
+            mol_t = chain_mol_by_id.get(chain_id)
             res = gemmi.Residue()
             res.name = (
                 result.atom_residue_names[i]
                 if has_atom_res_names
                 else result.residue_names[len(residues)]
             )
-            res.seqid = gemmi.SeqId(key[1] + 1, " ")
-            res.het_flag = "H" if (has_hetatm and result.atom_is_hetatm[i]) else "A"
+            res.seqid = gemmi.SeqId(res_idx + 1, " ")
+            is_het = (has_hetatm and result.atom_is_hetatm[i]) or (mol_t == int(MolType.LIGAND))
+            res.het_flag = "H" if is_het else "A"
+            res.subchain = chain_id
+            if mol_t is not None:
+                res.entity_type = (
+                    gemmi.EntityType.NonPolymer
+                    if mol_t == int(MolType.LIGAND)
+                    else gemmi.EntityType.Polymer
+                )
             residues[key] = res
+            chain_res_names[chain_id].append(res.name)
         atom = gemmi.Atom()
         atom.name = result.atom_names[i]
         atom.element = gemmi.Element(element_symbol(result.atom_elements[i]))
@@ -411,6 +429,21 @@ def write_mmcif(result: FoldResult, path: Path, *, name: str = "pred") -> Path:
         model.add_chain(chain)
     structure.add_model(model)
     structure.setup_entities()
+    polymer_types = {
+        int(MolType.PROTEIN): gemmi.PolymerType.PeptideL,
+        int(MolType.DNA): gemmi.PolymerType.Dna,
+        int(MolType.RNA): gemmi.PolymerType.Rna,
+    }
+    for ent in structure.entities:
+        if ent.entity_type == gemmi.EntityType.Polymer and ent.subchains:
+            first_sub = ent.subchains[0]
+            mol_t = chain_mol_by_id.get(first_sub)
+            if mol_t in polymer_types:
+                ent.polymer_type = polymer_types[mol_t]
+            ent.full_sequence = list(chain_res_names[first_sub])
+    structure.deduplicate_entities()
+    for ent_idx, ent in enumerate(structure.entities, 1):
+        ent.name = str(ent_idx)
     structure.assign_label_seq_id()
     for bond_idx, (a_idx, b_idx) in enumerate(result.explicit_bonds, 1):
         conn = gemmi.Connection()

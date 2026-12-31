@@ -516,3 +516,128 @@ def test_confidence_disabled_returns_none_confidence() -> None:
         out = model(f, num_samples=2, generator=torch.Generator().manual_seed(3))
     assert out.confidence is None
     assert out.coords.shape == (2, f.num_atoms, 3) and torch.isfinite(out.coords).all()
+
+
+def test_from_pretrained_device_and_auto_lm_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import oplm.fold.esmc as esmc
+    from oplm.fold.cli import _load_folder
+
+    lm = tiny_lm()
+    lm.save_pretrained(tmp_path / "lm")
+    model = OplmForFolding(_tiny_cfg(lm_name_or_path=str(tmp_path / "lm")))
+    model.save_pretrained(tmp_path / "fold")
+
+    # device and device_map are mutually exclusive.
+    with pytest.raises(ValueError, match="device_map"):
+        OplmForFolding.from_pretrained(tmp_path / "fold", device="cpu", device_map="cpu")
+
+    # Auto-resolved LM follows .to() / _apply() on the head and restores target dtype on CPU.
+    auto_model = OplmForFolding.from_pretrained(tmp_path / "fold", device="cpu")
+    assert auto_model.lm is not None and auto_model._lm_auto_managed is True
+    auto_model.lm.to(torch.bfloat16)
+    assert next(auto_model.lm.parameters()).dtype == torch.bfloat16
+    auto_model.to("cpu")
+    assert next(auto_model.lm.parameters()).dtype == torch.float32
+    assert next(auto_model.parameters()).dtype == torch.float32
+
+    # Deepcopy / EMA clones share _lm without taking auto-management ownership.
+    clone = copy.deepcopy(auto_model)
+    assert clone.lm is auto_model.lm and clone._lm_auto_managed is False
+    auto_model.lm.to(torch.bfloat16)
+    clone.to("cpu")
+    assert next(auto_model.lm.parameters()).dtype == torch.bfloat16
+
+    # Explicitly attached LM keeps caller's device and dtype across head .to() moves.
+    manual_lm = tiny_lm().to(torch.bfloat16)
+    manual_model = OplmForFolding.from_pretrained(tmp_path / "fold", lm=manual_lm)
+    assert manual_model._lm_auto_managed is False
+    manual_model.to("cpu")
+    assert next(manual_model.lm.parameters()).dtype == torch.bfloat16
+
+    # esmc:* loads directly on target device/dtype when device is passed (including via CLI),
+    # and reloads across device-type transitions during _sync_auto_lm.
+    class _FakeEsmc(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = type("C", (), {"hidden_size": 32, "num_hidden_layers": 2})()
+            self.embed = torch.nn.Embedding(64, 32)
+
+        def forward(
+            self, input_ids, attention_mask=None, output_hidden_states=True, return_dict=True
+        ):
+            x = self.embed(input_ids)
+            return type("O", (), {"hidden_states": torch.stack([x, x, x])})()
+
+    load_calls: list[tuple[str, Any, Any, Any]] = []
+
+    def fake_load_esmc(name: str, **kw: Any) -> esmc.FrozenEsmC:
+        load_calls.append((name, kw.get("revision"), kw.get("device"), kw.get("dtype")))
+        return esmc.FrozenEsmC(_FakeEsmc(), name=name, revision=kw.get("revision"))
+
+    monkeypatch.setattr(esmc, "load_esmc", fake_load_esmc)
+    esmc_head = OplmForFolding(_tiny_cfg(lm_name_or_path="esmc:esmc_fake", lm_revision="r2"))
+    esmc_head.save_pretrained(tmp_path / "esmc_fold")
+
+    # Simulate target CUDA device on CPU-only hosts to verify CLI passes device before LM load.
+    orig_to = OplmForFolding.to
+    fake_device_box: list[torch.device | None] = [None]
+
+    def fake_to(self: OplmForFolding, *args: Any, **kwargs: Any) -> OplmForFolding:
+        dev = args[0] if args else kwargs.get("device")
+        if dev is not None and torch.device(dev).type == "cuda":
+            fake_device_box[0] = torch.device(dev)
+            return self
+        return orig_to(self, *args, **kwargs)
+
+    orig_device_prop = OplmForFolding.device
+
+    @property
+    def fake_device(self: OplmForFolding) -> torch.device:
+        return fake_device_box[0] if fake_device_box[0] is not None else orig_device_prop.fget(self)
+
+    monkeypatch.setattr(OplmForFolding, "to", fake_to)
+    monkeypatch.setattr(OplmForFolding, "device", fake_device)
+    folder, dev = _load_folder(tmp_path / "esmc_fold", lm=None, device="cuda:0")
+    assert dev == torch.device("cuda:0") and folder.lm is not None
+    assert load_calls == [("esmc_fake", "r2", torch.device("cuda:0"), torch.bfloat16)]
+
+    # Verify _sync_auto_lm reloads esmc:* when transitioning across device types.
+    monkeypatch.setattr(OplmForFolding, "to", orig_to)
+    monkeypatch.setattr(OplmForFolding, "device", orig_device_prop)
+    fake_device_box[0] = None
+    load_calls.clear()
+    cpu_esmc = OplmForFolding.from_pretrained(tmp_path / "esmc_fold", device="cpu")
+    assert load_calls == [("esmc_fake", "r2", torch.device("cpu"), None)]
+    reloaded_targets: list[tuple[torch.device, torch.dtype]] = []
+
+    def spy_load_frozen_lm(
+        source: str | Path,
+        *,
+        revision: str | None = None,
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+    ) -> torch.nn.Module:
+        assert source == "esmc:esmc_fake" and revision == "r2"
+        assert device is not None and dtype is not None
+        reloaded_targets.append((torch.device(device), dtype))
+        mod = esmc.FrozenEsmC(_FakeEsmc(), name="esmc_fake", revision=revision)
+        # Keep dummy parameters on CPU when host has no CUDA device.
+        monkeypatch.setattr(mod, "to", lambda *a, **kw: mod)
+        return mod
+
+    import oplm.fold.modeling_fold as mf
+
+    monkeypatch.setattr(mf, "load_frozen_lm", spy_load_frozen_lm)
+    cpu_esmc._sync_auto_lm(torch.device("cuda", 0))
+    assert reloaded_targets == [(torch.device("cuda", 0), torch.bfloat16)]
+
+    if torch.cuda.is_available():
+        cuda_model = OplmForFolding.from_pretrained(tmp_path / "fold").to("cuda")
+        assert cuda_model.lm is not None
+        p_cuda = next(cuda_model.lm.parameters())
+        assert p_cuda.device.type == "cuda" and p_cuda.dtype == torch.bfloat16
+        cuda_model.cpu()
+        p_cpu = next(cuda_model.lm.parameters())
+        assert p_cpu.device.type == "cpu" and p_cpu.dtype == torch.float32

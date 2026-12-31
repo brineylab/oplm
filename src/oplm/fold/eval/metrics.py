@@ -93,7 +93,8 @@ def tm_score(pred: ArrayLike, ref: ArrayLike, mask: ArrayLike | None = None) -> 
         mask: Rows present in the reference (N,); the normalization length is their count.
 
     Raises:
-        ValueError: The shapes differ or are not (N, 3), or fewer than 3 rows are kept.
+        ValueError: The shapes differ or are not (N, 3), fewer than 3 rows are kept, or any kept
+            coordinate is non-finite.
     """
     x = np.asarray(torch.as_tensor(pred).detach().cpu(), dtype=np.float64)
     y = np.asarray(torch.as_tensor(ref).detach().cpu(), dtype=np.float64)
@@ -102,6 +103,8 @@ def tm_score(pred: ArrayLike, ref: ArrayLike, mask: ArrayLike | None = None) -> 
     if mask is not None:
         keep = np.asarray(torch.as_tensor(mask).detach().cpu(), dtype=bool)
         x, y = x[keep], y[keep]
+    if not (np.isfinite(x).all() and np.isfinite(y).all()):
+        raise ValueError("pred and ref coordinates must be finite on kept rows")
     n = len(x)
     if n < 3:
         raise ValueError(f"TM-score needs at least 3 kept rows, got {n}")
@@ -149,7 +152,8 @@ def lddt(
         chunk: Rows per block of the pairwise computation (memory is chunk × N).
 
     Raises:
-        ValueError: The shapes differ or are not (N, 3), or no pair qualifies.
+        ValueError: The shapes differ or are not (N, 3), any kept coordinate is non-finite, or no
+            pair qualifies.
     """
     x = torch.as_tensor(pred).detach().float()
     y = torch.as_tensor(ref).detach().float().to(x.device)
@@ -161,6 +165,8 @@ def lddt(
     if mask is not None:
         keep = torch.as_tensor(mask, device=x.device).bool()
     x, y = x[keep], y[keep]
+    if not (bool(torch.isfinite(x).all()) and bool(torch.isfinite(y).all())):
+        raise ValueError("pred and ref coordinates must be finite on kept rows")
     res = None
     if residue_index is not None:
         res = torch.as_tensor(residue_index, device=x.device)[keep]

@@ -134,6 +134,14 @@ def test_write_mmcif_round_trips_through_gemmi(tmp_path: Path) -> None:
     chains = {ch.name: ch for ch in st[0]}
     assert set(chains) == {"A", "B"}
     assert [r.name for r in chains["A"]] == ["MET", "LYS", "VAL"] and len(chains["B"]) == 2
+    assert [r.subchain for r in chains["A"]] == ["A", "A", "A"]
+    assert [r.label_seq for r in chains["A"]] == [1, 2, 3]
+    assert [r.subchain for r in chains["B"]] == ["B", "B"]
+    assert [r.label_seq for r in chains["B"]] == [1, 2]
+    assert [(e.name, list(e.subchains), list(e.full_sequence)) for e in st.entities] == [
+        ("1", ["A"], ["MET", "LYS", "VAL"]),
+        ("2", ["B"], ["GLY", "GLY"]),
+    ]
     atoms = [a for ch in st[0] for r in ch for a in r]
     assert len(atoms) == 24 + 8
     assert all(0.0 <= a.b_iso <= 100.0 for a in atoms)
@@ -241,3 +249,196 @@ def test_fold_complex_padding_matches_unpadded_atom_count(tmp_path: Path) -> Non
     assert {ch.name for ch in st[0]} == {"A", "B"}
     assert [r.name for r in st[0][1]] == ["DA", "DC"]
     assert "P" in {a.element.name for r in st[0][1] for a in r}
+
+
+def test_write_mmcif_all_atom_homo_oligomer_round_trips_through_mmcif_parser(
+    tmp_path: Path,
+) -> None:
+    from tools.fold_data.ccd_index import build_ccd_index, load_ccd_index
+    from tools.fold_data.mmcif_parser import ParsedAssembly, parse_mmcif_entry
+
+    from oplm.fold.data.inference_featurize import (
+        BondSpec,
+        ComplexSpec,
+        LigandSpec,
+        ModificationSpec,
+        PolymerSpec,
+    )
+    from oplm.fold.data.vocab import RES_TYPE_TO_CODE
+    from oplm.fold.predict import fold_complex
+
+    ccd_cif = """data_SEP
+_chem_comp.id SEP
+_chem_comp.type "L-PEPTIDE LINKING"
+_chem_comp.one_letter_code S
+_chem_comp.mon_nstd_parent_comp_id SER
+loop_
+_chem_comp_atom.comp_id
+_chem_comp_atom.atom_id
+_chem_comp_atom.type_symbol
+_chem_comp_atom.charge
+_chem_comp_atom.pdbx_leaving_atom_flag
+_chem_comp_atom.model_Cartn_x
+_chem_comp_atom.model_Cartn_y
+_chem_comp_atom.model_Cartn_z
+SEP N  N 0 N 0.0 0.0 0.0
+SEP CA C 0 N 1.4 0.0 0.0
+SEP C  C 0 N 2.1 1.3 0.0
+SEP O  O 0 N 1.5 2.4 0.0
+SEP CB C 0 N 2.0 -1.2 0.0
+SEP OG O 0 N 3.4 -1.1 0.0
+SEP P  P 0 N 4.2 -2.5 0.0
+loop_
+_chem_comp_bond.comp_id
+_chem_comp_bond.atom_id_1
+_chem_comp_bond.atom_id_2
+_chem_comp_bond.value_order
+SEP N CA SING
+SEP CA C SING
+SEP C O DOUB
+SEP CA CB SING
+SEP CB OG SING
+SEP OG P SING
+
+data_LIG
+_chem_comp.id LIG
+_chem_comp.type NON-POLYMER
+loop_
+_chem_comp_atom.comp_id
+_chem_comp_atom.atom_id
+_chem_comp_atom.type_symbol
+_chem_comp_atom.charge
+_chem_comp_atom.pdbx_leaving_atom_flag
+_chem_comp_atom.model_Cartn_x
+_chem_comp_atom.model_Cartn_y
+_chem_comp_atom.model_Cartn_z
+LIG C1 C 0 N 0.0 0.0 0.0
+LIG C2 C 0 N 1.5 0.0 0.0
+LIG O1 O 0 N 2.2 1.2 0.0
+loop_
+_chem_comp_bond.comp_id
+_chem_comp_bond.atom_id_1
+_chem_comp_bond.atom_id_2
+_chem_comp_bond.value_order
+LIG C1 C2 SING
+LIG C2 O1 SING
+"""
+    ccd_path = tmp_path / "ccd.cif"
+    ccd_path.write_text(ccd_cif)
+    ccd_pq = tmp_path / "ccd.parquet"
+    build_ccd_index(ccd_path, ccd_pq, workers=1)
+    ccd_lookup = load_ccd_index(ccd_pq)
+
+    model = _model()
+    spec = ComplexSpec(
+        polymers=(
+            PolymerSpec(
+                chain_id="A",
+                mol_type="protein",
+                sequence="MSKVG",
+                copies=2,
+                modifications=(ModificationSpec(position=1, ccd="SEP"),),
+            ),
+            PolymerSpec(chain_id="B", mol_type="dna", sequence="ACGT"),
+        ),
+        ligands=(LigandSpec(chain_id="L", ccd="LIG", copies=2),),
+        bonds=(BondSpec(chain_a="A", res_a=2, atom_a="NZ", chain_b="L", res_b=0, atom_b="C1"),),
+    )
+    result = fold_complex(model, spec, ccd_path=ccd_path, seed=0)
+
+    # Assign clash-free 3D coordinates from ref_pos, keeping A:LYS:NZ - L:LIG:C1 within bond cutoff.
+    n_atoms = result.coords.shape[0]
+    ref_pos = result.features.ref_pos[0, :n_atoms].clone()
+    coords = torch.zeros_like(result.coords)
+    for i in range(n_atoms):
+        c_idx = int(result.atom_chain_index[i])
+        r_idx = int(result.atom_residue_index[i])
+        coords[i] = ref_pos[i] + torch.tensor([r_idx * 10.0, c_idx * 20.0, 0.0])
+    # Position ligand L adjacent to A:LYS:NZ (1.5 Å bond) while keeping L_2 isolated.
+    nz_idx = next(
+        i
+        for i in range(n_atoms)
+        if result.chain_ids[int(result.atom_chain_index[i])] == "A"
+        and int(result.atom_residue_index[i]) == 2
+        and result.atom_names[i] == "NZ"
+    )
+    lig_l_indices = [
+        i for i in range(n_atoms) if result.chain_ids[int(result.atom_chain_index[i])] == "L"
+    ]
+    l_c1_idx = next(i for i in lig_l_indices if result.atom_names[i] == "C1")
+    shift_l = coords[nz_idx] + torch.tensor([0.0, 0.0, 1.5]) - coords[l_c1_idx]
+    for i in lig_l_indices:
+        coords[i] = coords[i] + shift_l
+    result.coords.copy_(coords)
+
+    cif_path = write_mmcif(result, tmp_path / "1abc.cif", name="1abc")
+
+    # 1. Verify raw mmCIF tags and gemmi structure representation.
+    doc = gemmi.cif.read_file(str(cif_path))
+    block = doc.sole_block()
+    label_asyms = {gemmi.cif.as_string(v) for v in block.find_values("_atom_site.label_asym_id")}
+    assert label_asyms == {"A", "A_2", "B", "L", "L_2"}
+    poly_seq_rows = [
+        (gemmi.cif.as_string(r[0]), int(r[1]), gemmi.cif.as_string(r[2]))
+        for r in block.find("_entity_poly_seq.", ["entity_id", "num", "mon_id"])
+    ]
+    assert poly_seq_rows == [
+        ("1", 1, "MET"),
+        ("1", 2, "SEP"),
+        ("1", 3, "LYS"),
+        ("1", 4, "VAL"),
+        ("1", 5, "GLY"),
+        ("2", 1, "DA"),
+        ("2", 2, "DC"),
+        ("2", 3, "DG"),
+        ("2", 4, "DT"),
+    ]
+
+    st = gemmi.read_structure(str(cif_path))
+    assert [
+        (e.name, e.entity_type, list(e.subchains), list(e.full_sequence)) for e in st.entities
+    ] == [
+        ("1", gemmi.EntityType.Polymer, ["A", "A_2"], ["MET", "SEP", "LYS", "VAL", "GLY"]),
+        ("2", gemmi.EntityType.Polymer, ["B"], ["DA", "DC", "DG", "DT"]),
+        ("3", gemmi.EntityType.NonPolymer, ["L", "L_2"], []),
+    ]
+    by_chain = {ch.name: ch for ch in st[0]}
+    assert [r.label_seq for r in by_chain["A"]] == [1, 2, 3, 4, 5]
+    assert [r.label_seq for r in by_chain["A_2"]] == [1, 2, 3, 4, 5]
+    assert [r.label_seq for r in by_chain["B"]] == [1, 2, 3, 4]
+    assert [r.label_seq for r in by_chain["L"]] == [None]
+    assert [r.label_seq for r in by_chain["L_2"]] == [None]
+
+    # 2. Verify full round-trip through tools.fold_data.mmcif_parser.parse_mmcif_entry.
+    block.set_pair("_exptl.method", gemmi.cif.quote("X-RAY DIFFRACTION"))
+    block.set_pair("_refine.ls_d_res_high", "1.5")
+    block.set_pair("_pdbx_database_status.recvd_initial_deposition_date", "2024-01-01")
+    exp_cif = tmp_path / "1abc_exp.cif"
+    doc.write_file(str(exp_cif))
+
+    parsed = parse_mmcif_entry(exp_cif, ccd_lookup)
+    assert isinstance(parsed, ParsedAssembly), f"unexpected filter reason: {parsed!r}"
+    comp = parsed.complex
+    assert [c.chain_id for c in comp.chains] == ["A", "A_2", "B", "L", "L_2"]
+    assert comp.chains[0].protein_sequence == "MSKVG"
+    assert comp.chains[1].protein_sequence == "MSKVG"
+    assert [RES_TYPE_TO_CODE[int(rt)] for rt in comp.token_res_type[comp.chain_tokens(2)]] == [
+        "DA",
+        "DC",
+        "DG",
+        "DT",
+    ]
+
+    tok_a = comp.chain_tokens(0)
+    tok_a2 = comp.chain_tokens(1)
+    assert int(comp.token_entity_id[tok_a[0]]) == int(comp.token_entity_id[tok_a2[0]])
+    assert int(comp.token_sym_id[tok_a[0]]) != int(comp.token_sym_id[tok_a2[0]])
+    assert comp.num_atoms == n_atoms
+    torch.testing.assert_close(torch.from_numpy(comp.atom_coords), result.coords, atol=1e-2, rtol=0)
+
+    # Verify the explicit cross-chain covalent bond A:LYS:NZ <-> L:LIG:C1 survived round-trip.
+    bond_pairs = {
+        (int(s), int(d))
+        for s, d in zip(comp.atom_bonds_src.tolist(), comp.atom_bonds_dst.tolist(), strict=True)
+    }
+    assert (nz_idx, l_c1_idx) in bond_pairs or (l_c1_idx, nz_idx) in bond_pairs

@@ -129,3 +129,43 @@ def test_invalid_inputs_raise() -> None:
     far = np.array([[0.0, 0, 0], [100.0, 0, 0], [0, 100.0, 0]])
     with pytest.raises(ValueError, match="no reference pairs"):
         lddt(far, far)
+
+
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_coordinates_raise_on_kept_rows_and_ignore_masked_rows(bad_val: float) -> None:
+    x = _random_walk(12, seed=7)
+    bad_pred = x.copy()
+    bad_pred[2, 1] = bad_val
+    bad_ref = x.copy()
+    bad_ref[3, 0] = bad_val
+    with pytest.raises(ValueError, match="finite"):
+        lddt(bad_pred, x)
+    with pytest.raises(ValueError, match="finite"):
+        lddt(x, bad_ref)
+    with pytest.raises(ValueError, match="finite"):
+        tm_score(bad_pred, x)
+    with pytest.raises(ValueError, match="finite"):
+        tm_score(x, bad_ref)
+
+    # Non-finite values on rows excluded by mask must not affect scoring.
+    mask = np.ones(12, dtype=bool)
+    mask[[2, 3]] = False
+    assert lddt(bad_pred, bad_ref, mask) == pytest.approx(lddt(x[mask], x[mask]))
+    assert tm_score(bad_pred, bad_ref, mask) == pytest.approx(tm_score(x[mask], x[mask]))
+
+
+def test_tm_score_penalizes_mirror_enantiomer_while_lddt_is_reflection_invariant(parsed) -> None:
+    # Synthetic chiral 3D walk reflected with det = -1 and composed with a proper rigid motion.
+    walk = _random_walk(60, seed=0)
+    mirror_walk = _rigid(walk * np.array([-1.0, 1.0, 1.0]), seed=2)
+    assert tm_score(mirror_walk, walk) < 0.6
+    assert lddt(mirror_walk, walk) == pytest.approx(1.0)
+
+    # Real chiral protein (1crn CAs): SO(3) Kabsch in TM-score rejects improper reflection.
+    sub, _ = _chain(parsed, "1crn")
+    ca = sub.token_center_atom
+    ref = sub.atom_coords[ca].astype(np.float64)
+    keep = sub.atom_resolved[ca]
+    mirror_ref = _rigid(ref * np.array([-1.0, 1.0, 1.0]), seed=3)
+    assert tm_score(mirror_ref, ref, keep) < 0.6
+    assert lddt(mirror_ref, ref, keep) == pytest.approx(1.0)

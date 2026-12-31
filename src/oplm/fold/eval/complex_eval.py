@@ -344,12 +344,25 @@ def bisy_rmsd(
         if not bool(lig_ok.any()):
             return math.nan
         perms = _resolve_sym_perms(sym_perms, int(lig_idx.numel()), device)
+        perm_t = torch.stack(perms, dim=0)  # (P, M)
+        lig_ok_atoms = lig_idx[lig_ok]
+        scored_pred_lig = lig_idx[perm_t[:, lig_ok].reshape(-1).unique()]
+        if not (
+            bool(torch.isfinite(pred_f[pocket]).all())
+            and bool(torch.isfinite(ref_f[pocket]).all())
+            and bool(torch.isfinite(pred_f[scored_pred_lig]).all())
+            and bool(torch.isfinite(ref_f[lig_ok_atoms]).all())
+        ):
+            raise ValueError("pred_coords and ref_coords must be finite on scored atoms")
+        pred_keep = pocket.clone()
+        pred_keep[scored_pred_lig] = True
+        safe_pred = torch.where(pred_keep[:, None], pred_f, 0.0)
+        safe_ref = torch.where(pocket[:, None], ref_f, 0.0)
         pred_aligned = weighted_rigid_align(
-            pred_f.unsqueeze(0), ref_f.unsqueeze(0), pocket.float().unsqueeze(0)
+            safe_pred.unsqueeze(0), safe_ref.unsqueeze(0), pocket.float().unsqueeze(0)
         )[0]
         pred_lig = pred_aligned[lig_idx]
-        ref_lig_ok = ref_f[lig_idx[lig_ok]]
-        perm_t = torch.stack(perms, dim=0)  # (P, M)
+        ref_lig_ok = ref_f[lig_ok_atoms]
         diff = pred_lig[perm_t[:, lig_ok]] - ref_lig_ok.unsqueeze(0)
         rmsds = torch.sqrt((diff * diff).sum(dim=-1).mean(dim=-1))
         return float(rmsds.min().item())
@@ -392,8 +405,18 @@ def lddt_pli(
         lig_ok_pos = res_b[lig_idx].nonzero(as_tuple=True)[0]
         if lig_ok_pos.numel() == 0:
             return math.nan
+        perms = _resolve_sym_perms(sym_perms, int(lig_idx.numel()), device)
+        lig_ok_atoms = lig_idx[lig_ok_pos]
+        scored_pred_lig = lig_idx[torch.cat([perm[lig_ok_pos] for perm in perms]).unique()]
+        if not (
+            bool(torch.isfinite(pred_f[poly_idx]).all())
+            and bool(torch.isfinite(ref_f[poly_idx]).all())
+            and bool(torch.isfinite(pred_f[scored_pred_lig]).all())
+            and bool(torch.isfinite(ref_f[lig_ok_atoms]).all())
+        ):
+            raise ValueError("pred_coords and ref_coords must be finite on scored atoms")
         mode = "donot_use_mm_for_euclid_dist"
-        d_ref = torch.cdist(ref_f[poly_idx], ref_f[lig_idx[lig_ok_pos]], compute_mode=mode)
+        d_ref = torch.cdist(ref_f[poly_idx], ref_f[lig_ok_atoms], compute_mode=mode)
         pi, lj = (d_ref < float(cutoff)).nonzero(as_tuple=True)
         if pi.numel() == 0:
             return math.nan
@@ -401,7 +424,6 @@ def lddt_pli(
         pred_poly_pairs = pred_f[poly_idx[pi]]
         pred_lig_all = pred_f[lig_idx]
         ref_lig_slots = lig_ok_pos[lj]
-        perms = _resolve_sym_perms(sym_perms, int(lig_idx.numel()), device)
         best = -1.0
         for perm in perms:
             d_pred = torch.linalg.vector_norm(
@@ -536,6 +558,7 @@ def _write_complex_mmcif(
             )
             res.seqid = gemmi.SeqId(res_i + 1, " ")
             res.het_flag = "H" if mol_t == MolType.LIGAND else "A"
+            res.subchain = complex.chains[chain_i].chain_id
             residues[key] = res
         atom = gemmi.Atom()
         atom.name = atom_names[i]

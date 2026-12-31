@@ -239,6 +239,33 @@ def test_augmentation_and_kabsch_alignment() -> None:
     torch.testing.assert_close(aligned[1, :8], gt[1, :8], atol=1e-4, rtol=0)  # pads carry no weight
 
 
+def test_weighted_rigid_align_rejects_improper_mirror_reflection() -> None:
+    """Kabsch enforces det(R) = +1 (SO(3)), so mirror enantiomers (det = -1) cannot collapse."""
+    g = torch.Generator().manual_seed(11)
+    gt = 5.0 * torch.randn(2, 12, 3, generator=g)
+    mask = torch.ones(2, 12)
+    mask[1, 9:] = 0.0
+    rot = random_rotations(2, device=gt.device, dtype=gt.dtype, generator=g)
+    shift = torch.tensor([[[4.0, -6.0, 2.5]], [[-3.0, 5.0, -1.5]]])
+
+    # Mirror across YZ plane (det = -1), then compose with a proper rotation and translation.
+    mirror = gt * torch.tensor([-1.0, 1.0, 1.0])
+    mirror_moved = torch.einsum("bmd,bds->bms", mirror, rot) + shift
+    aligned = weighted_rigid_align(mirror_moved, gt, mask)
+
+    # Proper SO(3) motion preserves internal pairwise distances of the reflected structure,
+    # while leaving strictly positive RMSD against the chiral ground truth.
+    for b, n_keep in ((0, 12), (1, 9)):
+        torch.testing.assert_close(
+            torch.cdist(aligned[b, :n_keep], aligned[b, :n_keep]),
+            torch.cdist(mirror_moved[b, :n_keep], mirror_moved[b, :n_keep]),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+        mse = float(((aligned[b, :n_keep] - gt[b, :n_keep]) ** 2).sum(-1).mean())
+        assert mse > 1.0
+
+
 def test_sample_is_deterministic_under_a_generator() -> None:
     cfg = tiny_fold_config()
     head, inp, f = _head_and_inputs(cfg, num_samples=2)

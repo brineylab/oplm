@@ -291,6 +291,10 @@ class OplmForFolding(OplmFoldPreTrainedModel):
     lm_encoder: PairStack | None
     s_init_proj: nn.Linear | None
     confidence_head: ConfidenceHead | None
+    _lm: nn.Module | None
+    _lm_auto_managed: bool
+    _lm_resolved_source: str | None
+    _lm_resolved_revision: str | None
 
     def __init__(self, config: FoldConfig) -> None:
         super().__init__(config)
@@ -316,13 +320,16 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         self.confidence_head = ConfidenceHead(config) if config.confidence_enabled else None
         self._freeze_trunk = False
         object.__setattr__(self, "_lm", None)  # bypass nn.Module registration (spec §6.6)
+        object.__setattr__(self, "_lm_auto_managed", False)
+        object.__setattr__(self, "_lm_resolved_source", None)
+        object.__setattr__(self, "_lm_resolved_revision", None)
         self.post_init()
 
     # --- frozen LM ownership -------------------------------------------------------------
 
     @property
     def lm(self) -> nn.Module | None:
-        """The attached frozen LM, or ``None``; its device and dtype are the caller's."""
+        """The attached frozen LM, or ``None``."""
         return self._lm
 
     def attach_lm(
@@ -330,9 +337,10 @@ class OplmForFolding(OplmFoldPreTrainedModel):
     ) -> None:
         """Attach a frozen LM after checking it against the config's shape contract.
 
-        The caller owns the LM's device and dtype: it is frozen and put in eval mode but never
-        moved or cast (``forward`` runs it where it lives). Only the auto-resolution in
-        :meth:`from_pretrained` and ``oplm fold predict`` cast it to bf16 on CUDA.
+        The caller owns an explicitly attached LM's device and dtype: it is frozen and put in eval
+        mode but never moved or cast across ``.to()`` / ``.cuda()`` / ``.cpu()`` calls on the head
+        (``forward`` runs it where it lives). In contrast, an LM auto-resolved by
+        :meth:`from_pretrained` tracks the head's device (``bf16`` on CUDA, ``fp32`` on CPU).
 
         Raises:
             ValueError: ``config.use_lm`` is ``False``, or ``lm.config.hidden_size`` / its
@@ -365,10 +373,53 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         for p in lm.parameters():
             p.requires_grad_(False)
         object.__setattr__(self, "_lm", lm)
+        object.__setattr__(self, "_lm_auto_managed", False)
+        object.__setattr__(self, "_lm_resolved_source", None)
+        object.__setattr__(self, "_lm_resolved_revision", None)
         if name_or_path is not None:
             self.config.lm_name_or_path = name_or_path
         if revision is not None:
             self.config.lm_revision = revision
+
+    def _sync_auto_lm(self, target_device: torch.device) -> None:
+        """Keep an auto-resolved frozen LM aligned with the head's device and target dtype."""
+        if not self._lm_auto_managed or self._lm is None or target_device.type == "meta":
+            return
+        lm_param = next(self._lm.parameters(), None)
+        if lm_param is None:
+            return
+        target_dtype = torch.bfloat16 if target_device.type == "cuda" else torch.float32
+        if lm_param.device == target_device and lm_param.dtype == target_dtype:
+            return
+        source = self._lm_resolved_source
+        if (
+            source is not None
+            and parse_esmc_name(source) is not None
+            and lm_param.device.type != target_device.type
+        ):
+            reloaded = load_frozen_lm(
+                source,
+                revision=self._lm_resolved_revision,
+                device=target_device,
+                dtype=target_dtype,
+            )
+            reloaded = reloaded.to(device=target_device, dtype=target_dtype)
+            reloaded.eval()
+            for p in reloaded.parameters():
+                p.requires_grad_(False)
+            object.__setattr__(self, "_lm", reloaded)
+            return
+        moved = self._lm.to(device=target_device, dtype=target_dtype)
+        moved.eval()
+        object.__setattr__(self, "_lm", moved)
+
+    def _apply(self, fn: Any, recurse: bool = True) -> OplmForFolding:
+        super()._apply(fn, recurse=recurse)
+        if self._lm_auto_managed and self._lm is not None:
+            head_param = next(self.parameters(), None)
+            if head_param is not None and head_param.device.type != "meta":
+                self._sync_auto_lm(head_param.device)
+        return self
 
     def set_freeze_trunk(self, enabled: bool = True) -> None:
         """Freeze every non-confidence submodule and keep it in eval mode across ``train()``."""
@@ -395,7 +446,13 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         clone = self.__class__.__new__(self.__class__)
         memo[id(self)] = clone
         for name, value in self.__dict__.items():
-            object.__setattr__(clone, name, value if name == "_lm" else copy.deepcopy(value, memo))
+            if name == "_lm":
+                copied = value
+            elif name == "_lm_auto_managed":
+                copied = False
+            else:
+                copied = copy.deepcopy(value, memo)
+            object.__setattr__(clone, name, copied)
         return clone
 
     @classmethod
@@ -406,21 +463,31 @@ class OplmForFolding(OplmFoldPreTrainedModel):
         lm: nn.Module | None = None,
         lm_name_or_path: str | Path | None = None,
         lm_revision: str | None = None,
+        device: torch.device | str | None = None,
         **kwargs: Any,
     ) -> Any:
         """Load the head, then attach ``lm`` or resolve the LM from the config (override wins).
 
-        No LM is attached when ``config.use_lm`` is ``False``, or when neither is given and
-        ``config.lm_name_or_path`` is unset; call :meth:`attach_lm` or pass ``lm_hidden_states``
-        to ``forward``. An auto-resolved LM goes to the head's device, in bf16 when that is CUDA;
-        an ``lm`` passed in keeps the caller's device and dtype.
+        Pass ``device`` (mutually exclusive with ``device_map``) to place the head and load any
+        auto-resolved frozen LM directly onto that device (in ``bf16`` on CUDA, selecting CUDA
+        kernels at load time for ``esmc:*``). No LM is attached when ``config.use_lm`` is
+        ``False``, or when neither is given and ``config.lm_name_or_path`` is unset; call
+        :meth:`attach_lm` or pass ``lm_hidden_states`` to ``forward``. An auto-resolved LM tracks
+        subsequent ``.to()`` / ``.cuda()`` / ``.cpu()`` device moves on the head (``bf16`` on CUDA,
+        ``fp32`` on CPU); an ``lm`` passed in keeps the caller's device and dtype.
         """
+        if device is not None and kwargs.get("device_map") is not None:
+            raise ValueError("cannot specify both device and device_map")
         result = super().from_pretrained(pretrained_model_name_or_path, *args, **kwargs)
         model = result[0] if isinstance(result, tuple) else result
         if not model.config.use_lm:
             if lm is not None or lm_name_or_path is not None:
                 raise ValueError("cannot attach a language model when config.use_lm is False")
+            if device is not None:
+                model.to(device)
             return result
+        if device is not None:
+            model.to(device)
         source = lm_name_or_path or model.config.lm_name_or_path
         if lm is not None:
             model.attach_lm(lm)
@@ -432,6 +499,9 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             model.attach_lm(
                 load_frozen_lm(source, revision=revision, device=model.device, dtype=dtype)
             )
+            object.__setattr__(model, "_lm_auto_managed", True)
+            object.__setattr__(model, "_lm_resolved_source", str(source))
+            object.__setattr__(model, "_lm_resolved_revision", revision)
         return result
 
     # --- forward -------------------------------------------------------------------------
