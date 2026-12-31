@@ -28,6 +28,7 @@ __all__ = [
     "GcController",
     "StragglerMonitor",
     "enable_worker_gc",
+    "raise_nofile_limit",
 ]
 
 logger = logging.getLogger(__name__)
@@ -66,14 +67,29 @@ def _read_rss_bytes() -> int:
         return rss if sys.platform == "darwin" else rss * 1024
 
 
+def raise_nofile_limit(target: int = 262_144) -> tuple[int, int]:
+    """Raise soft ``RLIMIT_NOFILE`` toward ``target`` (capped by the kernel hard limit)."""
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        return (0, 0)
+    desired = target if hard == resource.RLIM_INFINITY else min(hard, target)
+    if soft < desired:
+        with contextlib.suppress(OSError, ValueError):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+            soft = desired
+    return (soft, hard)
+
+
 def enable_worker_gc(worker_id: int) -> None:
-    """Ensure automatic Python cyclic GC is enabled inside DataLoader worker subprocesses.
+    """Ensure automatic Python cyclic GC is enabled and ``RLIMIT_NOFILE`` is lifted in workers.
 
     When the main training process disables automatic GC (`GcController`), forked workers
     spawned at `iter(dataloader)` (startup, epoch rollovers, or lazy eval loaders) would
     otherwise inherit `gc.isenabled() == False` with nothing calling `gc.collect()` in them.
     """
     del worker_id
+    raise_nofile_limit()
     gc.enable()
 
 

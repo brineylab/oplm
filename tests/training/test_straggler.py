@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import resource
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,7 @@ from oplm.training.straggler import (
     _pack_rank_value,
     _unpack_rank_value,
     enable_worker_gc,
+    raise_nofile_limit,
 )
 from oplm.training.trainer import Trainer
 from tests.fold.data.conftest import STRUCTURES_PARQUET
@@ -44,6 +46,13 @@ class _WorkerGcProbeDataset(IterableDataset[bool]):
 
     def __iter__(self) -> Iterator[bool]:
         yield gc.isenabled()
+
+
+class _WorkerNofileProbeDataset(IterableDataset[int]):
+    """Yields the worker process's soft ``RLIMIT_NOFILE``."""
+
+    def __iter__(self) -> Iterator[int]:
+        yield int(resource.getrlimit(resource.RLIMIT_NOFILE)[0])
 
 
 def test_gc_controller_noop_when_none() -> None:
@@ -462,3 +471,61 @@ def test_two_rank_straggler_reduce(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert r0["perf/gc_gen2_max_s"] > 0.0
     assert r0["perf/gc_gen2_collected"] >= 1.0
     assert r0["perf/rss_max_gb"] >= r0["perf/rss_min_gb"] > 0.0
+
+
+def test_raise_nofile_limit_behavior_and_worker_init(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[int, int]] = []
+
+    def _fake_setrlimit(_kind: int, limits: tuple[int, int]) -> None:
+        calls.append(limits)
+
+    # Raises soft to target when target <= hard.
+    monkeypatch.setattr(resource, "getrlimit", lambda _k: (1024, 1_048_576))
+    monkeypatch.setattr(resource, "setrlimit", _fake_setrlimit)
+    assert raise_nofile_limit(65_536) == (65_536, 1_048_576)
+    assert calls == [(65_536, 1_048_576)]
+
+    # Clamps to hard when target > hard.
+    calls.clear()
+    monkeypatch.setattr(resource, "getrlimit", lambda _k: (1024, 4096))
+    assert raise_nofile_limit(262_144) == (4096, 4096)
+    assert calls == [(4096, 4096)]
+
+    # Uses target directly when hard == RLIM_INFINITY.
+    calls.clear()
+    monkeypatch.setattr(resource, "getrlimit", lambda _k: (1024, resource.RLIM_INFINITY))
+    assert raise_nofile_limit(65_536) == (65_536, resource.RLIM_INFINITY)
+    assert calls == [(65_536, resource.RLIM_INFINITY)]
+
+    # Does not lower soft when soft >= target.
+    calls.clear()
+    monkeypatch.setattr(resource, "getrlimit", lambda _k: (131_072, 1_048_576))
+    assert raise_nofile_limit(65_536) == (131_072, 1_048_576)
+    assert calls == []
+
+    # Suppresses OSError gracefully without raising.
+    def _fail_setrlimit(_kind: int, _limits: tuple[int, int]) -> None:
+        raise OSError("not permitted")
+
+    monkeypatch.setattr(resource, "getrlimit", lambda _k: (1024, 65_536))
+    monkeypatch.setattr(resource, "setrlimit", _fail_setrlimit)
+    assert raise_nofile_limit(65_536) == (1024, 65_536)
+
+    # Real DataLoader worker lifts a lowered soft limit without altering parent.
+    monkeypatch.undo()
+    orig_soft, orig_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if orig_hard == resource.RLIM_INFINITY or orig_hard > 1024:
+        low_soft = min(orig_soft, 512)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (low_soft, orig_hard))
+        try:
+            loader = DataLoader(
+                _WorkerNofileProbeDataset(),
+                batch_size=None,
+                num_workers=1,
+                worker_init_fn=enable_worker_gc,
+            )
+            worker_soft = list(loader)
+            assert len(worker_soft) == 1
+            assert worker_soft[0] > low_soft
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (orig_soft, orig_hard))

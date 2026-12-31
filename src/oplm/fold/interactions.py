@@ -10,8 +10,8 @@ even on ``mode="none"`` batches.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, fields
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -102,6 +102,15 @@ class InteractionConstraints:
             contact_tok_b=self.contact_tok_b.pin_memory(),
             contact_mask=self.contact_mask.pin_memory(),
         )
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {
+            f.name: getattr(self, f.name).detach().cpu().contiguous().numpy() for f in fields(self)
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        for name, arr in state.items():
+            setattr(self, name, torch.from_numpy(arr))
 
 
 def empty_interaction_constraints(

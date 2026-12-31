@@ -63,6 +63,37 @@ class HomomerChainRef:
             copy_plddt=self.copy_plddt.pin_memory(),
         )
 
+    def __getstate__(
+        self,
+    ) -> tuple[int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        return (
+            self.entity_id,
+            self.orig_copy,
+            self.num_copies,
+            self.crop_atom_indices.detach().cpu().contiguous().numpy(),
+            self.copy_coords.detach().cpu().contiguous().numpy(),
+            self.copy_resolved.detach().cpu().contiguous().numpy(),
+            self.copy_plddt.detach().cpu().contiguous().numpy(),
+        )
+
+    def __setstate__(
+        self,
+        state: tuple[int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ) -> None:
+        (
+            self.entity_id,
+            self.orig_copy,
+            self.num_copies,
+            crop_idx,
+            coords,
+            resolved,
+            plddt,
+        ) = state
+        self.crop_atom_indices = torch.from_numpy(crop_idx)
+        self.copy_coords = torch.from_numpy(coords)
+        self.copy_resolved = torch.from_numpy(resolved)
+        self.copy_plddt = torch.from_numpy(plddt)
+
 
 @dataclass
 class HomomerReference:

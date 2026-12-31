@@ -57,6 +57,11 @@ def _np_to_tensor(arr: np.ndarray, np_dtype: type[Any]) -> Tensor:
     return torch.from_numpy(np.array(arr, dtype=np_dtype, copy=True))
 
 
+def _tensor_to_ipc(t: torch.Tensor) -> np.ndarray:
+    """Convert a tensor into a contiguous CPU NumPy array for zero-FD worker IPC pickling."""
+    return t.detach().cpu().contiguous().numpy()
+
+
 @dataclass(frozen=True)
 class ChainSpec:
     """One protein chain and how many identical copies of it the complex contains."""
@@ -128,6 +133,17 @@ class FoldFeatures:
             mapped["interactions"] = self.interactions.pin_memory()
         return FoldFeatures(**mapped)
 
+    def __getstate__(self) -> dict[str, Any]:
+        state: dict[str, Any] = {}
+        for f in fields(self):
+            value = getattr(self, f.name)
+            state[f.name] = _tensor_to_ipc(value) if isinstance(value, torch.Tensor) else value
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        for name, value in state.items():
+            setattr(self, name, torch.from_numpy(value) if isinstance(value, np.ndarray) else value)
+
 
 @dataclass
 class FoldTargets:
@@ -174,6 +190,39 @@ class FoldTargets:
             None if ref is None else ref.pin_memory() for ref in self.homomer_refs
         ]
         return FoldTargets(**mapped)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state: dict[str, Any] = {}
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if isinstance(value, torch.Tensor):
+                state[f.name] = _tensor_to_ipc(value)
+            elif f.name == "sym_groups":
+                state[f.name] = [
+                    None if entry is None else (_tensor_to_ipc(entry[0]), _tensor_to_ipc(entry[1]))
+                    for entry in value
+                ]
+            else:
+                state[f.name] = value
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        for name, value in state.items():
+            if isinstance(value, np.ndarray):
+                setattr(self, name, torch.from_numpy(value))
+            elif name == "sym_groups":
+                setattr(
+                    self,
+                    name,
+                    [
+                        None
+                        if entry is None
+                        else (torch.from_numpy(entry[0]), torch.from_numpy(entry[1]))
+                        for entry in value
+                    ],
+                )
+            else:
+                setattr(self, name, value)
 
 
 @dataclass
