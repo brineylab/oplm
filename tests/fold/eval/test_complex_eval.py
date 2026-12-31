@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import sys
+import tomllib
+from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
 
+import gemmi
 import numpy as np
 import pyarrow.parquet as pq
 import pytest
@@ -20,13 +23,23 @@ from oplm.fold.data.complex import (
     protein_complex_from_sequences,
     rows_to_table,
 )
-from oplm.fold.data.vocab import UNK_RES_TYPE, MolType, encode_atom_name
+from oplm.fold.data.vocab import (
+    DNA_RES_TYPES,
+    PROTEIN_RES_TYPES,
+    RNA_RES_TYPES,
+    UNK_DNA_RES_TYPE,
+    UNK_RES_TYPE,
+    UNK_RNA_RES_TYPE,
+    MolType,
+    encode_atom_name,
+)
 from oplm.fold.diffusion import random_rotations
 from oplm.fold.eval.complex_eval import (
     COMPLEX_METRICS,
     ComplexEvalSettings,
     ComplexEvalTarget,
     ComplexScore,
+    _write_complex_mmcif,
     bisy_rmsd,
     lddt_pli,
     load_complex_targets,
@@ -38,9 +51,6 @@ from oplm.fold.eval.complex_eval import (
 )
 from oplm.fold.modeling_fold import OplmForFolding
 from tests.fold.helpers import tiny_fold_config, tiny_folder, tiny_lm
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def _make_protein_ligand_complex(
@@ -301,38 +311,129 @@ def test_load_complex_targets_rejects_bad_schema_and_bounds(tmp_path: Path) -> N
 
 
 def test_score_dockq_polymer_handles_missing_and_mocked_dockq(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     pred_cif = tmp_path / "pred.cif"
     ref_cif = tmp_path / "ref.cif"
     pred_cif.write_text("# dummy\n")
     ref_cif.write_text("# dummy\n")
 
+    def _chains(*ids: str) -> list[SimpleNamespace]:
+        return [SimpleNamespace(id=cid) for cid in ids]
+
     # Blocked DockQ import returns None cleanly.
     monkeypatch.setitem(sys.modules, "DockQ", None)
     monkeypatch.setitem(sys.modules, "DockQ.DockQ", None)
     assert score_dockq_polymer(pred_cif, ref_cif) is None
 
-    # Mocked DockQ returns mean DockQ across native interfaces.
+    # Non-A/B chains (e.g., antibody-antigen H, L, C and dimer A, C) pass the real chain_map.
+    seen_calls: list[tuple[dict[str, str], bool]] = []
+
+    def _fake_run(
+        m: object,
+        n: object,
+        *,
+        chain_map: dict[str, str] | None = None,
+        no_align: bool = False,
+    ) -> tuple[dict[str, dict[str, float]], float]:
+        assert chain_map is not None
+        seen_calls.append((dict(chain_map), no_align))
+        return {"HL": {"DockQ": 0.6}, "HC": {"DockQ": 0.8}}, 1.4
+
     fake_dockq_mod = SimpleNamespace(
-        load_PDB=lambda p: p,
-        run_on_all_native_interfaces=lambda m, n: (
-            {"AB": {"DockQ": 0.6}, "AC": {"DockQ": 0.8}},
-            1.4,
-        ),
+        load_PDB=lambda p: _chains("H", "L", "C"),
+        run_on_all_native_interfaces=_fake_run,
     )
     fake_pkg = SimpleNamespace(DockQ=fake_dockq_mod)
     monkeypatch.setitem(sys.modules, "DockQ", fake_pkg)
     monkeypatch.setitem(sys.modules, "DockQ.DockQ", fake_dockq_mod)
+    assert score_dockq_polymer(pred_cif, ref_cif, no_align=True) == pytest.approx(0.7)
+    assert seen_calls == [({"H": "H", "L": "L", "C": "C"}, True)]
+
+    # Missing file raises FileNotFoundError instead of silently returning None.
+    with pytest.raises(FileNotFoundError):
+        score_dockq_polymer(tmp_path / "missing.cif", ref_cif)
+
+    # A/C dimer passes {"A": "A", "C": "C"} rather than DockQ's default {"A": "A", "B": "B"}.
+    seen_calls.clear()
+    ac_mod = SimpleNamespace(
+        load_PDB=lambda p: _chains("A", "C"),
+        run_on_all_native_interfaces=_fake_run,
+    )
+    monkeypatch.setitem(sys.modules, "DockQ.DockQ", ac_mod)
     assert score_dockq_polymer(pred_cif, ref_cif) == pytest.approx(0.7)
+    assert seen_calls == [({"A": "A", "C": "C"}, False)]
+
+    # Fewer than two common chains (e.g., B/C completely unresolved in ref.cif) skips DockQ.
+    called = False
+
+    def _forbid_run(*args: object, **kwargs: object) -> tuple[dict[str, object], float]:
+        nonlocal called
+        called = True
+        return {}, 0.0
+
+    unresolved_mod = SimpleNamespace(
+        load_PDB=lambda p: _chains("A", "B", "C") if p == str(pred_cif) else _chains("A"),
+        run_on_all_native_interfaces=_forbid_run,
+    )
+    monkeypatch.setitem(sys.modules, "DockQ.DockQ", unresolved_mod)
+    assert score_dockq_polymer(pred_cif, ref_cif) is None
+    assert not called
 
     # Empty native interfaces returns None.
     empty_mod = SimpleNamespace(
-        load_PDB=lambda p: p,
-        run_on_all_native_interfaces=lambda m, n: ({}, 0.0),
+        load_PDB=lambda p: _chains("H", "L"),
+        run_on_all_native_interfaces=lambda m, n, **kwargs: ({}, 0.0),
     )
     monkeypatch.setitem(sys.modules, "DockQ.DockQ", empty_mod)
     assert score_dockq_polymer(pred_cif, ref_cif) is None
+
+    # Multi-character chain-ID concatenation collision ("A"+"BC" == "AB"+"C" == "ABC") scores
+    # pairs individually so neither interface overwrites the other.
+    pair_scores = {
+        ("A", "BC"): 0.4,
+        ("AB", "C"): 0.8,
+        ("A", "C"): 0.6,
+    }
+    collision_calls: list[dict[str, str]] = []
+
+    def _collision_run(
+        m: object,
+        n: object,
+        *,
+        chain_map: dict[str, str],
+        **kwargs: object,
+    ) -> tuple[dict[str, dict[str, float]], float]:
+        collision_calls.append(dict(chain_map))
+        pair = tuple(chain_map.keys())
+        if pair in pair_scores:
+            val = pair_scores[pair]
+            return {"".join(pair): {"DockQ": val}}, val
+        return {}, 0.0
+
+    collision_mod = SimpleNamespace(
+        load_PDB=lambda p: _chains("A", "BC", "AB", "C"),
+        run_on_all_native_interfaces=_collision_run,
+    )
+    monkeypatch.setitem(sys.modules, "DockQ.DockQ", collision_mod)
+    assert score_dockq_polymer(pred_cif, ref_cif) == pytest.approx(0.6)
+    assert len(collision_calls) == 6
+    assert all(len(cm) == 2 for cm in collision_calls)
+
+    # Runtime errors inside DockQ degrade cleanly to None with a warning.
+    def _boom_run(*args: object, **kwargs: object) -> tuple[dict[str, object], float]:
+        raise ValueError("SVDSuperimposer received empty interface")
+
+    boom_mod = SimpleNamespace(
+        load_PDB=lambda p: _chains("H", "L"),
+        run_on_all_native_interfaces=_boom_run,
+    )
+    monkeypatch.setitem(sys.modules, "DockQ.DockQ", boom_mod)
+    with caplog.at_level(logging.WARNING, logger="oplm.fold.eval.complex_eval"):
+        assert score_dockq_polymer(pred_cif, ref_cif) is None
+    assert any("DockQ scoring failed" in rec.message for rec in caplog.records)
 
 
 def test_score_complex_target_monomer_returns_nan_ligand_metrics(
@@ -916,3 +1017,354 @@ def test_bisy_rmsd_and_lddt_pli_reject_non_finite_scored_coords(bad_val: float) 
         0.0, abs=1e-5
     )
     assert lddt_pli(bad_unres, bad_unres, res_drop, pocket_mask, lig_atoms) == pytest.approx(1.0)
+
+
+def test_write_complex_mmcif_normalizes_unknown_nucleotides_and_entities(tmp_path: Path) -> None:
+    # Chains: H (protein: ALA + UNK), R1 (RNA: A + UNK_RNA), A_2 (DNA: DA + UNK_DNA),
+    # and U1 (protein: ALA with all atoms unresolved).
+    token_res_type = np.asarray(
+        [
+            PROTEIN_RES_TYPES["ALA"],
+            UNK_RES_TYPE,
+            RNA_RES_TYPES["A"],
+            UNK_RNA_RES_TYPE,
+            DNA_RES_TYPES["DA"],
+            UNK_DNA_RES_TYPE,
+            PROTEIN_RES_TYPES["ALA"],
+        ],
+        dtype=np.int8,
+    )
+    token_mol_type = np.asarray(
+        [
+            int(MolType.PROTEIN),
+            int(MolType.PROTEIN),
+            int(MolType.RNA),
+            int(MolType.RNA),
+            int(MolType.DNA),
+            int(MolType.DNA),
+            int(MolType.PROTEIN),
+        ],
+        dtype=np.int8,
+    )
+    token_asym_id = np.asarray([0, 0, 1, 1, 2, 2, 3], dtype=np.int32)
+    token_entity_id = np.asarray([0, 0, 1, 1, 2, 2, 3], dtype=np.int32)
+    token_sym_id = np.zeros(7, dtype=np.int32)
+    token_residue_index = np.asarray([0, 1, 0, 1, 0, 1, 0], dtype=np.int32)
+    idx = np.arange(7, dtype=np.int32)
+    coords = np.stack(
+        [np.array([float(i) * 4.0, 0.0, 0.0], dtype=np.float32) for i in range(7)], axis=0
+    )
+    resolved = np.asarray([True, True, True, True, True, True, False], dtype=np.bool_)
+    atom_names = ("CA", "CA", "C1'", "C1'", "C1'", "C1'", "CA")
+    comp = MolecularComplex(
+        id="mixed_unk",
+        is_distillation=False,
+        token_res_type=token_res_type,
+        token_mol_type=token_mol_type,
+        token_asym_id=token_asym_id,
+        token_entity_id=token_entity_id,
+        token_sym_id=token_sym_id,
+        token_residue_index=token_residue_index,
+        token_center_atom=idx,
+        token_rep_atom=idx,
+        token_atom_start=idx,
+        token_atom_count=np.ones(7, dtype=np.int32),
+        token_frame_atoms=np.zeros((7, 3), dtype=np.int32),
+        token_frame_valid=np.zeros(7, dtype=np.bool_),
+        token_lm_pos=np.full(7, -1, dtype=np.int32),
+        atom_coords=coords,
+        atom_resolved=resolved,
+        atom_plddt=np.ones(7, dtype=np.float32),
+        atom_element=np.full(7, 6, dtype=np.uint8),
+        atom_charge=np.zeros(7, dtype=np.int8),
+        atom_name_chars=np.asarray([encode_atom_name(n) for n in atom_names], dtype=np.uint8),
+        atom_ref_pos=np.zeros((7, 3), dtype=np.float32),
+        atom_ref_space_uid=idx,
+        token_bonds_src=np.zeros(0, dtype=np.int32),
+        token_bonds_dst=np.zeros(0, dtype=np.int32),
+        atom_bonds_src=np.zeros(0, dtype=np.int32),
+        atom_bonds_dst=np.zeros(0, dtype=np.int32),
+        chains=[
+            ChainInfo("H", int(MolType.PROTEIN), "AX"),
+            ChainInfo("R1", int(MolType.RNA), ""),
+            ChainInfo("A_2", int(MolType.DNA), ""),
+            ChainInfo("U1", int(MolType.PROTEIN), "A"),
+        ],
+    )
+
+    pred_cif = _write_complex_mmcif(
+        comp,
+        torch.from_numpy(coords),
+        tmp_path / "pred.cif",
+        name="mixed_pred",
+        polymer_only=True,
+    )
+    ref_cif = _write_complex_mmcif(
+        comp,
+        torch.from_numpy(coords),
+        tmp_path / "ref.cif",
+        name="mixed_ref",
+        resolved=resolved,
+        polymer_only=True,
+    )
+
+    pred_st = gemmi.read_structure(str(pred_cif))
+    ref_st = gemmi.read_structure(str(ref_cif))
+    assert [ch.name for ch in pred_st[0]] == ["H", "R1", "A_2", "U1"]
+    assert [ch.name for ch in ref_st[0]] == ["H", "R1", "A_2"]
+    assert [res.name for res in ref_st[0]["H"]] == ["ALA", "UNK"]
+    assert [res.name for res in ref_st[0]["R1"]] == ["A", "N"]
+    assert [res.name for res in ref_st[0]["A_2"]] == ["DA", "DN"]
+    assert all(len(res.name) <= 3 for ch in pred_st[0] for res in ch)
+
+    poly_types = {ent.subchains[0]: ent.polymer_type for ent in ref_st.entities if ent.subchains}
+    assert poly_types["H"] == gemmi.PolymerType.PeptideL
+    assert poly_types["R1"] == gemmi.PolymerType.Rna
+    assert poly_types["A_2"] == gemmi.PolymerType.Dna
+    assert all(ent.full_sequence for ent in ref_st.entities)
+
+
+def test_score_complex_target_dockq_non_ab_chains_homomer_alignment_and_graceful_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    conformers = ReferenceConformers.load()
+
+    def _prot_chain_coords(seq: str, y_offset: float) -> np.ndarray:
+        return np.concatenate(
+            [
+                conformers[{"A": "ALA", "C": "CYS", "D": "ASP", "E": "GLU"}[letter]]
+                .positions.numpy()
+                .astype(np.float32)
+                + np.array([res_idx * 4.5, y_offset, 0.0], dtype=np.float32)
+                for res_idx, letter in enumerate(seq)
+            ],
+            axis=0,
+        )
+
+    class _StaticModel(torch.nn.Module):
+        def __init__(self, coords_out: torch.Tensor, *, with_conf: bool = True) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(
+                atom_pad_multiple=32, inference_num_loops=1, inference_num_steps=2
+            )
+            self._coords_out = coords_out
+            self._with_conf = with_conf
+            self.device = torch.device("cpu")
+
+        def forward(self, f: object, **kwargs: object) -> object:
+            from oplm.fold.confidence import ConfidenceOutput
+            from oplm.fold.modeling_fold import FoldOutput
+
+            A = f.num_atoms  # type: ignore[attr-defined]
+            L = f.num_tokens  # type: ignore[attr-defined]
+            S = self._coords_out.shape[0]
+            n_real = self._coords_out.shape[1]
+            padded = torch.zeros((S, A, 3), dtype=torch.float32)
+            padded[:, :n_real, :] = self._coords_out
+            conf = None
+            if self._with_conf:
+                conf = ConfidenceOutput(
+                    plddt_logits=torch.zeros((S, A, 10)),
+                    plddt_per_atom=torch.full((S, A), 0.9),
+                    plddt=torch.full((S, L), 0.9),
+                    pae_logits=None,
+                    pae=torch.zeros((S, L, L)),
+                    pde_logits=None,
+                    pde=torch.zeros((S, L, L)),
+                    resolved_logits=torch.zeros((S, A, 2)),
+                    ptm=torch.full((S,), 0.8),
+                    iptm=torch.full((S,), 0.75),
+                    pair_chains_iptm=torch.zeros((S, 2, 2)),
+                    complex_plddt=torch.full((S,), 0.9),
+                    complex_iplddt=torch.full((S,), 0.85),
+                    has_clash=torch.zeros(S, dtype=torch.bool),
+                )
+            return FoldOutput(
+                distogram_logits=None,
+                coords=padded,
+                confidence=conf,
+                s_inputs=torch.zeros((1, L, 1)),
+                pair=None,
+            )
+
+    def _load_gemmi_chains(path: str) -> list[SimpleNamespace]:
+        st = gemmi.read_structure(path)
+        chains_out: list[SimpleNamespace] = []
+        for ch in st[0]:
+            pos = np.asarray(
+                [[a.pos.x, a.pos.y, a.pos.z] for r in ch for a in r],
+                dtype=np.float32,
+            )
+            chains_out.append(SimpleNamespace(id=ch.name, coords=pos))
+        return chains_out
+
+    # Part A: 3-chain H, L, C antibody-antigen-like complex scores all polymer chains with
+    # no_align=True and chain_map={"H": "H", "L": "L", "C": "C"}.
+    hlc_coords = np.concatenate(
+        [
+            _prot_chain_coords("ACD", 0.0),
+            _prot_chain_coords("ACE", 12.0),
+            _prot_chain_coords("ADE", 24.0),
+        ],
+        axis=0,
+    )
+    hlc = protein_complex_from_sequences(
+        "ab_ag_hlc",
+        ["H", "L", "C"],
+        ["ACD", "ACE", "ADE"],
+        hlc_coords,
+        np.ones(hlc_coords.shape[0], dtype=np.bool_),
+        conformers=conformers,
+    )
+    recorded_hlc: list[tuple[dict[str, str], bool]] = []
+
+    def _hlc_run(
+        m: object,
+        n: object,
+        *,
+        chain_map: dict[str, str],
+        no_align: bool = False,
+    ) -> tuple[dict[str, dict[str, float]], float]:
+        recorded_hlc.append((dict(chain_map), no_align))
+        return {"HL": {"DockQ": 0.6}, "HC": {"DockQ": 0.8}}, 1.4
+
+    fake_mod = SimpleNamespace(
+        load_PDB=_load_gemmi_chains,
+        run_on_all_native_interfaces=_hlc_run,
+    )
+    monkeypatch.setitem(sys.modules, "DockQ", SimpleNamespace(DockQ=fake_mod))
+    monkeypatch.setitem(sys.modules, "DockQ.DockQ", fake_mod)
+
+    hlc_row = score_complex_target(
+        _StaticModel(torch.from_numpy(hlc_coords).unsqueeze(0)).eval(),  # type: ignore[arg-type]
+        ComplexEvalTarget("valid_ab_ag", hlc.id, hlc),
+        ComplexEvalSettings(num_samples=1, seed=0, compute_dockq=True),
+    )
+    assert hlc_row.status == "ok", hlc_row.error
+    assert recorded_hlc == [({"H": "H", "L": "L", "C": "C"}, True)]
+    assert hlc_row.dockq == pytest.approx(0.7)
+    assert hlc_row.dockq_success == 1.0
+    assert hlc_row.dockq_clash_free_success == 1.0
+    assert hlc_row.oracle_dockq == pytest.approx(0.7)
+
+    # Part B: C2-swapped homodimer writes homomer-aligned ref_0.cif matching pred_0.cif per chain.
+    chain_a = _prot_chain_coords("ACDE", 0.0)
+    c2 = np.diag([-1.0, -1.0, 1.0]).astype(np.float32)
+    pivot = np.array([6.75, 10.0, 0.0], dtype=np.float32)
+    chain_b = (chain_a - pivot) @ c2.T + pivot
+    hom_coords = np.concatenate([chain_a, chain_b], axis=0)
+    hom = protein_complex_from_sequences(
+        "homodimer",
+        ["A", "B"],
+        ["ACDE", "ACDE"],
+        hom_coords,
+        np.ones(hom_coords.shape[0], dtype=np.bool_),
+        conformers=conformers,
+    )
+    swapped_pred = np.concatenate([chain_b, chain_a], axis=0)
+    hom_max_diffs: list[float] = []
+
+    def _hom_run(
+        m: list[SimpleNamespace],
+        n: list[SimpleNamespace],
+        *,
+        chain_map: dict[str, str],
+        no_align: bool = False,
+    ) -> tuple[dict[str, dict[str, float]], float]:
+        assert chain_map == {"A": "A", "B": "B"}
+        assert no_align is True
+        m_by_id = {c.id: c.coords for c in m}
+        n_by_id = {c.id: c.coords for c in n}
+        for cid in ("A", "B"):
+            hom_max_diffs.append(float(np.abs(m_by_id[cid] - n_by_id[cid]).max()))
+        return {"AB": {"DockQ": 1.0}}, 1.0
+
+    hom_mod = SimpleNamespace(
+        load_PDB=_load_gemmi_chains,
+        run_on_all_native_interfaces=_hom_run,
+    )
+    monkeypatch.setitem(sys.modules, "DockQ.DockQ", hom_mod)
+    hom_row = score_complex_target(
+        _StaticModel(torch.from_numpy(swapped_pred).unsqueeze(0)).eval(),  # type: ignore[arg-type]
+        ComplexEvalTarget("valid_prot_prot", hom.id, hom),
+        ComplexEvalSettings(num_samples=1, seed=0, compute_dockq=True),
+    )
+    assert hom_row.status == "ok", hom_row.error
+    assert hom_row.dockq == pytest.approx(1.0)
+    assert hom_max_diffs and max(hom_max_diffs) < 1e-3
+
+    # Part C: DockQ errors degrade dockq* to nan while preserving status="ok" and all other metrics.
+    cplx = _make_protein_ligand_complex(
+        "dockq_fallback",
+        protein_seq="ACDE",
+        second_protein_seq="ACDG",
+        ligand_offset=(4.0, 5.0, 0.0),
+    )
+    ref_t = torch.from_numpy(cplx.atom_coords).float()
+    two_samples = torch.stack([ref_t, ref_t])
+
+    # C1: exception inside DockQ.run_on_all_native_interfaces (caught in score_dockq_polymer).
+    def _failing_dockq(*args: object, **kwargs: object) -> tuple[dict[str, object], float]:
+        raise RuntimeError("SVDSuperimposer failed")
+
+    failing_mod = SimpleNamespace(
+        load_PDB=_load_gemmi_chains,
+        run_on_all_native_interfaces=_failing_dockq,
+    )
+    monkeypatch.setitem(sys.modules, "DockQ.DockQ", failing_mod)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="oplm.fold.eval.complex_eval"):
+        row_c1 = score_complex_target(
+            _StaticModel(two_samples).eval(),  # type: ignore[arg-type]
+            ComplexEvalTarget("valid_prot_ligand", cplx.id, cplx),
+            ComplexEvalSettings(num_samples=2, seed=0, compute_dockq=True),
+        )
+    assert row_c1.status == "ok"
+    assert row_c1.error == ""
+    assert math.isnan(row_c1.dockq)
+    assert math.isnan(row_c1.dockq_success)
+    assert math.isnan(row_c1.dockq_clash_free_success)
+    assert math.isnan(row_c1.oracle_dockq)
+    assert math.isnan(row_c1.oracle_dockq_success)
+    assert math.isnan(row_c1.oracle_dockq_clash_free_success)
+    assert row_c1.ptm == pytest.approx(0.8)
+    assert row_c1.iptm == pytest.approx(0.75)
+    assert row_c1.plddt == pytest.approx(0.9)
+    assert row_c1.complex_iplddt == pytest.approx(0.85)
+    assert row_c1.has_clash == 0.0
+    assert row_c1.bisy_rmsd == pytest.approx(0.0, abs=1e-4)
+    assert row_c1.lddt_pli == pytest.approx(1.0, abs=1e-5)
+    assert row_c1.ligand_success == 1.0
+    assert any("DockQ scoring failed" in rec.message for rec in caplog.records)
+
+    # C2: exception bubbling out of score_dockq_polymer (caught in score_complex_target, warned
+    # once across num_samples=2).
+    def _raise_keyerror(*args: object, **kwargs: object) -> float | None:
+        raise KeyError("B")
+
+    monkeypatch.setattr("oplm.fold.eval.complex_eval.score_dockq_polymer", _raise_keyerror)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="oplm.fold.eval.complex_eval"):
+        row_c2 = score_complex_target(
+            _StaticModel(two_samples).eval(),  # type: ignore[arg-type]
+            ComplexEvalTarget("valid_prot_ligand", cplx.id, cplx),
+            ComplexEvalSettings(num_samples=2, seed=0, compute_dockq=True),
+        )
+    assert row_c2.status == "ok"
+    assert row_c2.error == ""
+    assert math.isnan(row_c2.dockq)
+    assert math.isnan(row_c2.oracle_dockq)
+    assert row_c2.bisy_rmsd == pytest.approx(0.0, abs=1e-4)
+    assert row_c2.lddt_pli == pytest.approx(1.0, abs=1e-5)
+    assert row_c2.ligand_success == 1.0
+    warn_msgs = [rec.message for rec in caplog.records if "degrading dockq to nan" in rec.message]
+    assert len(warn_msgs) == 1
+
+
+def test_fold_eval_extra_caps_pyarrow_for_dockq_numpy1() -> None:
+    pyproject_path = Path(__file__).resolve().parents[3] / "pyproject.toml"
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    fold_eval = data["project"]["optional-dependencies"]["fold-eval"]
+    assert "DockQ" in fold_eval
+    assert "pyarrow>=14.0,<20" in fold_eval

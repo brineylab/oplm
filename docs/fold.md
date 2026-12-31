@@ -584,9 +584,12 @@ atoms from the Kabsch anchor before restoring their resolved mask):
 - **Joint ligand success (`ligand_success`, `oracle_ligand_success`)**: fraction of valid ligands
   meeting `bisy_rmsd < 2.0 and lddt_pli > 0.8 and not has_clash`.
 - **Optional `DockQ` (`oplm[fold-eval]`)**: lazy-imported only when installed and the complex has
-  at least two polymer chains; reports `dockq`, `dockq_success` (`>= 0.23`), and
-  `dockq_clash_free_success` (`>= 0.23 and not has_clash`) plus `oracle_*` variants (otherwise
-  `nan`).
+  at least two polymer chains; evaluates all resolved native polymer–polymer interfaces (using
+  homomer-aligned reference chains when repeated entities are present) and reports `dockq`,
+  `dockq_success` (`>= 0.23`), and `dockq_clash_free_success` (`>= 0.23 and not has_clash`) plus
+  `oracle_*` variants. If fewer than two polymer chains have resolved interfaces or `DockQ` fails
+  on a degenerate target, `dockq*` metrics degrade to `nan` with a warning while confidence, clash,
+  and ligand metrics are preserved.
 - **Confidence / clash**: `ptm`, `iptm`, `plddt`, `complex_iplddt`, `clash_rate`, `targets`, and
   `failed`.
 

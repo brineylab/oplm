@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import csv
 import importlib.util
+import itertools
+import logging
 import math
 import sys
 import tempfile
 import time
+import warnings
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,7 +28,13 @@ from oplm.data.sequence.dataset import ShardedProteinDataset
 from oplm.fold.clash import compute_has_clash, element_symbol
 from oplm.fold.data.complex import _REQUIRED_ROW_KEYS, MolecularComplex, table_row_to_complex
 from oplm.fold.data.featurize import featurize_complex
-from oplm.fold.data.vocab import RES_TYPE_TO_CODE, MolType
+from oplm.fold.data.vocab import (
+    RES_TYPE_TO_CODE,
+    UNK_DNA_RES_TYPE,
+    UNK_RES_TYPE,
+    UNK_RNA_RES_TYPE,
+    MolType,
+)
 from oplm.fold.diffusion import weighted_rigid_align
 from oplm.fold.eval.targets import TargetCoverage
 from oplm.fold.losses import _parse_csr_sym_groups
@@ -54,6 +63,8 @@ __all__ = [
     "summarize_complex_scores",
     "write_complex_scores",
 ]
+
+logger = logging.getLogger(__name__)
 
 COMPLEX_METRICS = (
     "ptm",
@@ -497,10 +508,60 @@ def _has_dockq() -> bool:
         return False
 
 
-def score_dockq_polymer(pred_cif: Path, ref_cif: Path) -> float | None:
+def _mmcif_residue_code(mol_t: int, res_type: int) -> str:
+    if mol_t == MolType.LIGAND:
+        return "LIG"
+    if res_type == UNK_RNA_RES_TYPE or (mol_t == MolType.RNA and res_type == UNK_RES_TYPE):
+        return "N"
+    if res_type == UNK_DNA_RES_TYPE or (mol_t == MolType.DNA and res_type == UNK_RES_TYPE):
+        return "DN"
+    code = RES_TYPE_TO_CODE.get(res_type, "UNK")
+    if code == "UNK_RNA":
+        return "N"
+    if code == "UNK_DNA":
+        return "DN"
+    return code
+
+
+def _load_dockq_structure(cif_path: Path, load_pdb_fn: Any) -> Any:
+    if cif_path.suffix.lower() in {".cif", ".mmcif"} and getattr(
+        load_pdb_fn, "__module__", ""
+    ).startswith("DockQ"):
+        try:
+            from DockQ.parsers import (  # ty: ignore[unresolved-import]  # optional fold-eval extra
+                MMCIFParser,
+            )
+        except ImportError:
+            pass
+        else:
+            with cif_path.open("rt", encoding="utf-8") as fh:
+                structure = MMCIFParser(QUIET=True).get_structure(
+                    "-",
+                    fh,
+                    chains=[],
+                    parse_hetatms=False,
+                    auth_chains=True,
+                    model_number=0,
+                )
+            structure.id = str(cif_path)
+            return structure
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ResourceWarning)
+        return load_pdb_fn(str(cif_path))
+
+
+def score_dockq_polymer(
+    pred_cif: Path,
+    ref_cif: Path,
+    *,
+    chain_map: dict[str, str] | None = None,
+    no_align: bool = False,
+) -> float | None:
     """Compute mean polymer interface DockQ via lazy-imported ``DockQ.DockQ``.
 
-    Returns ``None`` if ``DockQ`` is not installed or no native polymer interface exists.
+    Returns ``None`` if ``DockQ`` is not installed, fewer than two polymer chains are shared
+    between ``pred_cif`` and ``ref_cif``, no native polymer interface exists, or ``DockQ`` fails
+    on a degenerate structure.
     """
     try:
         from DockQ.DockQ import (  # ty: ignore[unresolved-import]  # optional fold-eval extra
@@ -509,12 +570,58 @@ def score_dockq_polymer(pred_cif: Path, ref_cif: Path) -> float | None:
         )
     except ImportError:
         return None
-    model = load_PDB(str(pred_cif))
-    native = load_PDB(str(ref_cif))
-    results, total_dockq = run_on_all_native_interfaces(model, native)
-    if not results:
+
+    pred_path = Path(pred_cif)
+    ref_path = Path(ref_cif)
+    if not pred_path.is_file():
+        raise FileNotFoundError(pred_path)
+    if not ref_path.is_file():
+        raise FileNotFoundError(ref_path)
+
+    try:
+        model = _load_dockq_structure(pred_path, load_PDB)
+        native = _load_dockq_structure(ref_path, load_PDB)
+        native_chains = [c.id for c in native]
+        model_chain_set = {c.id for c in model}
+        if chain_map is None:
+            resolved_chain_map = {cid: cid for cid in native_chains if cid in model_chain_set}
+        else:
+            native_set = set(native_chains)
+            resolved_chain_map = {
+                nc: mc for nc, mc in chain_map.items() if nc in native_set and mc in model_chain_set
+            }
+        if len(resolved_chain_map) < 2:
+            return None
+
+        pairs = list(itertools.combinations(resolved_chain_map.keys(), 2))
+        extra_kwargs: dict[str, Any] = {"no_align": True} if no_align else {}
+        if len({"".join(p) for p in pairs}) == len(pairs):
+            results, total_dockq = run_on_all_native_interfaces(
+                model, native, chain_map=resolved_chain_map, **extra_kwargs
+            )
+            if not results:
+                return None
+            return float(total_dockq) / len(results)
+
+        scores: list[float] = []
+        for c1, c2 in pairs:
+            pair_map = {c1: resolved_chain_map[c1], c2: resolved_chain_map[c2]}
+            pair_res, _ = run_on_all_native_interfaces(
+                model, native, chain_map=pair_map, **extra_kwargs
+            )
+            scores.extend(float(v["DockQ"]) for v in pair_res.values())
+        if not scores:
+            return None
+        return float(sum(scores)) / len(scores)
+    except Exception as exc:
+        logger.warning(
+            "DockQ scoring failed for (%s, %s): %s: %s",
+            pred_path,
+            ref_path,
+            type(exc).__name__,
+            exc,
+        )
         return None
-    return float(total_dockq) / len(results)
 
 
 def _write_complex_mmcif(
@@ -538,6 +645,8 @@ def _write_complex_mmcif(
     )
     coords_cpu = coords.detach().cpu().float()
     chains = {ch.chain_id: gemmi.Chain(ch.chain_id) for ch in complex.chains}
+    chain_mol_by_id = {ch.chain_id: int(ch.mol_type) for ch in complex.chains}
+    chain_res_names: dict[str, list[str]] = {ch.chain_id: [] for ch in complex.chains}
     residues: dict[tuple[int, int], gemmi.Residue] = {}
     for i in range(complex.num_atoms):
         if resolved is not None and not bool(resolved[i]):
@@ -550,16 +659,17 @@ def _write_complex_mmcif(
         res_i = int(complex.token_residue_index[tok_i])
         key = (chain_i, res_i)
         if key not in residues:
+            chain_id = complex.chains[chain_i].chain_id
             res = gemmi.Residue()
-            res.name = (
-                "LIG"
-                if mol_t == MolType.LIGAND
-                else RES_TYPE_TO_CODE.get(int(complex.token_res_type[tok_i]), "UNK")
-            )
+            res.name = _mmcif_residue_code(mol_t, int(complex.token_res_type[tok_i]))
             res.seqid = gemmi.SeqId(res_i + 1, " ")
             res.het_flag = "H" if mol_t == MolType.LIGAND else "A"
-            res.subchain = complex.chains[chain_i].chain_id
+            res.subchain = chain_id
+            res.entity_type = (
+                gemmi.EntityType.NonPolymer if mol_t == MolType.LIGAND else gemmi.EntityType.Polymer
+            )
             residues[key] = res
+            chain_res_names[chain_id].append(res.name)
         atom = gemmi.Atom()
         atom.name = atom_names[i]
         atom.element = gemmi.Element(element_symbol(int(complex.atom_element[i])))
@@ -576,6 +686,21 @@ def _write_complex_mmcif(
             model.add_chain(chain)
     structure.add_model(model)
     structure.setup_entities()
+    polymer_types = {
+        int(MolType.PROTEIN): gemmi.PolymerType.PeptideL,
+        int(MolType.DNA): gemmi.PolymerType.Dna,
+        int(MolType.RNA): gemmi.PolymerType.Rna,
+    }
+    for ent in structure.entities:
+        if ent.entity_type == gemmi.EntityType.Polymer and ent.subchains:
+            first_sub = ent.subchains[0]
+            mol_t = chain_mol_by_id.get(first_sub)
+            if mol_t in polymer_types:
+                ent.polymer_type = polymer_types[mol_t]
+            ent.full_sequence = list(chain_res_names[first_sub])
+    structure.deduplicate_entities()
+    for ent_idx, ent in enumerate(structure.entities, 1):
+        ent.name = str(ent_idx)
     structure.assign_label_seq_id()
     path = Path(path)
     structure.make_mmcif_document().write_file(str(path))
@@ -755,17 +880,35 @@ def score_complex_target(
         dq_ok_samples: list[float] = []
         dq_cf_samples: list[float] = []
 
+        use_dockq_no_align = (
+            comp.num_tokens > 0
+            and int(comp.token_residue_index.min()) >= 0
+            and int(comp.token_residue_index.max()) < 55_000
+        )
+        dockq_warned = False
+
         with tempfile.TemporaryDirectory() as tmp_dir:
             ref_cif = Path(tmp_dir) / "ref.cif"
-            if run_dockq:
-                _write_complex_mmcif(
-                    comp,
-                    ref_coords,
-                    ref_cif,
-                    name=f"{comp.id}_ref",
-                    resolved=comp.atom_resolved,
-                    polymer_only=True,
-                )
+            if run_dockq and hom_ref is None:
+                try:
+                    _write_complex_mmcif(
+                        comp,
+                        ref_coords,
+                        ref_cif,
+                        name=f"{comp.id}_ref",
+                        resolved=comp.atom_resolved,
+                        polymer_only=True,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "DockQ reference export failed on %s/%s (%s: %s); degrading dockq to nan",
+                        target.target_set,
+                        target.entry_id,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    dockq_warned = True
+                    run_dockq = False
             for s in range(coords_all.shape[0]):
                 pred_s = coords_all[s]
                 ref_coords_s = aligned_ref_coords[s]
@@ -805,11 +948,38 @@ def score_complex_target(
                 lig_ok_samples.append(_nanmean(ok_vals))
 
                 if run_dockq:
-                    pred_cif = Path(tmp_dir) / f"pred_{s}.cif"
-                    _write_complex_mmcif(
-                        comp, pred_s, pred_cif, name=f"{comp.id}_pred_{s}", polymer_only=True
-                    )
-                    dq = score_dockq_polymer(pred_cif, ref_cif)
+                    dq: float | None = None
+                    try:
+                        if hom_ref is not None:
+                            sample_ref_cif = Path(tmp_dir) / f"ref_{s}.cif"
+                            _write_complex_mmcif(
+                                comp,
+                                ref_coords_s,
+                                sample_ref_cif,
+                                name=f"{comp.id}_ref_{s}",
+                                resolved=ref_resolved_s.numpy(),
+                                polymer_only=True,
+                            )
+                        else:
+                            sample_ref_cif = ref_cif
+                        pred_cif = Path(tmp_dir) / f"pred_{s}.cif"
+                        _write_complex_mmcif(
+                            comp, pred_s, pred_cif, name=f"{comp.id}_pred_{s}", polymer_only=True
+                        )
+                        dq = score_dockq_polymer(
+                            pred_cif, sample_ref_cif, no_align=use_dockq_no_align
+                        )
+                    except Exception as exc:
+                        if not dockq_warned:
+                            logger.warning(
+                                "DockQ failed on %s/%s (%s: %s); degrading dockq to nan",
+                                target.target_set,
+                                target.entry_id,
+                                type(exc).__name__,
+                                exc,
+                            )
+                            dockq_warned = True
+                        dq = None
                     s_dq = math.nan if dq is None else float(dq)
                     dq_samples.append(s_dq)
                     if math.isnan(s_dq):

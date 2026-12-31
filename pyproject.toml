@@ -79,7 +79,10 @@ fold-chem = [
 ]
 fold-eval = [
     # Optional DockQ dependency for multimer complex evaluation.
+    # DockQ <=2.1.3 pins `numpy<2.0`, while pyarrow >=20 requires NumPy >=2.0 at runtime
+    # without declaring it in wheel metadata; cap pyarrow<20 whenever fold-eval is installed.
     "DockQ",
+    "pyarrow>=14.0,<20",
 ]
 esmc = [
     # Temporary frozen ESM-C stand-in for pilot fold runs before an OPLM checkpoint is ready
