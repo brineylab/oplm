@@ -665,3 +665,64 @@ def test_model_init_weights_respects_zero_init_recycle_proj() -> None:
     model._init_weights(rec)
     assert torch.count_nonzero(rec.z_recycle_proj.weight) == 0
     assert torch.count_nonzero(rec.s_recycle_proj.weight) == 0
+
+
+def test_pairstack_pairformer_precomputes_flex_block_mask_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from oplm.fold import attention as attention_mod
+    from oplm.fold import trunk as trunk_mod
+
+    torch.manual_seed(0)
+    cfg_flex = tiny_fold_config(
+        trunk_block_type="pairformer",
+        single_width=32,
+        single_heads=4,
+        tri_attn_heads=2,
+        tri_attn_head_dim=8,
+        attention_backend="flex",
+    )
+    cfg_dense = tiny_fold_config(
+        trunk_block_type="pairformer",
+        single_width=32,
+        single_heads=4,
+        tri_attn_heads=2,
+        tri_attn_head_dim=8,
+        attention_backend="dense",
+    )
+    stack_flex = PairStack.from_config(3, cfg_flex).eval()
+    stack_dense = PairStack.from_config(3, cfg_dense).eval()
+    stack_dense.load_state_dict(stack_flex.state_dict())
+
+    trunk_calls = 0
+    attn_calls = 0
+    orig_mask = attention_mod.pair_bias_block_mask
+
+    def spy_trunk(*args: object, **kwargs: object) -> object:
+        nonlocal trunk_calls
+        trunk_calls += 1
+        return orig_mask(*args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_attn(*args: object, **kwargs: object) -> object:
+        nonlocal attn_calls
+        attn_calls += 1
+        return orig_mask(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(trunk_mod, "pair_bias_block_mask", spy_trunk)
+    monkeypatch.setattr(attention_mod, "pair_bias_block_mask", spy_attn)
+
+    b, n = 2, 16
+    z = torch.randn(b, n, n, cfg_flex.pair_width)
+    s = torch.randn(b, n, cfg_flex.single_width)
+    token_mask = torch.ones(b, n, dtype=torch.bool)
+    token_mask[0, 12:] = False
+    pair_mask = token_mask[:, :, None].float() * token_mask[:, None, :].float()
+
+    with torch.no_grad():
+        z_flex, s_flex = stack_flex(z, pair_mask, s=s, token_mask=token_mask)
+        z_dense, s_dense = stack_dense(z, pair_mask, s=s, token_mask=token_mask)
+
+    assert trunk_calls == 1
+    assert attn_calls == 0
+    torch.testing.assert_close(z_flex, z_dense, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(s_flex, s_dense, rtol=1e-4, atol=1e-4)

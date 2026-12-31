@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch.nn import functional as F
 
+from oplm.fold.attention import cuda_atom_pad_multiple
 from oplm.fold.clash import element_symbol
 from oplm.fold.data.ccd import PROTEIN_RES_TYPES
 from oplm.fold.data.featurize import ChainSpec, featurize
@@ -234,7 +235,8 @@ def fold(
         pad_to_multiple = 128
     n_tokens = sum(len(c.sequence) * c.copies for c in chains)
     pad_to = None if pad_to_multiple is None else -(-n_tokens // pad_to_multiple) * pad_to_multiple
-    f = featurize(chains, pad_tokens_to=pad_to)
+    atom_mult = cuda_atom_pad_multiple(int(model.config.atom_pad_multiple), device)
+    f = featurize(chains, pad_tokens_to=pad_to, atom_pad_multiple=atom_mult)
     (
         output,
         best,
@@ -314,7 +316,8 @@ def fold_complex(
     spec = (
         load_complex_spec(spec_or_path) if isinstance(spec_or_path, (str, Path)) else spec_or_path
     )
-    ic = featurize_inference_complex(spec, ccd_path=ccd_path)
+    atom_mult = cuda_atom_pad_multiple(int(model.config.atom_pad_multiple), device)
+    ic = featurize_inference_complex(spec, ccd_path=ccd_path, atom_pad_multiple=atom_mult)
     if ic.features.interactions is not None and not model.config.interaction_constraints_enabled:
         raise ValueError(
             "recipe specifies interaction constraints ('sites'/'contacts'), but "

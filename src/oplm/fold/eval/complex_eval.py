@@ -25,6 +25,7 @@ import pyarrow.parquet as pq
 import torch
 
 from oplm.data.sequence.dataset import ShardedProteinDataset
+from oplm.fold.attention import cuda_atom_pad_multiple
 from oplm.fold.clash import compute_has_clash, element_symbol
 from oplm.fold.data.complex import _REQUIRED_ROW_KEYS, MolecularComplex, table_row_to_complex
 from oplm.fold.data.featurize import featurize_complex
@@ -767,10 +768,11 @@ def score_complex_target(
         if pad_mult is None and device.type == "cuda":
             pad_mult = 128
         pad_to = None if pad_mult is None else -(-comp.num_tokens // pad_mult) * pad_mult
+        atom_mult = cuda_atom_pad_multiple(int(model.config.atom_pad_multiple), device)
         example = featurize_complex(
             comp,
             pad_tokens_to=pad_to,
-            atom_pad_multiple=model.config.atom_pad_multiple,
+            atom_pad_multiple=atom_mult,
         )
         f = example.features
         gen = torch.Generator(device=device).manual_seed(settings.seed)

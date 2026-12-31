@@ -20,7 +20,12 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from oplm.fold.attention import AttentionBackend, pair_biased_attention
+from oplm.fold.attention import (
+    AttentionBackend,
+    pair_bias_block_mask,
+    pair_biased_attention,
+    resolve_attention_backend,
+)
 from oplm.fold.configuration_fold import FoldConfig
 from oplm.fold.ffn import (
     GatedMLP,
@@ -37,6 +42,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from torch import Tensor
+    from torch.nn.attention.flex_attention import BlockMask
 
 __all__ = [
     "ContractiveRecurrence",
@@ -201,7 +207,14 @@ class SingleAttentionWithPairBias(nn.Module):
         self.gate_proj._is_sigmoid_gate = True  # ty: ignore[unresolved-attribute]  # read by optim
         self.out_proj = nn.Linear(single_width, single_width, bias=False)
 
-    def forward(self, s: Tensor, z: Tensor, token_mask: Tensor | None = None) -> Tensor:
+    def forward(
+        self,
+        s: Tensor,
+        z: Tensor,
+        token_mask: Tensor | None = None,
+        *,
+        block_mask: BlockMask | None = None,
+    ) -> Tensor:
         b, n, _ = s.shape
         h, d = self.heads, self.head_dim
         sn = self.s_norm(s)
@@ -216,7 +229,13 @@ class SingleAttentionWithPairBias(nn.Module):
         bias = raw_bias.permute(0, 3, 1, 2).contiguous()
         key_mask = None if token_mask is None else token_mask.to(torch.bool)
         attn = pair_biased_attention(
-            q, k, v, bias, key_mask=key_mask, backend=self.attention_backend
+            q,
+            k,
+            v,
+            bias,
+            key_mask=key_mask,
+            backend=self.attention_backend,
+            block_mask=block_mask,
         )
         merged = attn.transpose(1, 2).reshape(b, n, h * d)
         return self.out_proj(merged * torch.sigmoid(self.gate_proj(sn)))
@@ -326,6 +345,7 @@ class PairformerBlock(nn.Module):
         mol_type: Tensor | None = None,
         asym_id: Tensor | None = None,
         triattn_kv_lengths: Tensor | None = None,
+        token_block_mask: BlockMask | None = None,
     ) -> tuple[Tensor, Tensor]:
         z = z + self.dropout_row(self.tri_mul_out(z, pair_mask))
         z = z + self.dropout_row(self.tri_mul_in(z, pair_mask))
@@ -343,7 +363,7 @@ class PairformerBlock(nn.Module):
             )
         else:
             z = z + self.pair_transition(z)
-        s = s + self.single_attn(s, z, token_mask)
+        s = s + self.single_attn(s, z, token_mask, block_mask=token_block_mask)
         if getattr(self.single_transition, "is_moe", False):
             s = s + self.single_transition(s, mol_type=mol_type, valid_mask=token_mask)
         else:
@@ -466,6 +486,7 @@ class PairStack(nn.Module):
                 width_or_config, force_pair_only=force_pair_only, block_type=block_type
             )
             self.is_pairformer = resolved == "pairformer"
+            self.attention_backend: AttentionBackend = width_or_config.attention_backend
             self.layers = nn.ModuleList(
                 [
                     make_pair_block(
@@ -484,6 +505,7 @@ class PairStack(nn.Module):
                     "passing a FoldConfig."
                 )
             self.is_pairformer = False
+            self.attention_backend = "auto"
             self.layers = nn.ModuleList(
                 [PairOnlyBlock(width_or_config, **block_kwargs) for _ in range(num_blocks)]
             )
@@ -526,6 +548,15 @@ class PairStack(nn.Module):
         if self.is_pairformer:
             if s is None:
                 raise ValueError("Pairformer PairStack requires single tensor `s`.")
+            token_block_mask = (
+                pair_bias_block_mask(token_mask.to(torch.bool), s.shape[1])
+                if (
+                    token_mask is not None
+                    and len(self.layers) > 0
+                    and resolve_attention_backend(s, self.attention_backend) == "flex"
+                )
+                else None
+            )
             for layer in self.layers:
                 if use_ckpt:
 
@@ -540,6 +571,7 @@ class PairStack(nn.Module):
                             mol_type=mol_type,
                             asym_id=asym_id,
                             triattn_kv_lengths=triattn_kv_lengths,
+                            token_block_mask=token_block_mask,
                         )
 
                     z, s = moe_checkpoint(_pf_layer, z, s, has_moe=self.has_moe)
@@ -552,6 +584,7 @@ class PairStack(nn.Module):
                         mol_type=mol_type,
                         asym_id=asym_id,
                         triattn_kv_lengths=triattn_kv_lengths,
+                        token_block_mask=token_block_mask,
                     )
             return z, s
         for layer in self.layers:

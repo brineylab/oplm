@@ -17,6 +17,7 @@ adaptive norms belong to the modules that call these (milestone 1).
 from __future__ import annotations
 
 import functools
+import math
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -31,6 +32,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AttentionBackend",
+    "CUDA_ATOM_BUCKET_MULTIPLE",
+    "cuda_atom_pad_multiple",
     "ensure_flex_recompile_limit",
     "pair_bias_block_mask",
     "pair_biased_attention",
@@ -40,6 +43,16 @@ __all__ = [
 ]
 
 AttentionBackend = Literal["auto", "dense", "flex"]
+CUDA_ATOM_BUCKET_MULTIPLE = 512
+
+
+def cuda_atom_pad_multiple(atom_pad_multiple: int, device: torch.device) -> int:
+    """Coarsen ``atom_pad_multiple`` to a ``512``-atom bucket multiple on CUDA for FlexAttention."""
+    if atom_pad_multiple < 1:
+        raise ValueError(f"atom_pad_multiple must be >= 1, got {atom_pad_multiple}")
+    if device.type == "cuda":
+        return math.lcm(atom_pad_multiple, CUDA_ATOM_BUCKET_MULTIPLE)
+    return atom_pad_multiple
 
 
 def resolve_attention_backend(x: Tensor, backend: AttentionBackend) -> Literal["dense", "flex"]:
@@ -138,19 +151,22 @@ def sliding_window_block_mask(valid: Tensor, half_window: int, block: int = 128)
     )
 
 
-def ensure_flex_recompile_limit(limit: int = 64) -> None:
-    """Raise dynamo's recompile limit: how many flex shapes compile before a cache reset.
+def ensure_flex_recompile_limit(limit: int = 512) -> None:
+    """Raise dynamo's per-frame and accumulated recompile limits for FlexAttention buckets.
 
-    `_compiled_flex` uses `dynamic=False`; each new `(B, N, dtype)` compiles once. When the
-    limit is hit, `_flex` resets dynamo and compiles afresh instead of letting flex fall back
-    to the eager kernel, which materialises the full score matrix
-    (docs/fold.md, *Attention primitives*, #107).
-    Only ever raises the limit.
+    `_compiled_flex` uses `dynamic=False`; each distinct `(B, H, N, d, dtype, grad_mode)`
+    specialization across token and atom buckets compiles once. Both `recompile_limit` and
+    `accumulated_recompile_limit` (`>= 2 * limit`) are raised so all bounded training and
+    evaluation buckets stay cached without triggering `_flex`'s `torch._dynamo.reset()` safety
+    net (docs/fold.md, *Attention primitives*, #107). Only ever raises limits.
     """
     from torch import _dynamo
 
     _dynamo.config.recompile_limit = max(  # ty: ignore[invalid-assignment]  # inferred Literal[8]
         _dynamo.config.recompile_limit, limit
+    )
+    _dynamo.config.accumulated_recompile_limit = max(  # ty: ignore[invalid-assignment]  # inferred Literal[256]
+        _dynamo.config.accumulated_recompile_limit, limit * 2
     )
 
 

@@ -442,3 +442,53 @@ LIG C2 O1 SING
         for s, d in zip(comp.atom_bonds_src.tolist(), comp.atom_bonds_dst.tolist(), strict=True)
     }
     assert (nz_idx, l_c1_idx) in bond_pairs or (l_c1_idx, nz_idx) in bond_pairs
+
+
+@pytest.mark.parametrize(
+    ("device_type", "expected_atom_mult"),
+    [("cpu", 32), ("cuda", 512)],
+)
+def test_fold_and_fold_complex_bucket_atoms_on_cuda_only(
+    monkeypatch: pytest.MonkeyPatch,
+    device_type: str,
+    expected_atom_mult: int,
+) -> None:
+    from types import SimpleNamespace
+
+    from oplm.fold import predict as predict_mod
+    from oplm.fold.data.inference_featurize import ComplexSpec, PolymerSpec
+    from oplm.fold.predict import fold_complex
+
+    class _Stop(RuntimeError):
+        pass
+
+    seen_fold: list[int] = []
+    seen_complex: list[int] = []
+
+    def _spy_featurize(*args: object, **kwargs: object) -> object:
+        seen_fold.append(int(kwargs["atom_pad_multiple"]))  # type: ignore[arg-type]
+        raise _Stop
+
+    def _spy_featurize_complex(*args: object, **kwargs: object) -> object:
+        seen_complex.append(int(kwargs["atom_pad_multiple"]))  # type: ignore[arg-type]
+        raise _Stop
+
+    monkeypatch.setattr(predict_mod, "featurize", _spy_featurize)
+    monkeypatch.setattr(predict_mod, "featurize_inference_complex", _spy_featurize_complex)
+
+    fake_model = SimpleNamespace(
+        training=False,
+        device=torch.device(device_type),
+        config=SimpleNamespace(atom_pad_multiple=32, interaction_constraints_enabled=False),
+    )
+
+    with pytest.raises(_Stop):
+        fold(fake_model, [ChainSpec("MKV", "A")])  # type: ignore[arg-type]
+    with pytest.raises(_Stop):
+        fold_complex(
+            fake_model,  # type: ignore[arg-type]
+            ComplexSpec(polymers=(PolymerSpec(chain_id="A", mol_type="protein", sequence="MKV"),)),
+        )
+
+    assert seen_fold == [expected_atom_mult]
+    assert seen_complex == [expected_atom_mult]

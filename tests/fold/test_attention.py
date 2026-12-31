@@ -8,6 +8,8 @@ import torch
 from torch.nn import functional as F
 
 from oplm.fold.attention import (
+    CUDA_ATOM_BUCKET_MULTIPLE,
+    cuda_atom_pad_multiple,
     ensure_flex_recompile_limit,
     pair_bias_block_mask,
     pair_biased_attention,
@@ -238,11 +240,37 @@ def test_ensure_flex_recompile_limit_only_raises() -> None:
     from torch import _dynamo
 
     before = _dynamo.config.recompile_limit
-    ensure_flex_recompile_limit(before + 8)
-    assert _dynamo.config.recompile_limit == before + 8
-    ensure_flex_recompile_limit(1)
-    assert _dynamo.config.recompile_limit == before + 8
-    _dynamo.config.recompile_limit = before
+    before_acc = _dynamo.config.accumulated_recompile_limit
+    try:
+        ensure_flex_recompile_limit()
+        assert _dynamo.config.recompile_limit == max(before, 512)
+        assert _dynamo.config.accumulated_recompile_limit == max(before_acc, 1024)
+
+        higher = _dynamo.config.recompile_limit + 16
+        ensure_flex_recompile_limit(higher)
+        assert _dynamo.config.recompile_limit == higher
+        assert _dynamo.config.accumulated_recompile_limit == max(before_acc, higher * 2)
+
+        ensure_flex_recompile_limit(1)
+        assert _dynamo.config.recompile_limit == higher
+        assert _dynamo.config.accumulated_recompile_limit == max(before_acc, higher * 2)
+    finally:
+        _dynamo.config.recompile_limit = before
+        _dynamo.config.accumulated_recompile_limit = before_acc
+
+
+def test_cuda_atom_pad_multiple_coarsens_only_on_cuda() -> None:
+    cpu = torch.device("cpu")
+    cuda = torch.device("cuda")
+    assert CUDA_ATOM_BUCKET_MULTIPLE == 512
+    assert cuda_atom_pad_multiple(32, cpu) == 32
+    assert cuda_atom_pad_multiple(64, cpu) == 64
+    assert cuda_atom_pad_multiple(32, cuda) == 512
+    assert cuda_atom_pad_multiple(64, cuda) == 512
+    assert cuda_atom_pad_multiple(1024, cuda) == 1024
+    assert cuda_atom_pad_multiple(48, cuda) == 1536
+    with pytest.raises(ValueError, match="atom_pad_multiple"):
+        cuda_atom_pad_multiple(0, cuda)
 
 
 def _windowed_valid(n: int) -> torch.Tensor:

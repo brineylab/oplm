@@ -114,13 +114,15 @@ For `pair_biased_attention` and `sliding_window_attention`, `FoldConfig.attentio
 oracle on CPU (FlexAttention has no CPU backward). Q/K/V dtypes are never changed by these functions.
 
 **Compilation and shapes.** `_compiled_flex` uses `torch.compile(..., dynamic=False)`, so every
-new `(B, N, dtype)` compiles once (~1 s on a B200). A dynamic-shape graph runs 2–4× slower forward
-and 2.5–5× slower forward+backward on token and atom shapes from 384 to 32768. Past dynamo's
-recompile limit (`ensure_flex_recompile_limit`: 64), FlexAttention would silently run eagerly and
-materialize the full score matrix, so `_flex` raises on limit hit, resets dynamo, and recompiles
-afresh (#107). `fold.pad_tokens_to_multiple` (default `128` on CUDA, `1` on CPU) and coarse atom
-bucketing (`fold.atom_bucket_multiple`, default `512`) keep shape counts well inside the 64-entry
-cache; callers pass precomputed `BlockMask`s.
+new `(B, H, N, d, dtype, grad_mode)` specialization compiles once (~1 s on a B200). A
+dynamic-shape graph runs 2–4× slower forward and 2.5–5× slower forward+backward on token and atom
+shapes from 384 to 32768. Past dynamo's recompile limit (`ensure_flex_recompile_limit`: `512`
+per-frame, `1024` accumulated), FlexAttention would silently run eagerly and materialize the full
+score matrix, so `_flex` raises on limit hit, resets dynamo, and recompiles afresh (#107).
+`fold.pad_tokens_to_multiple` (default `128` on CUDA, `1` on CPU) and coarse `512`-atom bucketing
+(`fold.atom_bucket_multiple`, default `512`, plus `cuda_atom_pad_multiple` on CUDA inference and
+evaluation) keep training and evaluation shape counts well inside the `512`-entry cache; `PairStack`
+and diffusion callers pass precomputed `BlockMask`s once per stack pass.
 
 ## Model and prediction
 

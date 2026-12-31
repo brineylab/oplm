@@ -314,9 +314,9 @@ Every `train.log_every` optimizer steps, `Trainer` logs:
   `perf/sync_skew_max_s`, `perf/rss_{rank0,min,max}_gb`, `perf/cuda_alloc_retries`, and
   `perf/cuda_host_allocated_max_gb` (plus `perf/gc_sync_s` when synchronized GC fires).
 - **Synchronized cyclic GC (`train.gc_collect_every`, `500` default):** Disables automatic main-
-  process GC (workers keep automatic GC via `enable_worker_gc`) and runs synchronized
-  `gc.collect(1)` every `N` steps plus `gc.collect(2)` at eval/checkpoint boundaries and every
-  `10 * N` steps behind a barrier
+  process GC and PyTorch Dynamo's unsynchronized `run_gc_after_compile` hook while active (workers
+  keep automatic GC via `enable_worker_gc`) and runs synchronized `gc.collect(1)` every `N` steps
+  plus `gc.collect(2)` at eval/checkpoint boundaries and every `10 * N` steps behind a barrier
   ([methods/evidence/synchronized-gc/README.md](methods/evidence/synchronized-gc/README.md)). Both
   `Trainer` startup and `enable_worker_gc` also lift soft `RLIMIT_NOFILE` toward `262,144` (capped
   by the kernel hard limit) so container defaults (`1024`) do not starve multi-node NCCL or
