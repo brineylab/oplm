@@ -874,3 +874,45 @@ def test_score_complex_skips_monoatomic_ions_respects_scored_ligand_chains_and_a
     assert zn_row.status == "ok", zn_row.error
     assert zn_row.has_clash == 0.0
     assert math.isnan(zn_row.bisy_rmsd)
+
+
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
+def test_bisy_rmsd_and_lddt_pli_reject_non_finite_scored_coords(bad_val: float) -> None:
+    pocket = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [0.0, 4.0, 0.0],
+            [0.0, 0.0, 4.0],
+        ],
+        dtype=torch.float32,
+    )
+    lig = torch.tensor([[1.0, 1.0, 1.0], [2.5, 1.0, 1.0]], dtype=torch.float32)
+    ref = torch.cat([pocket, lig], dim=0)
+    resolved = torch.ones(ref.shape[0], dtype=torch.bool)
+    pocket_mask = torch.tensor([True, True, True, True, False, False])
+    lig_atoms = torch.tensor([4, 5], dtype=torch.long)
+
+    bad_lig_pred = ref.clone()
+    bad_lig_pred[4, 0] = bad_val
+    with pytest.raises(ValueError, match="finite"):
+        bisy_rmsd(bad_lig_pred, ref, resolved, pocket_mask, lig_atoms)
+    with pytest.raises(ValueError, match="finite"):
+        lddt_pli(bad_lig_pred, ref, resolved, pocket_mask, lig_atoms)
+
+    bad_pocket_ref = ref.clone()
+    bad_pocket_ref[1, 2] = bad_val
+    with pytest.raises(ValueError, match="finite"):
+        bisy_rmsd(ref, bad_pocket_ref, resolved, pocket_mask, lig_atoms)
+    with pytest.raises(ValueError, match="finite"):
+        lddt_pli(ref, bad_pocket_ref, resolved, pocket_mask, lig_atoms)
+
+    # An unresolved atom carrying a non-finite coordinate is excluded and does not raise.
+    res_drop = resolved.clone()
+    res_drop[5] = False
+    bad_unres = ref.clone()
+    bad_unres[5, 0] = bad_val
+    assert bisy_rmsd(bad_unres, bad_unres, res_drop, pocket_mask, lig_atoms) == pytest.approx(
+        0.0, abs=1e-5
+    )
+    assert lddt_pli(bad_unres, bad_unres, res_drop, pocket_mask, lig_atoms) == pytest.approx(1.0)

@@ -1349,3 +1349,65 @@ def test_pae_loss_and_plddt_loss_handle_single_atom_ion_with_frame_valid_false()
     expected_bins = torch.tensor([5, 0, 5, 0], dtype=torch.long)
     expected_plddt = F.cross_entropy(plddt_logits.detach()[0], expected_bins)
     torch.testing.assert_close(p_loss, expected_plddt.expand(1), atol=1e-5, rtol=1e-5)
+
+
+def test_enantiomer_reflection_penalized_by_chiral_losses_and_invariant_for_distance_losses(
+    batch: FoldBatch,
+) -> None:
+    """Mirror reflection (det = -1) is penalized by diffusion_mse and pae_loss (right-handed
+    frames), whereas distance-only smooth_lddt, pde_loss, and plddt_loss are O(3)-invariant."""
+    f, t = batch.features, batch.targets
+    rot = random_rotations(
+        2, device=t.coords.device, dtype=t.coords.dtype, generator=torch.Generator().manual_seed(21)
+    )
+    reflected = torch.einsum(
+        "bad,bds->bas", t.coords * torch.tensor([-1.0, 1.0, 1.0]), rot
+    ) + torch.tensor([[[7.0, -4.0, 2.0]]])
+
+    # SO(3)-aligned diffusion MSE strictly penalizes the mirror enantiomer of both chiral proteins.
+    mse = diffusion_mse(reflected, t.coords, t.resolved.float())
+    assert (mse > 1.0).all()
+
+    # Right-handed (N, CA, C) frames invert e3 = e1 x e2 under det = -1, giving high PAE CE.
+    zero_bin = torch.zeros(2, f.num_tokens, f.num_tokens, BINS)
+    zero_bin[..., 0] = 50.0
+    pae = pae_loss(
+        zero_bin,
+        reflected,
+        t.coords,
+        t.resolved,
+        f.token_mask,
+        t.frame_atom_idx,
+        max_dist=MAX_DIST,
+    )
+    assert (pae > 10.0).all()
+
+    # Pairwise-distance-only losses remain O(3)-invariant under mirror reflection.
+    torch.testing.assert_close(
+        smooth_lddt(reflected, t.coords, t.resolved),
+        smooth_lddt(t.coords, t.coords, t.resolved),
+        atol=1e-4,
+        rtol=0,
+    )
+    pde = pde_loss(
+        zero_bin,
+        reflected,
+        t.coords,
+        t.resolved,
+        f.token_mask,
+        f.distogram_atom_idx,
+        max_dist=MAX_DIST,
+    )
+    assert (pde < 1e-4).all()
+    top_bin = torch.zeros(2, f.num_atoms, 10)
+    top_bin[..., -1] = 50.0
+    plddt = plddt_loss(
+        top_bin,
+        reflected,
+        t.coords,
+        t.resolved,
+        f.atom_mask,
+        f.token_mask,
+        f.distogram_atom_idx,
+    )
+    assert (plddt < 1e-4).all()

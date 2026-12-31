@@ -197,8 +197,11 @@ inputs_token_width + num_res_types`, `417` by default), and `inference_chunk_siz
   `use_lm = false`, omitting `LanguageModelShim` and `lm_encoder` completely for LM-free baselines.
   When `use_lm = true`, the frozen LM lives outside the module parameter tree via `attach_lm` /
   `lm_name_or_path` so it never appears in trainable parameters, optimizer state, or EMA copies
-  (`__deepcopy__` shares the frozen LM reference). `from_pretrained` and `oplm fold predict` cast
-  the loaded LM to bf16 on CUDA; an explicitly attached LM keeps the caller's dtype. `lm_mix_type`
+  (`__deepcopy__` shares the frozen LM reference). `from_pretrained` (including `device=...` and
+  subsequent `.to()` / `.cuda()` / `.cpu()` moves on the head) keeps an auto-resolved LM on the
+  head's device (`bf16` on CUDA, `fp32` on CPU, reloading `esmc:*` across device types so
+  load-time kernels match); an explicitly attached LM (`attach_lm(lm)` or `from_pretrained(...,
+  lm=lm)`) keeps the caller's device and dtype. `lm_mix_type`
   selects `"static_softmax"` (default), `"input_gated"`, or `"last_layer"`.
   `frozen_lm_hidden_states` skips the LM forward and returns zeros on zero-protein batches, and
   strictly zeroes gathered states outside `token_mask & (mol_type == MolType.PROTEIN) &
@@ -243,9 +246,11 @@ inputs_token_width + num_res_types`, `417` by default), and `inference_chunk_siz
     `pae_logits`/`pde_logits` as soon as `pae`, `pde`, `ptm`, `iptm`, and `pair_chains_iptm` are
     computed), returning a `FoldResult`. Coordinates, the sampler, and confidence math disable
     outer autocast locally (fp32), while the trunk and confidence pair stack run under bf16
-    autocast on CUDA. `write_mmcif()` writes gemmi mmCIF with full periodic-table IUPAC element
-    symbols (`1..118`, `"X"` if unknown), `ATOM`/`HETATM` records, B-factor `pLDDT × 100`, and
-    explicit covalent bonds in `_struct_conn` (`Covale`).
+    autocast on CUDA. `write_mmcif()` writes gemmi mmCIF with `label_asym_id` matching chain IDs,
+    deduplicated homo-oligomer entities (`1..E`) with `_entity_poly_seq` (`label_seq_id` `1..L`
+    on polymers, `.` on non-polymers), full periodic-table IUPAC element symbols (`1..118`, `"X"`
+    if unknown), `ATOM`/`HETATM` records, B-factor `pLDDT × 100`, and explicit covalent bonds in
+    `_struct_conn` (`Covale`).
 - **Historical parity evidence.** The initial inference port was verified against upstream
   `biohub/ESMFold2-Fast` across 5 protein/complex fixtures; those archived logs live at pinned
   commit [`a86b2b3`](https://github.com/brineylab/oplm/blob/a86b2b3/docs/fold/m1/parity-rerun.log).
