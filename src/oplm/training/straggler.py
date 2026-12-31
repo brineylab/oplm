@@ -96,6 +96,10 @@ def enable_worker_gc(worker_id: int) -> None:
 class GcController:
     """Opt-in rank-synchronized Python cyclic GC for the main training process.
 
+    Disables automatic cyclic GC and PyTorch Dynamo's unsynchronized ``run_gc_after_compile``
+    hook while active so single-rank lazy compiles cannot stall peer DDP ranks behind a
+    ``gc.collect(1)`` scan.
+
     Args:
         every: Optimizer-step cadence for `gc.collect(1)`, or `None` to leave CPython's
             automatic cyclic GC untouched. Full `gc.collect(2)` runs whenever `full=True`
@@ -105,12 +109,18 @@ class GcController:
     def __init__(self, every: int | None) -> None:
         self.every = every
         self._was_enabled: bool | None = None
+        self._prev_dynamo_gc: bool | None = None
 
     def enter(self) -> None:
         """Run one clean collection and disable automatic cyclic GC when configured."""
         if self.every is None:
             return
         self._was_enabled = gc.isenabled()
+        from torch import _dynamo
+
+        if hasattr(_dynamo.config, "run_gc_after_compile"):
+            self._prev_dynamo_gc = bool(_dynamo.config.run_gc_after_compile)
+            _dynamo.config.run_gc_after_compile = False
         gc.collect()
         gc.disable()
 
@@ -130,6 +140,11 @@ class GcController:
 
     def close(self) -> None:
         """Restore the pre-`enter()` automatic GC state idempotently."""
+        if self._prev_dynamo_gc is not None:
+            from torch import _dynamo
+
+            prev_dynamo_gc, self._prev_dynamo_gc = self._prev_dynamo_gc, None
+            _dynamo.config.run_gc_after_compile = prev_dynamo_gc
         if self._was_enabled is None:
             return
         was_enabled, self._was_enabled = self._was_enabled, None

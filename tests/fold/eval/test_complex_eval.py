@@ -1368,3 +1368,37 @@ def test_fold_eval_extra_caps_pyarrow_for_dockq_numpy1() -> None:
     fold_eval = data["project"]["optional-dependencies"]["fold-eval"]
     assert "DockQ" in fold_eval
     assert "pyarrow>=14.0,<20" in fold_eval
+
+
+@pytest.mark.parametrize(
+    ("device_type", "expected_atom_mult"),
+    [("cpu", 32), ("cuda", 512)],
+)
+def test_score_complex_target_buckets_atoms_on_cuda_only(
+    monkeypatch: pytest.MonkeyPatch,
+    device_type: str,
+    expected_atom_mult: int,
+) -> None:
+    from oplm.fold.eval import complex_eval as ce_mod
+
+    seen: list[int] = []
+
+    def _spy_featurize_complex(*args: object, **kwargs: object) -> object:
+        seen.append(int(kwargs["atom_pad_multiple"]))  # type: ignore[arg-type]
+        raise RuntimeError("stop-after-capture")
+
+    monkeypatch.setattr(ce_mod, "featurize_complex", _spy_featurize_complex)
+    cplx = _make_protein_ligand_complex("bucket_probe", protein_seq="ACDE")
+    fake_model = SimpleNamespace(
+        training=False,
+        device=torch.device(device_type),
+        config=SimpleNamespace(atom_pad_multiple=32),
+    )
+
+    row = score_complex_target(
+        fake_model,  # type: ignore[arg-type]
+        ComplexEvalTarget("valid_prot_ligand", cplx.id, cplx),
+        ComplexEvalSettings(num_samples=1, seed=0, compute_dockq=False),
+    )
+    assert row.status == "failed" and "stop-after-capture" in row.error
+    assert seen == [expected_atom_mult]

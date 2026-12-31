@@ -110,6 +110,36 @@ def test_gc_controller_schedule_and_restore(monkeypatch: pytest.MonkeyPatch) -> 
         gc.enable()
 
 
+def test_gc_controller_disables_and_restores_dynamo_gc_after_compile() -> None:
+    from torch import _dynamo
+
+    orig_dynamo_gc = bool(_dynamo.config.run_gc_after_compile)
+    orig_gc_enabled = gc.isenabled()
+    try:
+        _dynamo.config.run_gc_after_compile = True
+
+        noop = GcController(None)
+        noop.enter()
+        assert _dynamo.config.run_gc_after_compile is True
+        noop.close()
+        assert _dynamo.config.run_gc_after_compile is True
+
+        ctl = GcController(500)
+        ctl.enter()
+        assert _dynamo.config.run_gc_after_compile is False
+        ctl.close()
+        assert _dynamo.config.run_gc_after_compile is True
+        # Second close() is idempotent.
+        ctl.close()
+        assert _dynamo.config.run_gc_after_compile is True
+    finally:
+        _dynamo.config.run_gc_after_compile = orig_dynamo_gc
+        if orig_gc_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+
 def test_dataloader_worker_enables_gc_when_parent_disabled() -> None:
     loader = DataLoader(
         _WorkerGcProbeDataset(),
