@@ -299,6 +299,7 @@ class Trainer:
         from oplm.data import DeviceDataLoader, train_data_fingerprint
         from oplm.training.optim import PowerScheduleState, build_optimizers, build_schedulers
         from oplm.training.preflight import run_preflight
+        from oplm.training.straggler import raise_nofile_limit
         from oplm.training.task import DistillMLMTask, MLMTask
 
         self.cfg = cfg
@@ -331,6 +332,10 @@ class Trainer:
         validate_fold_compat(cfg)
         validate_evo_compat(cfg)
         validate_token_batching(cfg)
+
+        # Lift soft RLIMIT_NOFILE early so NCCL/CUDA/W&B and forked DataLoader workers do not
+        # inherit container defaults (typically 1024).
+        raise_nofile_limit()
 
         # Drain trigger (Task 1.5): SIGUSR1/SIGTERM handlers plus the Slurm
         # SLURM_JOB_END_TIME wall-clock margin. Installed immediately so a signal

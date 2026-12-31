@@ -385,7 +385,10 @@ stacked and `lm_rows` is offset only on tokens with `token_mask & (lm_positions 
 `FoldTargets` carries `coords`, `resolved`, `plddt`, `frame_atom_idx`, `frame_valid`,
 `atom_bonds_src`, `atom_bonds_dst`, `atom_bonds_mask`, 1D `is_distillation` `(B,)`,
 `sym_groups` (optional CSR `(groups, offsets)` ligand/glycan automorphism tuples or `None`), and
-`homomer_refs` (per-example `HomomerReference | None`).
+`homomer_refs` (per-example `HomomerReference | None`). `FoldFeatures`, `FoldTargets`,
+`InteractionConstraints`, and `HomomerChainRef` serialize across `DataLoader` worker IPC as inline
+NumPy buffers (`__getstate__` / `__setstate__`), allocating zero shared-memory file descriptors
+regardless of assembly chain count.
 
 ### wwPDB v2 curation pipeline (`tools/fold_data`)
 

@@ -2,19 +2,36 @@
 
 from __future__ import annotations
 
+import dataclasses
+import warnings
+from multiprocessing.reduction import ForkingPickler
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 import torch
+from torch.utils.data import DataLoader, IterableDataset
 
 from oplm.fold.data.collate import FoldBatch, atom_budget, collate_examples, collate_rows
 from oplm.fold.data.complex import ChainInfo, MolecularComplex
 from oplm.fold.data.featurize import featurize_complex
 from oplm.fold.data.vocab import RNA_RES_TYPES, UNK_RES_TYPE, MolType
+from oplm.fold.interactions import InteractionConstraints
+from oplm.fold.permutation import HomomerChainRef, HomomerReference
 from oplm.model.tokenization_oplm import VOCAB
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
+
+
+class _SingleFoldBatchDataset(IterableDataset[FoldBatch]):
+    """Yields one pre-built FoldBatch from inside a DataLoader worker subprocess."""
+
+    def __init__(self, batch: FoldBatch) -> None:
+        self._batch = batch
+
+    def __iter__(self) -> Iterator[FoldBatch]:
+        yield self._batch
 
 
 def test_atom_budget_rounds_up_to_the_block_multiple() -> None:
@@ -303,3 +320,145 @@ def test_collate_rejects_mismatched_sym_groups_or_homomer_refs_length(
     )
     with pytest.raises(ValueError, match="homomer_refs"):
         collate_examples([bad_ref], crop_size=32)
+
+
+def test_fold_batch_forking_pickler_uses_zero_fds_and_round_trips(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    import numpy as np
+
+    from oplm.fold.data.featurize import FoldExample
+
+    # Example 0: protein with non-empty InteractionConstraints, sym_groups, and 64 HomomerChainRefs.
+    ex_prot = featurize_complex(parsed("1l2y"))
+    ic = InteractionConstraints(
+        site_src_tokens=torch.tensor([[0, 2]], dtype=torch.long),
+        site_partner_asym=torch.tensor([[1, 1]], dtype=torch.long),
+        site_mask=torch.tensor([[True, False]], dtype=torch.bool),
+        site_group_id=torch.tensor([[0, 0]], dtype=torch.long),
+        contact_tok_a=torch.tensor([[1]], dtype=torch.long),
+        contact_tok_b=torch.tensor([[3]], dtype=torch.long),
+        contact_mask=torch.tensor([[True]], dtype=torch.bool),
+    )
+    many_chains = [
+        HomomerChainRef(
+            entity_id=0,
+            orig_copy=i % 4,
+            num_copies=4,
+            crop_atom_indices=torch.arange(6, dtype=torch.long),
+            copy_coords=torch.randn((4, 6, 3), dtype=torch.float32),
+            copy_resolved=torch.ones((4, 6), dtype=torch.bool),
+            copy_plddt=torch.full((4, 6), 0.9, dtype=torch.float32),
+        )
+        for i in range(64)
+    ]
+    ex0 = FoldExample(
+        id=ex_prot.id,
+        features=dataclasses.replace(ex_prot.features, interactions=ic),
+        targets=dataclasses.replace(
+            ex_prot.targets,
+            sym_groups=[(torch.tensor([0, 1, 1, 0]), torch.tensor([0, 2, 2]))],
+            homomer_refs=[HomomerReference(chains=many_chains)],
+        ),
+    )
+
+    # Example 1: non-protein RNA complex with empty (0, 0) lm_input_ids.
+    rna = MolecularComplex(
+        id="rna_only",
+        is_distillation=False,
+        token_res_type=np.asarray([RNA_RES_TYPES["A"]], dtype=np.int8),
+        token_mol_type=np.asarray([int(MolType.RNA)], dtype=np.int8),
+        token_asym_id=np.asarray([0], dtype=np.int32),
+        token_entity_id=np.asarray([0], dtype=np.int32),
+        token_sym_id=np.asarray([0], dtype=np.int32),
+        token_residue_index=np.asarray([0], dtype=np.int32),
+        token_center_atom=np.asarray([0], dtype=np.int32),
+        token_rep_atom=np.asarray([0], dtype=np.int32),
+        token_atom_start=np.asarray([0], dtype=np.int32),
+        token_atom_count=np.asarray([1], dtype=np.int32),
+        token_frame_atoms=np.zeros((1, 3), dtype=np.int32),
+        token_frame_valid=np.zeros(1, dtype=np.bool_),
+        token_lm_pos=np.asarray([-1], dtype=np.int32),
+        atom_coords=np.zeros((1, 3), dtype=np.float32),
+        atom_resolved=np.ones(1, dtype=np.bool_),
+        atom_plddt=np.ones(1, dtype=np.float32),
+        atom_element=np.asarray([6], dtype=np.uint8),
+        atom_charge=np.zeros(1, dtype=np.int8),
+        atom_name_chars=np.asarray([[35, 17, 7, 0]], dtype=np.uint8),
+        atom_ref_pos=np.zeros((1, 3), dtype=np.float32),
+        atom_ref_space_uid=np.zeros(1, dtype=np.int32),
+        token_bonds_src=np.zeros(0, dtype=np.int32),
+        token_bonds_dst=np.zeros(0, dtype=np.int32),
+        atom_bonds_src=np.zeros(0, dtype=np.int32),
+        atom_bonds_dst=np.zeros(0, dtype=np.int32),
+        chains=[ChainInfo("R", int(MolType.RNA), "")],
+    )
+    ex1 = featurize_complex(rna)
+    assert ex1.features.lm_input_ids.shape == (0, 0)
+
+    batch = collate_examples([ex0, ex1], crop_size=32)
+
+    fd_dir = Path("/proc/self/fd")
+    fds_before = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else None
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        # Keep 8 serialized payloads alive simultaneously (mimicking full prefetch queues).
+        payloads = [ForkingPickler.dumps(batch) for _ in range(8)]
+        if fds_before is not None:
+            fds_during = len(list(fd_dir.iterdir()))
+            assert fds_during == fds_before
+        restored: FoldBatch = ForkingPickler.loads(payloads[0])
+    assert not caught, [str(w.message) for w in caught]
+
+    def _assert_equal_batch(got: FoldBatch, want: FoldBatch) -> None:
+        assert got.ids == want.ids
+        assert got.features.chain_ids == want.features.chain_ids
+        for f in dataclasses.fields(want.features):
+            gv = getattr(got.features, f.name)
+            wv = getattr(want.features, f.name)
+            if isinstance(wv, torch.Tensor):
+                assert isinstance(gv, torch.Tensor)
+                assert gv.dtype == wv.dtype and gv.shape == wv.shape
+                assert torch.equal(gv, wv)
+        assert got.features.interactions is not None and want.features.interactions is not None
+        for f in dataclasses.fields(want.features.interactions):
+            gv = getattr(got.features.interactions, f.name)
+            wv = getattr(want.features.interactions, f.name)
+            assert isinstance(gv, torch.Tensor) and gv.dtype == wv.dtype and torch.equal(gv, wv)
+        for f in dataclasses.fields(want.targets):
+            gv = getattr(got.targets, f.name)
+            wv = getattr(want.targets, f.name)
+            if isinstance(wv, torch.Tensor):
+                assert isinstance(gv, torch.Tensor)
+                assert gv.dtype == wv.dtype and gv.shape == wv.shape
+                assert torch.equal(gv, wv)
+        sym0 = got.targets.sym_groups[0]
+        wsym0 = want.targets.sym_groups[0]
+        assert sym0 is not None and wsym0 is not None and got.targets.sym_groups[1] is None
+        assert torch.equal(sym0[0], wsym0[0]) and torch.equal(sym0[1], wsym0[1])
+        ref0 = got.targets.homomer_refs[0]
+        wref0 = want.targets.homomer_refs[0]
+        assert ref0 is not None and wref0 is not None and got.targets.homomer_refs[1] is None
+        assert len(ref0.chains) == 64
+        for gch, wch in zip(ref0.chains, wref0.chains, strict=True):
+            assert (gch.entity_id, gch.orig_copy, gch.num_copies) == (
+                wch.entity_id,
+                wch.orig_copy,
+                wch.num_copies,
+            )
+            assert torch.equal(gch.crop_atom_indices, wch.crop_atom_indices)
+            assert torch.equal(gch.copy_coords, wch.copy_coords)
+            assert torch.equal(gch.copy_resolved, wch.copy_resolved)
+            assert torch.equal(gch.copy_plddt, wch.copy_plddt)
+
+    _assert_equal_batch(restored, batch)
+
+    # Also verify an empty-(0,0) RNA-only FoldBatch round-trips cleanly through a DataLoader worker.
+    rna_batch = collate_examples([ex1], crop_size=16)
+    rna_restored: FoldBatch = ForkingPickler.loads(ForkingPickler.dumps(rna_batch))
+    assert rna_restored.features.lm_input_ids.shape == (0, 0)
+
+    loader = DataLoader(_SingleFoldBatchDataset(batch), batch_size=None, num_workers=1)
+    worker_batches = list(loader)
+    assert len(worker_batches) == 1
+    _assert_equal_batch(worker_batches[0], batch)
