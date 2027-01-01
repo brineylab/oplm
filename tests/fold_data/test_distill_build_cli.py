@@ -8,7 +8,8 @@ import stat
 import subprocess
 import sys
 import tarfile
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -47,9 +48,6 @@ from oplm.fold.data.complex import (
 from oplm.fold.data.dataset import StructureDataset
 from oplm.fold.data.vocab import PROTEIN_1TO3
 from oplm.fold.modeling_fold import TrainSettings
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 _ELEM_SYMBOL = {6: "C", 7: "N", 8: "O", 15: "P", 16: "S"}
 _AA_ALPHABET = "ACDEFGHIKLMNPQRSTVWY"
@@ -1020,6 +1018,197 @@ def test_build_distill_casp_sibling_autodetect_and_ligand_ccd_guard(tmp_path: Pa
             threads=1,
         )
     assert not (leak_only_out / "_SUCCESS").exists()
+
+
+def test_eval_screen_hardening_empty_extra_dir_relative_dot_and_skip_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty/non-dir extra eval dirs fail; relative '.' resolves ../casp15_16; empty ignored."""
+    conformers = ReferenceConformers.load()
+    fake_mmseqs = _install_fake_mmseqs(tmp_path)
+
+    casp_seq = _make_seq(701, 60)
+    clean_seq = _make_seq(702, 60)
+
+    poly_raw = tmp_path / "poly_raw"
+    poly_raw.mkdir()
+    (poly_raw / "casp_homolog.cif").write_bytes(
+        _make_protein_cif_bytes(
+            conformers,
+            [{"chain_id": "A", "seq": casp_seq, "folded": True, "bfactor": 90.0}],
+        )
+    )
+    (poly_raw / "clean_poly.cif").write_bytes(
+        _make_protein_cif_bytes(
+            conformers,
+            [{"chain_id": "A", "seq": clean_seq, "folded": True, "bfactor": 90.0}],
+        )
+    )
+    poly_parsed = tmp_path / "poly_parsed"
+    run_parse_distill([poly_raw], poly_parsed, source_name="ops")
+    meta_paths = sorted(poly_parsed.glob("meta-*.parquet"))
+
+    base_db = _make_empty_eval_screen_db(tmp_path / "base_eval" / "eval_screen_db")
+    empty_extra_dir = tmp_path / "empty_extra_eval"
+    empty_extra_dir.mkdir()
+    not_a_dir = tmp_path / "not_a_dir.parquet"
+    not_a_dir.write_bytes(b"not a directory")
+    missing_dir = tmp_path / "does_not_exist_eval"
+
+    # 1. Direct screen_against_eval_db and build_distill_dataset reject empty / non-dir / missing
+    with pytest.raises(ValueError, match="no \\*\\.parquet"):
+        screen_against_eval_db(
+            meta_paths,
+            base_db,
+            tmp_path / "work_empty",
+            extra_monomer_eval_dirs=[empty_extra_dir],
+            mmseqs=fake_mmseqs,
+            threads=1,
+        )
+    with pytest.raises(FileNotFoundError, match="directory not found"):
+        screen_against_eval_db(
+            meta_paths,
+            base_db,
+            tmp_path / "work_file",
+            extra_monomer_eval_dirs=[not_a_dir],
+            mmseqs=fake_mmseqs,
+            threads=1,
+        )
+    with pytest.raises(FileNotFoundError, match="directory not found"):
+        screen_against_eval_db(
+            meta_paths,
+            base_db,
+            tmp_path / "work_missing",
+            extra_monomer_eval_dirs=[missing_dir],
+            mmseqs=fake_mmseqs,
+            threads=1,
+        )
+
+    with pytest.raises(ValueError, match="no \\*\\.parquet"):
+        build_distill_dataset(
+            poly_parsed,
+            tmp_path / "out_empty_extra",
+            eval_screen_db=base_db,
+            extra_monomer_eval_dirs=[empty_extra_dir],
+            min_tokens=20,
+            min_long_range_contacts=0,
+            mmseqs=fake_mmseqs,
+            threads=1,
+        )
+    with pytest.raises(FileNotFoundError, match="directory not found"):
+        build_distill_dataset(
+            poly_parsed,
+            tmp_path / "out_file_extra",
+            eval_screen_db=base_db,
+            extra_monomer_eval_dirs=[not_a_dir],
+            min_tokens=20,
+            min_long_range_contacts=0,
+            mmseqs=fake_mmseqs,
+            threads=1,
+        )
+    with pytest.raises(FileNotFoundError, match="directory not found"):
+        build_distill_dataset(
+            poly_parsed,
+            tmp_path / "out_missing_extra",
+            eval_screen_db=base_db,
+            extra_monomer_eval_dirs=[missing_dir],
+            min_tokens=20,
+            min_long_range_contacts=0,
+            mmseqs=fake_mmseqs,
+            threads=1,
+        )
+
+    # CLI screen-distill --extra-monomer-eval-dir also surfaces ValueError on empty dir
+    runner = CliRunner()
+    cli_empty = runner.invoke(
+        app,
+        [
+            "screen-distill",
+            str(poly_parsed),
+            str(base_db),
+            str(tmp_path / "screen_empty.json"),
+            "--extra-monomer-eval-dir",
+            str(empty_extra_dir),
+            "--mmseqs",
+            fake_mmseqs,
+            "--threads",
+            "1",
+        ],
+    )
+    assert cli_empty.exit_code != 0
+    assert isinstance(cli_empty.exception, ValueError)
+
+    # 2. Relative eval_screen_db=Path(".") resolves ../casp15_16 and screens CASP homolog
+    rel_eval_root = tmp_path / "rel_eval"
+    rel_screen_db = _make_empty_eval_screen_db(rel_eval_root / "eval_screen_db")
+    rel_casp_dir = rel_eval_root / "casp15_16"
+    rel_casp_dir.mkdir(parents=True)
+    casp_cpx = _make_exp_complex("casp15_T1104_D1", casp_seq, conformers)
+    pq.write_table(
+        rows_to_table([complex_to_row(casp_cpx)]),
+        rel_casp_dir / "shard-00000.parquet",
+    )
+
+    rel_out = tmp_path / "rel_out"
+    with monkeypatch.context() as mp:
+        mp.chdir(rel_screen_db)
+        build_distill_dataset(
+            poly_parsed,
+            rel_out,
+            eval_screen_db=Path("."),
+            min_tokens=20,
+            min_long_range_contacts=0,
+            mmseqs=fake_mmseqs,
+            threads=1,
+            n_buckets=2,
+        )
+    assert _read_train_ids(rel_out) == {"clean_poly"}
+    rel_summary = json.loads((rel_out / "summary.json").read_text(encoding="utf-8"))
+    assert rel_summary["eval_screen_dropped"] == 1
+    assert rel_summary["casp_sibling_autodetected"] is True
+    assert rel_summary["extra_monomer_eval_dirs"] == [str(rel_casp_dir.resolve())]
+
+    # 3. Empty sibling ../casp15_16 (0 *.parquet files) is NOT auto-appended and does not crash
+    empty_sib_root = tmp_path / "empty_sib_eval"
+    empty_sib_db = _make_empty_eval_screen_db(empty_sib_root / "eval_screen_db")
+    (empty_sib_root / "casp15_16").mkdir(parents=True)
+
+    empty_sib_out = tmp_path / "empty_sib_out"
+    build_distill_dataset(
+        poly_parsed,
+        empty_sib_out,
+        eval_screen_db=empty_sib_db,
+        min_tokens=20,
+        min_long_range_contacts=0,
+        mmseqs=fake_mmseqs,
+        threads=1,
+        n_buckets=2,
+    )
+    assert _read_train_ids(empty_sib_out) == {"casp_homolog", "clean_poly"}
+    empty_sib_summary = json.loads((empty_sib_out / "summary.json").read_text(encoding="utf-8"))
+    assert empty_sib_summary["eval_screen_dropped"] == 0
+    assert empty_sib_summary["casp_sibling_autodetected"] is False
+    assert empty_sib_summary["extra_monomer_eval_dirs"] == []
+
+    # 4. skip_eval_screen=True records "extra_monomer_eval_dirs": [] in summary.json
+    skip_out = tmp_path / "skip_eval_out"
+    build_distill_dataset(
+        poly_parsed,
+        skip_out,
+        skip_eval_screen=True,
+        extra_monomer_eval_dirs=[rel_casp_dir],
+        min_tokens=20,
+        min_long_range_contacts=0,
+        mmseqs=fake_mmseqs,
+        threads=1,
+        n_buckets=2,
+    )
+    skip_summary = json.loads((skip_out / "summary.json").read_text(encoding="utf-8"))
+    assert skip_summary["skip_eval_screen"] is True
+    assert skip_summary["eval_screen_db"] is None
+    assert skip_summary["extra_monomer_eval_dirs"] == []
+    assert skip_summary["casp_sibling_autodetected"] is False
 
 
 def test_cli_curate_distill_parse_max_tokens_and_live_interleaved_fold_step(

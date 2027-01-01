@@ -1191,3 +1191,85 @@ def test_blank_chain_pdb_nan_pdb_and_minimal_cif() -> None:
     assert res_min.complex.num_tokens == 4
     assert bool(np.all(res_min.complex.atom_resolved))
     assert res_min.meta["mean_plddt"] == pytest.approx(0.80, abs=1e-5)
+
+
+def test_parse_predicted_cif_honors_assembly_gen() -> None:
+    """Predicted mmCIF with _pdbx_struct_assembly_gen expands the biological assembly."""
+    conformers = ReferenceConformers.load()
+    seq_lines: list[str] = []
+    atom_lines: list[str] = []
+    serial = 1
+    for ri, code in enumerate(("ALA", "GLY", "SER", "VAL"), start=1):
+        seq_lines.append(f"1 {ri} {code}")
+        for aname, sym, xyz in _residue_atoms_from_template(conformers, code, (ri * 6.0, 0.0, 0.0)):
+            atom_lines.append(
+                _cif_atom_line(
+                    serial,
+                    symbol=sym,
+                    atom_id=aname,
+                    comp_id=code,
+                    label_asym_id="A",
+                    entity_id=1,
+                    label_seq_id=ri,
+                    xyz=xyz,
+                    bfactor=85.0,
+                    auth_seq_id=ri,
+                    auth_asym_id="A",
+                )
+            )
+            serial += 1
+
+    cif_text = f"""\
+data_SYM
+loop_
+_entity.id
+_entity.type
+1 polymer
+loop_
+_entity_poly.entity_id
+_entity_poly.type
+1 'polypeptide(L)'
+loop_
+_entity_poly_seq.entity_id
+_entity_poly_seq.num
+_entity_poly_seq.mon_id
+{chr(10).join(seq_lines)}
+loop_
+_struct_asym.id
+_struct_asym.entity_id
+A 1
+_pdbx_struct_assembly.id 1
+_pdbx_struct_assembly.details author_defined_assembly
+_pdbx_struct_assembly_gen.assembly_id 1
+_pdbx_struct_assembly_gen.oper_expression 1,2
+_pdbx_struct_assembly_gen.asym_id_list A
+loop_
+_pdbx_struct_oper_list.id
+_pdbx_struct_oper_list.type
+_pdbx_struct_oper_list.matrix[1][1]
+_pdbx_struct_oper_list.matrix[1][2]
+_pdbx_struct_oper_list.matrix[1][3]
+_pdbx_struct_oper_list.vector[1]
+_pdbx_struct_oper_list.matrix[2][1]
+_pdbx_struct_oper_list.matrix[2][2]
+_pdbx_struct_oper_list.matrix[2][3]
+_pdbx_struct_oper_list.vector[2]
+_pdbx_struct_oper_list.matrix[3][1]
+_pdbx_struct_oper_list.matrix[3][2]
+_pdbx_struct_oper_list.matrix[3][3]
+_pdbx_struct_oper_list.vector[3]
+1 'identity operation' 1 0 0 0 0 1 0 0 0 0 1 0
+2 'crystal symmetry operation' 1 0 0 0 0 1 0 25 0 0 1 0
+{_CIF_ATOM_HEADER}
+{chr(10).join(atom_lines)}
+"""
+    res = parse_predicted_structure_bytes(
+        cif_text.encode("utf-8"),
+        "cif",
+        entry_id="sym_dimer",
+        conformers=conformers,
+    )
+    assert isinstance(res, ParsedDistillEntry)
+    assert res.meta["num_chains"] == 2
+    assert res.complex.num_tokens == 8
+    _assert_distill_roundtrip(res)

@@ -369,9 +369,11 @@ def _invert_hits(hits: Mapping[str, set[str]]) -> dict[str, set[str]]:
 
 
 def _read_extra_monomer_eval_seqs(extra_path: Path, idx: int) -> dict[str, str]:
-    if not extra_path.exists():
-        raise FileNotFoundError(f"Extra monomer eval path not found: {extra_path}")
-    shards = [extra_path] if extra_path.is_file() else sorted(extra_path.glob("*.parquet"))
+    if not extra_path.is_dir():
+        raise FileNotFoundError(f"Extra monomer eval directory not found: {extra_path}")
+    shards = sorted(extra_path.glob("*.parquet"))
+    if not shards:
+        raise ValueError(f"Extra monomer eval directory contains no *.parquet shards: {extra_path}")
     records: dict[str, str] = {}
     for shard in shards:
         pf = pq.ParquetFile(shard)

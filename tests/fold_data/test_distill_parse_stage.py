@@ -5,7 +5,6 @@ from __future__ import annotations
 import gzip
 import io
 import json
-import os
 import stat
 import sys
 import tarfile
@@ -613,7 +612,7 @@ def test_download_openproteinset_syncs_only_structures_and_resumes(tmp_path: Pat
     # Non-executable aws file also raises FileNotFoundError
     non_exec = tmp_path / "not_executable_aws"
     non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    os.chmod(non_exec, 0o644)
+    non_exec.chmod(0o644)
     with pytest.raises(FileNotFoundError):
         download_openproteinset(missing_dir, aws=str(non_exec))
 
@@ -727,3 +726,109 @@ def test_parse_distill_edge_cases_single_container_tgz_scale_and_collisions(
     assert sorted(m["mean_plddt"] for m in coll_metas.values()) == pytest.approx(
         [0.75, 0.79, 0.88, 0.92], abs=1e-4
     )
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_streaming_tgz_spills_pdb_buffer_and_handles_late_superseding_siblings(
+    tmp_path: Path,
+    workers: int,
+) -> None:
+    """Bounded-RAM streaming .tar.gz spills pending PDBs and handles late .cif.gz & .pdb."""
+    conformers = ReferenceConformers.load()
+    tgz_path = tmp_path / f"spilled_w{workers}.tar.gz"
+
+    # Build >= 10 .pdb.gz entries with rows_per_part=2 so multiple spills occur even with
+    # workers=2 (max_inflight=8), followed by:
+    # - E2.pdb (higher rank than .pdb.gz, still PDB) superseding spilled E2.pdb.gz
+    # - E5.cif.gz superseding spilled E5.pdb.gz (leaving a partial spill to re-chunk)
+    # - E1.cif.gz arriving LAST, superseding spilled E1.pdb.gz (leaving spill #0 empty)
+    # - E_bad.pdb.gz corrupt entry verifying pending_pdb_skips alongside spills
+    members: list[tuple[str, bytes]] = [
+        ("E1.pdb.gz", gzip.compress(_make_pdb_bytes(conformers, bfactor=50.0, x_offset=100.0))),
+        ("E2.pdb.gz", gzip.compress(_make_pdb_bytes(conformers, bfactor=52.0, x_offset=110.0))),
+        ("E3.pdb.gz", gzip.compress(_make_pdb_bytes(conformers, bfactor=73.0, x_offset=30.0))),
+        ("E4.pdb.gz", gzip.compress(_make_pdb_bytes(conformers, bfactor=74.0, x_offset=40.0))),
+        ("E5.pdb.gz", gzip.compress(_make_pdb_bytes(conformers, bfactor=55.0, x_offset=150.0))),
+        ("E6.pdb.gz", gzip.compress(_make_pdb_bytes(conformers, bfactor=76.0, x_offset=60.0))),
+        ("E7.pdb.gz", gzip.compress(_make_pdb_bytes(conformers, bfactor=77.0, x_offset=70.0))),
+        ("E8.pdb.gz", gzip.compress(_make_pdb_bytes(conformers, bfactor=78.0, x_offset=80.0))),
+        ("E9.pdb.gz", gzip.compress(_make_pdb_bytes(conformers, bfactor=79.0, x_offset=90.0))),
+        ("E10.pdb.gz", gzip.compress(_make_pdb_bytes(conformers, bfactor=80.0, x_offset=95.0))),
+        ("E_bad.pdb.gz", b"corrupt-not-gzip"),
+        ("E2.pdb", _make_pdb_bytes(conformers, bfactor=88.0, x_offset=20.0)),
+        ("E5.cif.gz", gzip.compress(_make_cif_bytes(conformers, bfactor=95.0, x_offset=50.0))),
+        ("E1.cif.gz", gzip.compress(_make_cif_bytes(conformers, bfactor=91.0, x_offset=10.0))),
+    ]
+    _write_tar(tgz_path, members, compress=True)
+
+    out_dir = tmp_path / f"out_spilled_w{workers}"
+    summary = run_parse_distill(
+        [tgz_path],
+        out_dir,
+        source_name="afdb_spill",
+        workers=workers,
+        rows_per_part=2,
+    )
+    assert summary["files_seen"] == 11
+    assert summary["parsed"] == 10
+    assert summary["skipped"] == 1
+    assert summary["skip_counts"] == {"parse_error": 1}
+    assert list(out_dir.glob(".tmp_tgz_*")) == []
+
+    metas, complexes = _read_parsed_outputs(out_dir)
+    expected_plddt = {
+        "E1": 0.91,  # late .cif.gz superseded spilled E1.pdb.gz
+        "E2": 0.88,  # late .pdb superseded spilled E2.pdb.gz (NOT suppressed!)
+        "E3": 0.73,
+        "E4": 0.74,
+        "E5": 0.95,  # late .cif.gz superseded spilled E5.pdb.gz
+        "E6": 0.76,
+        "E7": 0.77,
+        "E8": 0.78,
+        "E9": 0.79,
+        "E10": 0.80,
+    }
+    assert set(metas) == set(expected_plddt)
+    for eid, exp_val in expected_plddt.items():
+        assert metas[eid]["mean_plddt"] == pytest.approx(exp_val, abs=1e-4)
+        assert float(np.mean(complexes[eid].atom_plddt)) == pytest.approx(exp_val, abs=1e-4)
+
+    # Confirm winning coordinates for superseded entries (decoy PDBs had x_offset >= 100)
+    assert abs(float(np.min(complexes["E1"].atom_coords[:, 0])) - 16.0) < 5.0
+    assert abs(float(np.min(complexes["E2"].atom_coords[:, 0])) - 26.0) < 5.0
+    assert abs(float(np.min(complexes["E5"].atom_coords[:, 0])) - 56.0) < 5.0
+
+
+def test_parse_distill_empty_chunk_skips_pool_and_conformer_loading(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty chunk emits summary + _SUCCESS without spinning up workers or loading conformers."""
+    import tools.fold_data.distill as distill_mod
+
+    empty_dir = tmp_path / "empty_raw"
+    empty_dir.mkdir()
+    out_dir = tmp_path / "out_empty_chunk"
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Should not be called for an empty chunk")
+
+    monkeypatch.setattr(distill_mod, "ProcessPoolExecutor", _boom)
+    monkeypatch.setattr(distill_mod, "load_ccd_index", _boom)
+    monkeypatch.setattr(distill_mod.ReferenceConformers, "load", classmethod(_boom))
+
+    summary = run_parse_distill(
+        [empty_dir],
+        out_dir,
+        source_name="empty_src",
+        workers=4,
+        num_chunks=2,
+        chunk_index=1,
+    )
+    assert summary["files_seen"] == 0
+    assert summary["parsed"] == 0
+    assert summary["skipped"] == 0
+    assert summary["parts"] == []
+    assert summary["meta_parts"] == []
+    assert (out_dir / "parse_summary-00001.json").is_file()
+    assert (out_dir / "_SUCCESS-00001").is_file()

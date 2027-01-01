@@ -281,7 +281,7 @@ def parse_predicted_structure_bytes(
             method="PREDICTED",
             is_distillation=True,
             plddt_scale=scale,
-            use_assembly_gen=False,
+            use_assembly_gen=not norm_fmt.startswith("pdb"),
             max_chains=max_chains,
             max_tokens=max_tokens,
             crystallization_aids=AF3_CRYSTALLIZATION_AIDS,
@@ -605,7 +605,11 @@ def _iter_tar_members(
                 continue
             _, fmt, member = best[rel_no_ext]
             fh = tf.extractfile(member)
-            payload = fh.read() if fh is not None else b""
+            if fh is not None:
+                with fh:
+                    payload = fh.read()
+            else:
+                payload = b""
             yield rel_no_ext, fmt, payload
 
 
@@ -657,17 +661,11 @@ def _parse_distill_file_in_worker(
     return _parse_distill_payload_in_worker(raw_bytes, fmt, entry_id)
 
 
-def _flush_distill_part(
-    out_dir: Path,
-    chunk_index: int,
-    seq: int,
+def _entries_to_distill_tables(
     entries: Sequence[ParsedDistillEntry],
-) -> tuple[str, str]:
-    part_name = f"part-{chunk_index:05d}-{seq:05d}.parquet"
-    meta_name = f"meta-{chunk_index:05d}-{seq:05d}.parquet"
-    part_path = out_dir / part_name
-    meta_path = out_dir / meta_name
-
+    *,
+    part_name: str,
+) -> tuple[pa.Table, pa.Table]:
     part_rows: list[dict[str, object]] = []
     meta_rows: list[dict[str, Any]] = []
     for row_idx, parsed in enumerate(entries):
@@ -682,8 +680,46 @@ def _flush_distill_part(
     part_cols = [pa.array([r[f.name] for r in part_rows], type=f.type) for f in PART_SCHEMA]
     part_table = pa.Table.from_arrays(part_cols, schema=PART_SCHEMA)
     meta_table = pa.Table.from_pylist(meta_rows, schema=DISTILL_META_SCHEMA)
-    _write_table_atomic(part_table, part_path)
-    _write_table_atomic(meta_table, meta_path)
+    return part_table, meta_table
+
+
+def _flush_distill_part(
+    out_dir: Path,
+    chunk_index: int,
+    seq: int,
+    entries: Sequence[ParsedDistillEntry],
+) -> tuple[str, str]:
+    part_name = f"part-{chunk_index:05d}-{seq:05d}.parquet"
+    meta_name = f"meta-{chunk_index:05d}-{seq:05d}.parquet"
+    part_table, meta_table = _entries_to_distill_tables(entries, part_name=part_name)
+    _write_table_atomic(part_table, out_dir / part_name)
+    _write_table_atomic(meta_table, out_dir / meta_name)
+    return part_name, meta_name
+
+
+def _write_distill_tables_part(
+    out_dir: Path,
+    chunk_index: int,
+    seq: int,
+    part_table: pa.Table,
+    meta_table: pa.Table,
+) -> tuple[str, str]:
+    part_name = f"part-{chunk_index:05d}-{seq:05d}.parquet"
+    meta_name = f"meta-{chunk_index:05d}-{seq:05d}.parquet"
+    n_rows = part_table.num_rows
+    part_file_idx = DISTILL_META_SCHEMA.get_field_index("part_file")
+    part_row_idx = DISTILL_META_SCHEMA.get_field_index("part_row")
+    updated_meta = meta_table.set_column(
+        part_file_idx,
+        DISTILL_META_SCHEMA.field(part_file_idx),
+        pa.array([part_name] * n_rows, type=pa.string()),
+    ).set_column(
+        part_row_idx,
+        DISTILL_META_SCHEMA.field(part_row_idx),
+        pa.array(range(n_rows), type=pa.int32()),
+    )
+    _write_table_atomic(part_table, out_dir / part_name)
+    _write_table_atomic(updated_meta, out_dir / meta_name)
     return part_name, meta_name
 
 
@@ -763,6 +799,11 @@ def run_parse_distill(
     ):
         for stale in out_dir.glob(pattern):
             stale.unlink(missing_ok=True)
+    for stale_tmp in out_dir.glob(f".tmp_tgz_{chunk_index:05d}_*"):
+        if stale_tmp.is_dir() and not stale_tmp.is_symlink():
+            shutil.rmtree(stale_tmp)
+        else:
+            stale_tmp.unlink(missing_ok=True)
 
     selected_loose = loose_entries[chunk_index::num_chunks]
     if len(archive_entries) >= num_chunks:
@@ -780,185 +821,311 @@ def run_parse_distill(
     n_parsed = 0
     seq = 0
 
-    def record_result(result: ParsedDistillEntry | str) -> None:
+    def flush_buffer() -> None:
+        nonlocal seq
+        if not buffer:
+            return
+        part_name, meta_name = _flush_distill_part(out_dir, chunk_index, seq, buffer)
+        parts.append(part_name)
+        meta_parts.append(meta_name)
+        buffer.clear()
+        seq += 1
+
+    def emit_tables(part_table: pa.Table, meta_table: pa.Table) -> None:
         nonlocal n_parsed, seq
+        n_rows = part_table.num_rows
+        if n_rows == 0:
+            return
+        part_name, meta_name = _write_distill_tables_part(
+            out_dir, chunk_index, seq, part_table, meta_table
+        )
+        parts.append(part_name)
+        meta_parts.append(meta_name)
+        n_parsed += n_rows
+        seq += 1
+
+    def record_result(result: ParsedDistillEntry | str) -> None:
+        nonlocal n_parsed
         if isinstance(result, str):
             skip_counts[result] = skip_counts.get(result, 0) + 1
             return
         buffer.append(result)
         n_parsed += 1
         if len(buffer) >= rows_per_part:
-            part_name, meta_name = _flush_distill_part(out_dir, chunk_index, seq, buffer)
-            parts.append(part_name)
-            meta_parts.append(meta_name)
-            buffer.clear()
-            seq += 1
+            flush_buffer()
 
     pending: dict[Future[ParsedDistillEntry | str], Callable[[ParsedDistillEntry | str], None]] = {}
     max_inflight = 4 * workers
 
-    with ExitStack() as stack:
-        local_ccd: dict[str, CCDEntry] | None = None
-        local_conformers: ReferenceConformers | None = None
-        pool: ProcessPoolExecutor | None = None
+    if selected_loose or selected_archives:
+        with ExitStack() as stack:
+            local_ccd: dict[str, CCDEntry] | None = None
+            local_conformers: ReferenceConformers | None = None
+            pool: ProcessPoolExecutor | None = None
 
-        if workers == 1:
-            local_ccd = load_ccd_index(ccd_index_path) if ccd_index_path is not None else None
-            local_conformers = ReferenceConformers.load()
-        else:
-            pool = stack.enter_context(
-                ProcessPoolExecutor(
-                    max_workers=workers,
-                    initializer=_init_distill_worker,
-                    initargs=(ccd_index_path, source_name, scale, max_chains, max_tokens),
+            if workers == 1:
+                local_ccd = load_ccd_index(ccd_index_path) if ccd_index_path is not None else None
+                local_conformers = ReferenceConformers.load()
+            else:
+                pool = stack.enter_context(
+                    ProcessPoolExecutor(
+                        max_workers=workers,
+                        initializer=_init_distill_worker,
+                        initargs=(ccd_index_path, source_name, scale, max_chains, max_tokens),
+                    )
                 )
-            )
 
-        def harvest_once() -> None:
-            done, _ = wait(pending, return_when=FIRST_COMPLETED)
-            for fut in done:
-                cb = pending.pop(fut)
-                cb(fut.result())
+            def harvest_once() -> None:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    cb = pending.pop(fut)
+                    cb(fut.result())
 
-        def drain() -> None:
-            while pending:
-                harvest_once()
+            def drain() -> None:
+                while pending:
+                    harvest_once()
 
-        def submit_payload(
-            raw_bytes: bytes,
-            fmt: str,
-            entry_id: str,
-            on_result: Callable[[ParsedDistillEntry | str], None],
-        ) -> None:
-            if pool is None:
-                res = parse_predicted_structure_bytes(
-                    raw_bytes,
-                    fmt,
-                    entry_id=entry_id,
-                    source_dataset=source_name,
-                    ccd_lookup=local_ccd,
-                    conformers=local_conformers,
-                    plddt_scale=scale,
-                    max_chains=max_chains,
-                    max_tokens=max_tokens,
-                )
-                on_result(res)
-                return
-            fut = pool.submit(_parse_distill_payload_in_worker, raw_bytes, fmt, entry_id)
-            pending[fut] = on_result
-            if len(pending) >= max_inflight:
-                harvest_once()
-
-        def submit_file(
-            path: Path,
-            fmt: str,
-            entry_id: str,
-            on_result: Callable[[ParsedDistillEntry | str], None],
-        ) -> None:
-            if pool is None:
-                try:
-                    raw_bytes = path.read_bytes()
-                except OSError as exc:
-                    logger.warning("Failed to read %s: %s", path, exc)
-                    on_result("parse_error")
+            def submit_payload(
+                raw_bytes: bytes,
+                fmt: str,
+                entry_id: str,
+                on_result: Callable[[ParsedDistillEntry | str], None],
+            ) -> None:
+                if pool is None:
+                    res = parse_predicted_structure_bytes(
+                        raw_bytes,
+                        fmt,
+                        entry_id=entry_id,
+                        source_dataset=source_name,
+                        ccd_lookup=local_ccd,
+                        conformers=local_conformers,
+                        plddt_scale=scale,
+                        max_chains=max_chains,
+                        max_tokens=max_tokens,
+                    )
+                    on_result(res)
                     return
-                submit_payload(raw_bytes, fmt, entry_id, on_result)
-                return
-            fut = pool.submit(_parse_distill_file_in_worker, path, fmt, entry_id)
-            pending[fut] = on_result
-            if len(pending) >= max_inflight:
-                harvest_once()
+                fut = pool.submit(_parse_distill_payload_in_worker, raw_bytes, fmt, entry_id)
+                pending[fut] = on_result
+                if len(pending) >= max_inflight:
+                    harvest_once()
 
-        def process_streaming_tgz(prefix: str, arch_path: Path) -> None:
-            nonlocal files_seen
-            seen_rank: dict[str, int] = {}
-            pending_pdb: dict[str, ParsedDistillEntry | str] = {}
+            def submit_file(
+                path: Path,
+                fmt: str,
+                entry_id: str,
+                on_result: Callable[[ParsedDistillEntry | str], None],
+            ) -> None:
+                if pool is None:
+                    try:
+                        raw_bytes = path.read_bytes()
+                    except OSError as exc:
+                        logger.warning("Failed to read %s: %s", path, exc)
+                        on_result("parse_error")
+                        return
+                    submit_payload(raw_bytes, fmt, entry_id, on_result)
+                    return
+                fut = pool.submit(_parse_distill_file_in_worker, path, fmt, entry_id)
+                pending[fut] = on_result
+                if len(pending) >= max_inflight:
+                    harvest_once()
 
-            with tarfile.open(arch_path, "r|gz") as tf:
-                for member in tf:
-                    if not member.isfile():
-                        continue
-                    parsed_rel = _split_structure_rel(member.name)
-                    if parsed_rel is None:
-                        continue
-                    rel_no_ext, fmt = parsed_rel
-                    if (
-                        filter_archive_members
-                        and _chunk_for_key(rel_no_ext, num_chunks) != chunk_index
+            def process_streaming_tgz(prefix: str, arch_path: Path) -> None:
+                nonlocal files_seen
+                seen_rank: dict[str, int] = {}
+                pending_pdb: dict[str, ParsedDistillEntry] = {}
+                pending_pdb_skips: dict[str, str] = {}
+                spill_files: list[tuple[Path, Path]] = []
+                spilled_rel_to_loc: dict[str, tuple[int, int]] = {}
+                superseded_locs: set[tuple[int, int]] = set()
+
+                with tempfile.TemporaryDirectory(
+                    prefix=f".tmp_tgz_{chunk_index:05d}_",
+                    dir=out_dir,
+                ) as tmp_tgz_str:
+                    tmp_tgz_dir = Path(tmp_tgz_str)
+
+                    def spill_pending_pdb() -> None:
+                        if not pending_pdb:
+                            return
+                        spill_idx = len(spill_files)
+                        ordered_keys = sorted(pending_pdb)
+                        ordered_entries = [pending_pdb[k] for k in ordered_keys]
+                        sp_part = tmp_tgz_dir / f"spill-{spill_idx:05d}-part.parquet"
+                        sp_meta = tmp_tgz_dir / f"spill-{spill_idx:05d}-meta.parquet"
+                        sp_part_tbl, sp_meta_tbl = _entries_to_distill_tables(
+                            ordered_entries, part_name=sp_part.name
+                        )
+                        _write_table_atomic(sp_part_tbl, sp_part)
+                        _write_table_atomic(sp_meta_tbl, sp_meta)
+                        for row_idx, rel_key in enumerate(ordered_keys):
+                            spilled_rel_to_loc[rel_key] = (spill_idx, row_idx)
+                        spill_files.append((sp_part, sp_meta))
+                        pending_pdb.clear()
+
+                    with tarfile.open(arch_path, "r|gz") as tf:
+                        for member in tf:
+                            # stdlib TarFile.members grows in next() but is absent from typeshed.
+                            tf.members.clear()  # ty: ignore[unresolved-attribute]
+                            if not member.isfile():
+                                continue
+                            parsed_rel = _split_structure_rel(member.name)
+                            if parsed_rel is None:
+                                continue
+                            rel_no_ext, fmt = parsed_rel
+                            if (
+                                filter_archive_members
+                                and _chunk_for_key(rel_no_ext, num_chunks) != chunk_index
+                            ):
+                                continue
+
+                            rank = _FORMAT_RANK[fmt]
+                            prev_rank = seen_rank.get(rel_no_ext)
+                            if prev_rank is not None and (
+                                prev_rank >= _CIF_RANK_MIN or rank <= prev_rank
+                            ):
+                                continue
+
+                            fh = tf.extractfile(member)
+                            if fh is not None:
+                                with fh:
+                                    payload = fh.read()
+                            else:
+                                payload = b""
+                            entry_id = derive_distill_entry_id(prefix, rel_no_ext)
+
+                            if rank >= _CIF_RANK_MIN:
+                                seen_rank[rel_no_ext] = _CIF_SETTLED
+                                pending_pdb.pop(rel_no_ext, None)
+                                pending_pdb_skips.pop(rel_no_ext, None)
+                                if (
+                                    old_loc := spilled_rel_to_loc.pop(rel_no_ext, None)
+                                ) is not None:
+                                    superseded_locs.add(old_loc)
+                                submit_payload(payload, fmt, entry_id, record_result)
+                            else:
+                                seen_rank[rel_no_ext] = rank
+                                pending_pdb.pop(rel_no_ext, None)
+                                pending_pdb_skips.pop(rel_no_ext, None)
+                                if (
+                                    old_loc := spilled_rel_to_loc.pop(rel_no_ext, None)
+                                ) is not None:
+                                    superseded_locs.add(old_loc)
+
+                                def _on_pdb_done(
+                                    res: ParsedDistillEntry | str,
+                                    _rel: str = rel_no_ext,
+                                    _rank: int = rank,
+                                ) -> None:
+                                    if seen_rank.get(_rel) != _rank:
+                                        return
+                                    if isinstance(res, str):
+                                        pending_pdb_skips[_rel] = res
+                                        return
+                                    pending_pdb[_rel] = res
+                                    if len(pending_pdb) >= rows_per_part:
+                                        spill_pending_pdb()
+
+                                submit_payload(payload, fmt, entry_id, _on_pdb_done)
+
+                    drain()
+                    files_seen += len(seen_rank)
+                    for rel_key in sorted(pending_pdb_skips):
+                        record_result(pending_pdb_skips[rel_key])
+                    pending_pdb_skips.clear()
+
+                    if spill_files:
+                        flush_buffer()
+                        carry_parts: list[pa.Table] = []
+                        carry_metas: list[pa.Table] = []
+                        carry_rows = 0
+
+                        def _flush_carry(count: int) -> None:
+                            nonlocal carry_rows
+                            if count <= 0:
+                                return
+                            cat_part = (
+                                carry_parts[0]
+                                if len(carry_parts) == 1
+                                else pa.concat_tables(carry_parts)
+                            )
+                            cat_meta = (
+                                carry_metas[0]
+                                if len(carry_metas) == 1
+                                else pa.concat_tables(carry_metas)
+                            )
+                            emit_tables(cat_part.slice(0, count), cat_meta.slice(0, count))
+                            rem = cat_part.num_rows - count
+                            carry_parts.clear()
+                            carry_metas.clear()
+                            if rem > 0:
+                                carry_parts.append(cat_part.slice(count, rem))
+                                carry_metas.append(cat_meta.slice(count, rem))
+                            carry_rows = rem
+
+                        for spill_idx, (sp_part, sp_meta) in enumerate(spill_files):
+                            sp_part_tbl = pq.read_table(sp_part)
+                            sp_meta_tbl = pq.read_table(sp_meta)
+                            keep_indices = [
+                                row_idx
+                                for row_idx in range(sp_part_tbl.num_rows)
+                                if (spill_idx, row_idx) not in superseded_locs
+                            ]
+                            if not keep_indices:
+                                continue
+                            if len(keep_indices) < sp_part_tbl.num_rows:
+                                idx_arr = pa.array(keep_indices, type=pa.int64())
+                                sp_part_tbl = sp_part_tbl.take(idx_arr)
+                                sp_meta_tbl = sp_meta_tbl.take(idx_arr)
+                            carry_parts.append(sp_part_tbl)
+                            carry_metas.append(sp_meta_tbl)
+                            carry_rows += sp_part_tbl.num_rows
+                            while carry_rows >= rows_per_part:
+                                _flush_carry(rows_per_part)
+
+                        if carry_rows > 0:
+                            _flush_carry(carry_rows)
+
+                    for rel_key in sorted(pending_pdb):
+                        record_result(pending_pdb[rel_key])
+                    pending_pdb.clear()
+                    seen_rank.clear()
+                    spilled_rel_to_loc.clear()
+                    superseded_locs.clear()
+
+            for entry_id, path, fmt in selected_loose:
+                files_seen += 1
+                submit_file(path, fmt, entry_id, record_result)
+
+            for prefix, arch in selected_archives:
+                if arch.kind in ("tar.gz", "tgz"):
+                    process_streaming_tgz(prefix, arch.path)
+                elif arch.kind == "tar":
+                    for rel_no_ext, fmt, payload in _iter_tar_members(
+                        arch.path,
+                        chunk_index=chunk_index,
+                        num_chunks=num_chunks,
+                        filter_by_chunk=filter_archive_members,
                     ):
-                        continue
-
-                    rank = _FORMAT_RANK[fmt]
-                    prev_rank = seen_rank.get(rel_no_ext)
-                    if prev_rank is not None and (prev_rank >= _CIF_RANK_MIN or rank <= prev_rank):
-                        continue
-
-                    fh = tf.extractfile(member)
-                    payload = fh.read() if fh is not None else b""
-                    entry_id = derive_distill_entry_id(prefix, rel_no_ext)
-
-                    if rank >= _CIF_RANK_MIN:
-                        seen_rank[rel_no_ext] = _CIF_SETTLED
-                        pending_pdb.pop(rel_no_ext, None)
-                        submit_payload(payload, fmt, entry_id, record_result)
-                    else:
-                        seen_rank[rel_no_ext] = rank
-                        pending_pdb.pop(rel_no_ext, None)
-
-                        def _on_pdb_done(
-                            res: ParsedDistillEntry | str,
-                            _rel: str = rel_no_ext,
-                            _rank: int = rank,
-                        ) -> None:
-                            if seen_rank.get(_rel) == _rank:
-                                pending_pdb[_rel] = res
-
-                        submit_payload(payload, fmt, entry_id, _on_pdb_done)
+                        files_seen += 1
+                        submit_payload(
+                            payload, fmt, derive_distill_entry_id(prefix, rel_no_ext), record_result
+                        )
+                elif arch.kind == "zip":
+                    for rel_no_ext, fmt, payload in _iter_zip_members(
+                        arch.path,
+                        chunk_index=chunk_index,
+                        num_chunks=num_chunks,
+                        filter_by_chunk=filter_archive_members,
+                    ):
+                        files_seen += 1
+                        submit_payload(
+                            payload, fmt, derive_distill_entry_id(prefix, rel_no_ext), record_result
+                        )
 
             drain()
-            files_seen += len(seen_rank)
-            for rel_key in sorted(pending_pdb):
-                record_result(pending_pdb[rel_key])
-            pending_pdb.clear()
-            seen_rank.clear()
 
-        for entry_id, path, fmt in selected_loose:
-            files_seen += 1
-            submit_file(path, fmt, entry_id, record_result)
-
-        for prefix, arch in selected_archives:
-            if arch.kind in ("tar.gz", "tgz"):
-                process_streaming_tgz(prefix, arch.path)
-            elif arch.kind == "tar":
-                for rel_no_ext, fmt, payload in _iter_tar_members(
-                    arch.path,
-                    chunk_index=chunk_index,
-                    num_chunks=num_chunks,
-                    filter_by_chunk=filter_archive_members,
-                ):
-                    files_seen += 1
-                    submit_payload(
-                        payload, fmt, derive_distill_entry_id(prefix, rel_no_ext), record_result
-                    )
-            elif arch.kind == "zip":
-                for rel_no_ext, fmt, payload in _iter_zip_members(
-                    arch.path,
-                    chunk_index=chunk_index,
-                    num_chunks=num_chunks,
-                    filter_by_chunk=filter_archive_members,
-                ):
-                    files_seen += 1
-                    submit_payload(
-                        payload, fmt, derive_distill_entry_id(prefix, rel_no_ext), record_result
-                    )
-
-        drain()
-
-    if buffer:
-        part_name, meta_name = _flush_distill_part(out_dir, chunk_index, seq, buffer)
-        parts.append(part_name)
-        meta_parts.append(meta_name)
-        buffer.clear()
+    flush_buffer()
 
     completed_utc = datetime.datetime.now(datetime.UTC).isoformat()
     summary: dict[str, Any] = {
@@ -1076,8 +1243,12 @@ def _validate_build_distill_args(
         raise FileNotFoundError(f"eval_screen_db directory not found: {eval_screen_db}")
     if not skip_eval_screen:
         for extra_dir in extra_monomer_eval_dirs:
-            if not extra_dir.exists():
-                raise FileNotFoundError(f"Extra monomer eval path not found: {extra_dir}")
+            if not extra_dir.is_dir():
+                raise FileNotFoundError(f"Extra monomer eval directory not found: {extra_dir}")
+            if not any(extra_dir.glob("*.parquet")):
+                raise ValueError(
+                    f"Extra monomer eval directory contains no *.parquet shards: {extra_dir}"
+                )
     if ccd_index_path is not None and not ccd_index_path.is_file():
         raise FileNotFoundError(f"CCD index not found: {ccd_index_path}")
     if min_tokens < 1:
@@ -1287,7 +1458,7 @@ def _build_distill_dataset_impl(
             f"(input={len(all_metas)}, filter_drops={dict(sorted(filter_drops.items()))})"
         )
 
-    resolved_extra_eval_dirs: list[Path] = list(extra_monomer_eval_dirs)
+    resolved_extra_eval_dirs: list[Path] = [] if skip_eval_screen else list(extra_monomer_eval_dirs)
     casp_sibling_autodetected = False
     if not skip_eval_screen and eval_screen_db is not None:
         pl_screen_path = eval_screen_db / "prot_ligand_pairs.parquet"
@@ -1307,8 +1478,12 @@ def _build_distill_dataset_impl(
                 )
 
         casp_fasta = eval_screen_db / "casp15_16_40.fasta"
-        sibling_casp = eval_screen_db.parent / "casp15_16"
-        if not casp_fasta.is_file() and sibling_casp.is_dir():
+        sibling_casp = eval_screen_db.resolve().parent / "casp15_16"
+        if (
+            not casp_fasta.is_file()
+            and sibling_casp.is_dir()
+            and any(sibling_casp.glob("*.parquet"))
+        ):
             sibling_resolved = sibling_casp.resolve()
             if not any(p.resolve() == sibling_resolved for p in resolved_extra_eval_dirs):
                 resolved_extra_eval_dirs.append(sibling_casp)
