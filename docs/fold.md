@@ -406,9 +406,11 @@ writes no `_SUCCESS` marker).
   bounded by `--eval-end-date`). Cohort-scoped screening writes `eval_screen_db/` with six files:
   `monomer_40.fasta`, `na_80.fasta`, `abag_antigens_70.fasta`, `abag_cdrh3_85.tsv`,
   `prot_prot_interfaces.json`, and `prot_ligand_pairs.parquet` (matching protein identity `>= 40%`
-  and ligand Tanimoto `>= 0.85` or identical CCD). `run_cluster_and_split` reverse-screens `train`
-  against `eval_screen_db/` and fails on any leak; `screen-distill` reuses the same screen for
-  candidate distillation metadata shards.
+  and ligand Tanimoto `>= 0.85` or identical CCD); when `write-shards` builds `eval/casp15_16/`,
+  it also writes `eval/eval_screen_db/casp15_16_40.fasta` before `manifest.parquet`.
+  `run_cluster_and_split` reverse-screens `train` against `eval_screen_db/` and fails on any leak;
+  `screen-distill` reuses the same screen (plus `casp15_16_40.fasta` and optional repeatable
+  `--extra-monomer-eval-dir` shards) for candidate distillation metadata shards.
 - **AF3 cluster weighting (`weights.py`).** Each `train/` row receives a `float32`
   `sampling_weight` summed over its *unique* entity clusters (`alpha_protein=0.5`, `alpha_na=3.0`,
   `alpha_ligand=1.0`) and unordered contacting interface clusters (`alpha_interface=2.0`), clipped
@@ -424,6 +426,36 @@ writes no `_SUCCESS` marker).
   on complex eval cohorts), optional `eval/casp15_16/`, `eval/eval_screen_db/`, `manifest.parquet`,
   `summary.json`, and `_SUCCESS`. `verify` checks schemas, row invariants, live `StructureDataset`
   / eval-loader reads, and manifest hashes.
+
+#### Distillation shard curation
+
+`python -m tools.fold_data` also provides four predicted-structure curation commands (`distill.py`)
+emitting standalone `STRUCTURE_SCHEMA` v2 shard directories (`is_distillation=True`, per-atom
+`atom_plddt` in `[0, 1]`, AF3 `sampling_weight`) for flexible YAML `data.train` mixing via
+`InterleavedDataset`:
+
+- **`download-openproteinset <raw_dir>`:** Resumably syncs only `.pdb`/`.cif` (and `.gz`) files
+  from `s3://openfold/uniclust30/` via `aws s3 sync --no-sign-request`, skipping multi-TB MSA/HHR
+  alignments.
+- **`parse-distill <inputs...> <parsed_dir>`:** Streams loose directories and unextracted
+  `.tar`/`.tar.gz`/`.tgz`/`.zip` archives (deduplicating `.cif` > `.pdb`, chunkable via
+  `--num-chunks` / `--chunk-index`) through the shared `mmcif_parser.py` core into cached
+  `part-*.parquet` (`PART_SCHEMA`) and `meta-*.parquet` (`DISTILL_META_SCHEMA`) shards. Requires
+  an explicit `--plddt-scale` (`100.0` default, or `1.0`); `--ccd-index` is optional for canonical
+  AA/RNA/DNA polymers and enables full non-canonical ligand/modres tokenization when supplied.
+- **`build-distill <parsed_dir> <out_dir>`:** Fast re-filtering over cached `parsed_dir` with
+  AF2/OpenFold defaults (`--min-tokens 200`, `--max-tokens 1024`, `--min-mean-plddt 0.70`,
+  `--min-plddt70-frac 0.50`, `--min-chain-resolved-frac 0.70`, `--min-long-range-contacts 10`,
+  `--min-interface-contacts 0`), mandatory `--eval-screen-db` anti-leakage screening unless
+  `--skip-eval-screen` is passed (auto-detecting sibling `<eval_screen_db>/../casp15_16/` when
+  `casp15_16_40.fasta` is absent, supporting repeatable `--extra-monomer-eval-dir`, and requiring
+  `--ccd-index` if surviving candidates carry qualifying drug ligands against non-empty
+  `prot_ligand_pairs.parquet`), MMseqs2 clustering + AF3 weighting, bucket-shuffled
+  `train/shard-*.parquet` writing, `manifest.parquet`, `summary.json`, and `verify_dataset_dir`.
+- **`curate-distill <inputs...> --work-dir <work_dir> --out-dir <out_dir>`:** Chains
+  `parse-distill` (using `--parse-max-tokens`, default `5120`, so `<work_dir>/parsed` stays
+  uncropped for fast re-filtering) → `build-distill` (using `--max-tokens`, default `1024`) →
+  `verify`.
 
 ## Losses and training
 

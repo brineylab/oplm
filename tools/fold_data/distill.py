@@ -11,18 +11,22 @@ import math
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import zipfile
 import zlib
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import gemmi
 import numpy as np
 import pyarrow as pa
+import pyarrow.parquet as pq
 from tools.fold_data.ccd_index import load_ccd_index
+from tools.fold_data.clustering import cluster_sequences
 from tools.fold_data.mmcif_parser import _build_assembly_from_block
 from tools.fold_data.parse_stage import (
     PART_SCHEMA,
@@ -30,14 +34,29 @@ from tools.fold_data.parse_stage import (
     _write_text_atomic,
 )
 from tools.fold_data.schemas import AF3_CRYSTALLIZATION_AIDS, DISTILL_META_SCHEMA
+from tools.fold_data.splits import (
+    _clean_seq,
+    _is_qualifying_drug_ligand,
+    screen_against_eval_db,
+)
+from tools.fold_data.verify import verify_dataset_dir
+from tools.fold_data.weights import compute_af3_sampling_weights
+from tools.fold_data.writer import (
+    _align_to_schema,
+    _bucket_for_id,
+    _reset_dir,
+    _scan_part_schemas,
+    _write_shuffled_train_shards,
+)
 
+from oplm.data.build.manifest import write_manifest
 from oplm.fold.data.ccd import ReferenceConformers
-from oplm.fold.data.complex import complex_to_row
+from oplm.fold.data.complex import STRUCTURE_SCHEMA, complex_to_row
+from oplm.fold.data.vocab import MolType
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
     from concurrent.futures import Future
-    from pathlib import Path
 
     from tools.fold_data.schemas import CCDEntry
 
@@ -48,6 +67,8 @@ logger = logging.getLogger(__name__)
 _SUPPORTED_FORMATS: frozenset[str] = frozenset({"pdb", "pdb.gz", "cif", "cif.gz"})
 _VALID_PLDDT_SCALES: frozenset[float] = frozenset({1.0, 100.0})
 _PLDDT70_THRESHOLD: np.float32 = np.float32(0.70)
+_FLOAT32_EPS: float = 1e-6
+_MIN_LEN_CLUSTER: int = 10
 _FALLBACK_CHAIN_CHARS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 _FORMAT_RANK: dict[str, int] = {"pdb.gz": 0, "pdb": 1, "cif.gz": 2, "cif": 3}
 _CIF_RANK_MIN: int = 2
@@ -1026,3 +1047,671 @@ def download_openproteinset(
     _write_text_atomic(summary_path, json.dumps(summary, indent=2, sort_keys=True) + "\n")
     _write_text_atomic(success_path, completed_utc + "\n")
     return summary
+
+
+def _validate_build_distill_args(
+    *,
+    eval_screen_db: Path | None,
+    skip_eval_screen: bool,
+    extra_monomer_eval_dirs: Sequence[Path],
+    ccd_index_path: Path | None,
+    min_tokens: int,
+    max_tokens: int,
+    min_mean_plddt: float,
+    min_plddt70_frac: float,
+    min_chain_resolved_frac: float,
+    min_long_range_contacts: int,
+    min_interface_contacts: int,
+    cluster_protein_seq_id: float,
+    cluster_na_seq_id: float,
+    threads: int,
+    n_buckets: int,
+    train_row_group_size: int,
+    train_rows_per_shard: int,
+    seed: int,
+) -> None:
+    if eval_screen_db is None and not skip_eval_screen:
+        raise ValueError("eval_screen_db is required unless skip_eval_screen=True")
+    if not skip_eval_screen and eval_screen_db is not None and not eval_screen_db.is_dir():
+        raise FileNotFoundError(f"eval_screen_db directory not found: {eval_screen_db}")
+    if not skip_eval_screen:
+        for extra_dir in extra_monomer_eval_dirs:
+            if not extra_dir.exists():
+                raise FileNotFoundError(f"Extra monomer eval path not found: {extra_dir}")
+    if ccd_index_path is not None and not ccd_index_path.is_file():
+        raise FileNotFoundError(f"CCD index not found: {ccd_index_path}")
+    if min_tokens < 1:
+        raise ValueError(f"min_tokens must be >= 1; got {min_tokens}")
+    if max_tokens < min_tokens:
+        raise ValueError(f"max_tokens ({max_tokens}) must be >= min_tokens ({min_tokens})")
+    for name, val in (
+        ("min_mean_plddt", min_mean_plddt),
+        ("min_plddt70_frac", min_plddt70_frac),
+        ("min_chain_resolved_frac", min_chain_resolved_frac),
+    ):
+        if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+            raise ValueError(f"{name} must be finite and in [0.0, 1.0]; got {val}")
+    if min_long_range_contacts < 0:
+        raise ValueError(f"min_long_range_contacts must be >= 0; got {min_long_range_contacts}")
+    if min_interface_contacts < 0:
+        raise ValueError(f"min_interface_contacts must be >= 0; got {min_interface_contacts}")
+    for name, val in (
+        ("cluster_protein_seq_id", cluster_protein_seq_id),
+        ("cluster_na_seq_id", cluster_na_seq_id),
+    ):
+        if not math.isfinite(val) or not (0.0 < val <= 1.0):
+            raise ValueError(f"{name} must be finite and in (0.0, 1.0]; got {val}")
+    if threads < 1:
+        raise ValueError(f"threads must be >= 1; got {threads}")
+    if n_buckets < 1:
+        raise ValueError(f"n_buckets must be >= 1; got {n_buckets}")
+    if train_row_group_size < 1:
+        raise ValueError(f"train_row_group_size must be >= 1; got {train_row_group_size}")
+    if train_rows_per_shard < 1:
+        raise ValueError(f"train_rows_per_shard must be >= 1; got {train_rows_per_shard}")
+    if seed < 0:
+        raise ValueError(f"seed must be >= 0; got {seed}")
+
+
+def _load_distill_metas(meta_paths: Sequence[Path]) -> list[dict[str, Any]]:
+    required_cols = set(DISTILL_META_SCHEMA.names)
+    rows: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for path in meta_paths:
+        table = pq.read_table(path)
+        missing = sorted(required_cols - set(table.schema.names))
+        if missing:
+            raise ValueError(f"{path}: missing required DISTILL_META_SCHEMA columns: {missing}")
+        for row in table.to_pylist():
+            aid = str(row["id"])
+            if aid in seen_ids:
+                raise ValueError(f"Duplicate distillation entry id across metadata shards: {aid}")
+            seen_ids.add(aid)
+            rows.append(row)
+    return rows
+
+
+def _quality_drop_reason(
+    meta: Mapping[str, Any],
+    *,
+    min_tokens: int,
+    max_tokens: int,
+    min_mean_plddt: float,
+    min_plddt70_frac: float,
+    min_chain_resolved_frac: float,
+    min_long_range_contacts: int,
+    min_interface_contacts: int,
+) -> str | None:
+    num_tokens = int(meta["num_tokens"])
+    if num_tokens < min_tokens:
+        return "min_tokens"
+    if num_tokens > max_tokens:
+        return "max_tokens"
+
+    mean_plddt = float(meta["mean_plddt"])
+    if not math.isfinite(mean_plddt) or mean_plddt < min_mean_plddt - _FLOAT32_EPS:
+        return "min_mean_plddt"
+
+    plddt70_frac = float(meta["plddt70_frac"])
+    if not math.isfinite(plddt70_frac) or plddt70_frac < min_plddt70_frac - _FLOAT32_EPS:
+        return "min_plddt70_frac"
+
+    res_fracs = [float(x) for x in (meta["chain_resolved_frac"] or ())]
+    if not res_fracs or any(
+        not math.isfinite(f) or f < min_chain_resolved_frac - _FLOAT32_EPS for f in res_fracs
+    ):
+        return "min_chain_resolved_frac"
+
+    if min_long_range_contacts > 0:
+        protein_lr = [
+            int(lr)
+            for mt, lr in zip(
+                meta["chain_mol_types"], meta["chain_long_range_contacts"], strict=True
+            )
+            if int(mt) == int(MolType.PROTEIN)
+        ]
+        if protein_lr and max(protein_lr) < min_long_range_contacts:
+            return "min_long_range_contacts"
+
+    if min_interface_contacts > 0:
+        num_chains = int(meta["num_chains"])
+        max_iface = max((int(n) for n in (meta["contacting_pairs_n"] or ())), default=0)
+        if num_chains < 2 or max_iface < min_interface_contacts:
+            return "min_interface_contacts"
+
+    return None
+
+
+def _has_qualifying_drug_ligand(meta: Mapping[str, Any]) -> bool:
+    return any(
+        _is_qualifying_drug_ligand(str(ccd), int(heavy), bool(is_sacc))
+        for ccd, heavy, is_sacc in zip(
+            meta["ligand_ccds"],
+            meta["ligand_heavy_atoms"],
+            meta["ligand_is_saccharide"],
+            strict=True,
+        )
+    )
+
+
+def _build_distill_dataset_impl(
+    parsed_dir: Path,
+    out_dir: Path,
+    *,
+    eval_screen_db: Path | None,
+    skip_eval_screen: bool,
+    extra_monomer_eval_dirs: Sequence[Path],
+    ccd_index_path: Path | None,
+    min_tokens: int,
+    max_tokens: int,
+    min_mean_plddt: float,
+    min_plddt70_frac: float,
+    min_chain_resolved_frac: float,
+    min_long_range_contacts: int,
+    min_interface_contacts: int,
+    cluster_protein_seq_id: float,
+    cluster_na_seq_id: float,
+    mmseqs: str,
+    threads: int,
+    n_buckets: int,
+    train_row_group_size: int,
+    train_rows_per_shard: int,
+    seed: int,
+    force: bool,
+    max_train_rows_check: int = 128,
+    crop_size: int = 64,
+) -> dict[str, Any]:
+    _validate_build_distill_args(
+        eval_screen_db=eval_screen_db,
+        skip_eval_screen=skip_eval_screen,
+        extra_monomer_eval_dirs=extra_monomer_eval_dirs,
+        ccd_index_path=ccd_index_path,
+        min_tokens=min_tokens,
+        max_tokens=max_tokens,
+        min_mean_plddt=min_mean_plddt,
+        min_plddt70_frac=min_plddt70_frac,
+        min_chain_resolved_frac=min_chain_resolved_frac,
+        min_long_range_contacts=min_long_range_contacts,
+        min_interface_contacts=min_interface_contacts,
+        cluster_protein_seq_id=cluster_protein_seq_id,
+        cluster_na_seq_id=cluster_na_seq_id,
+        threads=threads,
+        n_buckets=n_buckets,
+        train_row_group_size=train_row_group_size,
+        train_rows_per_shard=train_rows_per_shard,
+        seed=seed,
+    )
+
+    success_path = out_dir / "_SUCCESS"
+    summary_path = out_dir / "summary.json"
+    if success_path.exists() and not force:
+        if summary_path.is_file():
+            existing = json.loads(summary_path.read_text(encoding="utf-8"))
+            return {**existing, "resumed_skip": True}
+        return {"resumed_skip": True}
+
+    meta_paths = sorted(parsed_dir.glob("meta-*.parquet"))
+    if not meta_paths:
+        raise FileNotFoundError(f"No meta-*.parquet shards found under {parsed_dir}")
+    part_paths = sorted(parsed_dir.glob("part-*.parquet"))
+    if not part_paths:
+        raise FileNotFoundError(f"No part-*.parquet shards found under {parsed_dir}")
+
+    prov_fields = _scan_part_schemas(part_paths)
+    train_schema = pa.schema(
+        [*STRUCTURE_SCHEMA, *prov_fields, pa.field("sampling_weight", pa.float32(), nullable=False)]
+    )
+
+    all_metas = _load_distill_metas(meta_paths)
+    filter_drops: dict[str, int] = {}
+    filtered_metas: list[dict[str, Any]] = []
+    for meta in all_metas:
+        reason = _quality_drop_reason(
+            meta,
+            min_tokens=min_tokens,
+            max_tokens=max_tokens,
+            min_mean_plddt=min_mean_plddt,
+            min_plddt70_frac=min_plddt70_frac,
+            min_chain_resolved_frac=min_chain_resolved_frac,
+            min_long_range_contacts=min_long_range_contacts,
+            min_interface_contacts=min_interface_contacts,
+        )
+        if reason is not None:
+            filter_drops[reason] = filter_drops.get(reason, 0) + 1
+        else:
+            filtered_metas.append(meta)
+
+    if not filtered_metas:
+        raise ValueError(
+            f"0 distillation candidates survived quality filtering "
+            f"(input={len(all_metas)}, filter_drops={dict(sorted(filter_drops.items()))})"
+        )
+
+    resolved_extra_eval_dirs: list[Path] = list(extra_monomer_eval_dirs)
+    casp_sibling_autodetected = False
+    if not skip_eval_screen and eval_screen_db is not None:
+        pl_screen_path = eval_screen_db / "prot_ligand_pairs.parquet"
+        if (
+            ccd_index_path is None
+            and pl_screen_path.is_file()
+            and pq.ParquetFile(pl_screen_path).metadata.num_rows > 0
+        ):
+            drug_cand_ids = [str(m["id"]) for m in filtered_metas if _has_qualifying_drug_ligand(m)]
+            if drug_cand_ids:
+                sample = drug_cand_ids[:5]
+                raise ValueError(
+                    f"ccd_index_path (--ccd-index) is required when screening candidates with "
+                    f"qualifying drug ligands against non-empty {pl_screen_path} "
+                    f"({len(drug_cand_ids)} candidates, e.g. {sample}); omitting it would "
+                    f"silently bypass Morgan-fingerprint Tanimoto >= 0.85 screening."
+                )
+
+        casp_fasta = eval_screen_db / "casp15_16_40.fasta"
+        sibling_casp = eval_screen_db.parent / "casp15_16"
+        if not casp_fasta.is_file() and sibling_casp.is_dir():
+            sibling_resolved = sibling_casp.resolve()
+            if not any(p.resolve() == sibling_resolved for p in resolved_extra_eval_dirs):
+                resolved_extra_eval_dirs.append(sibling_casp)
+                casp_sibling_autodetected = True
+
+    with tempfile.TemporaryDirectory(prefix="fold_distill_build_") as tmp_root_str:
+        tmp_root = Path(tmp_root_str)
+
+        excluded_ids: set[str] = set()
+        if not skip_eval_screen and eval_screen_db is not None:
+            filtered_meta_tmp = tmp_root / "filtered_meta.parquet"
+            pq.write_table(
+                pa.Table.from_pylist(filtered_metas, schema=DISTILL_META_SCHEMA),
+                filtered_meta_tmp,
+            )
+            excluded_ids = screen_against_eval_db(
+                [filtered_meta_tmp],
+                eval_screen_db,
+                tmp_root / "eval_screen",
+                extra_monomer_eval_dirs=resolved_extra_eval_dirs,
+                ccd_index_path=ccd_index_path,
+                mmseqs=mmseqs,
+                threads=threads,
+            )
+
+        kept_metas = [m for m in filtered_metas if str(m["id"]) not in excluded_ids]
+        eval_screen_dropped = len(filtered_metas) - len(kept_metas)
+        if not kept_metas:
+            raise ValueError(
+                f"0 distillation candidates survived eval screening "
+                f"(post_filter={len(filtered_metas)}, eval_screen_dropped={eval_screen_dropped})"
+            )
+
+        prot_seqs: dict[str, str] = {}
+        na_seqs: dict[str, str] = {}
+        prot_entities: dict[str, str] = {}
+        na_entities: dict[str, str] = {}
+        ligand_entities: set[str] = set()
+
+        for meta in kept_metas:
+            for mt_raw, seq_raw, ek_raw in zip(
+                meta["chain_mol_types"],
+                meta["chain_sequences"],
+                meta["chain_entity_keys"],
+                strict=True,
+            ):
+                mt = int(mt_raw)
+                seq = _clean_seq(str(seq_raw))
+                ek = str(ek_raw)
+                if mt == int(MolType.PROTEIN):
+                    if seq:
+                        prot_seqs[seq] = seq
+                    prot_entities[ek] = seq
+                elif mt in (int(MolType.DNA), int(MolType.RNA)):
+                    if seq:
+                        na_seqs[seq] = seq
+                    na_entities[ek] = seq
+                elif mt == int(MolType.LIGAND):
+                    ligand_entities.add(ek)
+
+        prot_clu = cluster_sequences(
+            prot_seqs,
+            tmp_root / "clu_prot",
+            min_seq_id=cluster_protein_seq_id,
+            dbtype=1,
+            min_len_mmseqs=_MIN_LEN_CLUSTER,
+            mmseqs=mmseqs,
+            threads=threads,
+        )
+        na_clu = cluster_sequences(
+            na_seqs,
+            tmp_root / "clu_na",
+            min_seq_id=cluster_na_seq_id,
+            dbtype=2,
+            min_len_mmseqs=_MIN_LEN_CLUSTER,
+            mmseqs=mmseqs,
+            threads=threads,
+        )
+
+        entity_clusters: dict[tuple[int, str], str] = {}
+        for ek, seq in prot_entities.items():
+            clu = prot_clu.get(seq, ek)
+            entity_clusters[(int(MolType.PROTEIN), ek)] = f"p:{clu}"
+        for ek, seq in na_entities.items():
+            clu = na_clu.get(seq, ek)
+            entity_clusters[(int(MolType.DNA), ek)] = f"n:{clu}"
+            entity_clusters[(int(MolType.RNA), ek)] = f"n:{clu}"
+        for ek in ligand_entities:
+            entity_clusters[(int(MolType.LIGAND), ek)] = f"l:{ek}"
+
+        weights = compute_af3_sampling_weights(kept_metas, entity_clusters)
+
+    # Clear stale outputs only after filtering, screening, clustering, and weighting succeed.
+    out_dir.mkdir(parents=True, exist_ok=True)
+    success_path.unlink(missing_ok=True)
+    summary_path.unlink(missing_ok=True)
+    (out_dir / "manifest.parquet").unlink(missing_ok=True)
+    _reset_dir(out_dir / "train")
+    for stale in out_dir.glob(".tmp_buckets_*"):
+        if stale.is_dir() and not stale.is_symlink():
+            shutil.rmtree(stale)
+        else:
+            stale.unlink(missing_ok=True)
+
+    train_dir = out_dir / "train"
+    existing_part_names = {p.name for p in part_paths}
+    needed_parts = {str(m["part_file"]) for m in kept_metas if m.get("part_file")}
+    scan_paths = (
+        [p for p in part_paths if p.name in needed_parts]
+        if needed_parts and needed_parts <= existing_part_names
+        else part_paths
+    )
+
+    matched_ids: set[str] = set()
+    with tempfile.TemporaryDirectory(prefix=".tmp_buckets_", dir=out_dir) as bucket_root_str:
+        bucket_dir = Path(bucket_root_str)
+        writers: dict[int, pq.ParquetWriter] = {}
+        try:
+            for part_path in scan_paths:
+                pf = pq.ParquetFile(part_path)
+                for rg_idx in range(pf.num_row_groups):
+                    rg_table = pf.read_row_group(rg_idx)
+                    ids = rg_table.column("id").to_pylist()
+                    bucket_indices: dict[int, list[int]] = {}
+                    bucket_weights: dict[int, list[float]] = {}
+                    for row_i, raw_id in enumerate(ids):
+                        aid = str(raw_id)
+                        weight = weights.get(aid)
+                        if weight is None:
+                            continue
+                        if aid in matched_ids:
+                            raise ValueError(f"Duplicate distillation entry id across parts: {aid}")
+                        matched_ids.add(aid)
+                        b = _bucket_for_id(aid, seed, n_buckets)
+                        bucket_indices.setdefault(b, []).append(row_i)
+                        bucket_weights.setdefault(b, []).append(float(weight))
+
+                    for b, indices in bucket_indices.items():
+                        sub = rg_table.take(pa.array(indices, type=pa.int64()))
+                        weight_arr = pa.array(bucket_weights[b], type=pa.float32())
+                        aligned = _align_to_schema(
+                            sub, train_schema, extra_arrays={"sampling_weight": weight_arr}
+                        )
+                        writer = writers.get(b)
+                        if writer is None:
+                            writer = pq.ParquetWriter(
+                                bucket_dir / f"bucket-{b:05d}.parquet",
+                                train_schema,
+                                compression="zstd",
+                            )
+                            writers[b] = writer
+                        writer.write_table(aligned)
+        finally:
+            for writer in writers.values():
+                writer.close()
+
+        missing_ids = sorted(set(weights) - matched_ids)
+        if missing_ids:
+            sample = missing_ids[:10]
+            raise ValueError(
+                f"{len(missing_ids)} surviving distillation IDs missing from {parsed_dir}: {sample}"
+            )
+
+        train_rows, train_shards = _write_shuffled_train_shards(
+            bucket_dir,
+            train_dir,
+            train_schema,
+            n_buckets=n_buckets,
+            train_row_group_size=train_row_group_size,
+            train_rows_per_shard=train_rows_per_shard,
+            seed=seed,
+        )
+
+    train_summary = {
+        "rows": train_rows,
+        "shards": train_shards,
+        "row_group_size": train_row_group_size,
+        "rows_per_shard": train_rows_per_shard,
+        "n_buckets": n_buckets,
+        "seed": seed,
+        "columns": list(train_schema.names),
+    }
+    _write_text_atomic(
+        train_dir / "summary.json", json.dumps(train_summary, indent=2, sort_keys=True) + "\n"
+    )
+
+    completed_utc = datetime.datetime.now(datetime.UTC).isoformat()
+    summary: dict[str, Any] = {
+        "completed_utc": completed_utc,
+        "parsed_dir": str(parsed_dir),
+        "eval_screen_db": (
+            None if skip_eval_screen or eval_screen_db is None else str(eval_screen_db)
+        ),
+        "skip_eval_screen": skip_eval_screen,
+        "extra_monomer_eval_dirs": [str(p) for p in resolved_extra_eval_dirs],
+        "casp_sibling_autodetected": casp_sibling_autodetected,
+        "filters": {
+            "min_tokens": min_tokens,
+            "max_tokens": max_tokens,
+            "min_mean_plddt": min_mean_plddt,
+            "min_plddt70_frac": min_plddt70_frac,
+            "min_chain_resolved_frac": min_chain_resolved_frac,
+            "min_long_range_contacts": min_long_range_contacts,
+            "min_interface_contacts": min_interface_contacts,
+        },
+        "clustering": {
+            "protein_seq_id": cluster_protein_seq_id,
+            "na_seq_id": cluster_na_seq_id,
+            "protein_clusters": len(set(prot_clu.values())),
+            "na_clusters": len(set(na_clu.values())),
+            "ligand_entities": len(ligand_entities),
+        },
+        "input_rows": len(all_metas),
+        "filter_drops": dict(sorted(filter_drops.items())),
+        "post_filter_rows": len(filtered_metas),
+        "eval_screen_dropped": eval_screen_dropped,
+        "train_rows": train_rows,
+        "train_shards": train_shards,
+        "seed": seed,
+        "n_buckets": n_buckets,
+        "train_row_group_size": train_row_group_size,
+        "train_rows_per_shard": train_rows_per_shard,
+    }
+    _write_text_atomic(summary_path, json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    write_manifest(out_dir)
+    verify_res = verify_dataset_dir(
+        out_dir,
+        max_train_rows_check=max_train_rows_check,
+        crop_size=crop_size,
+    )
+    _write_text_atomic(success_path, completed_utc + "\n")
+    return {**summary, "verify": verify_res}
+
+
+def build_distill_dataset(
+    parsed_dir: Path,
+    out_dir: Path,
+    *,
+    eval_screen_db: Path | None = None,
+    skip_eval_screen: bool = False,
+    extra_monomer_eval_dirs: Sequence[Path] = (),
+    ccd_index_path: Path | None = None,
+    min_tokens: int = 200,
+    max_tokens: int = 1024,
+    min_mean_plddt: float = 0.70,
+    min_plddt70_frac: float = 0.50,
+    min_chain_resolved_frac: float = 0.70,
+    min_long_range_contacts: int = 10,
+    min_interface_contacts: int = 0,
+    cluster_protein_seq_id: float = 0.40,
+    cluster_na_seq_id: float = 0.80,
+    mmseqs: str = "mmseqs",
+    threads: int = 8,
+    n_buckets: int = 256,
+    train_row_group_size: int = 512,
+    train_rows_per_shard: int = 8192,
+    seed: int = 42,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Filter cached ``parse-distill`` shards, decontaminate, weight, and write verified shards.
+
+    Applies AF2/OpenFold-style quality filters in deterministic order, screens surviving candidates
+    against ``eval_screen_db`` (automatically including sibling ``<eval_screen_db>/../casp15_16``
+    when ``casp15_16_40.fasta`` is absent, plus any ``extra_monomer_eval_dirs``), enforces the
+    missing-``ccd_index_path`` guard when surviving candidates carry qualifying drug ligands and
+    ``prot_ligand_pairs.parquet`` is non-empty, clusters entities via MMseqs2, computes AF3
+    ``sampling_weight`` values, bucket-shuffles rows into ``out_dir/train/shard-*.parquet``, writes
+    ``manifest.parquet`` and ``summary.json``, runs ``verify_dataset_dir(out_dir)``, and writes
+    ``_SUCCESS``.
+    """
+    return _build_distill_dataset_impl(
+        parsed_dir,
+        out_dir,
+        eval_screen_db=eval_screen_db,
+        skip_eval_screen=skip_eval_screen,
+        extra_monomer_eval_dirs=extra_monomer_eval_dirs,
+        ccd_index_path=ccd_index_path,
+        min_tokens=min_tokens,
+        max_tokens=max_tokens,
+        min_mean_plddt=min_mean_plddt,
+        min_plddt70_frac=min_plddt70_frac,
+        min_chain_resolved_frac=min_chain_resolved_frac,
+        min_long_range_contacts=min_long_range_contacts,
+        min_interface_contacts=min_interface_contacts,
+        cluster_protein_seq_id=cluster_protein_seq_id,
+        cluster_na_seq_id=cluster_na_seq_id,
+        mmseqs=mmseqs,
+        threads=threads,
+        n_buckets=n_buckets,
+        train_row_group_size=train_row_group_size,
+        train_rows_per_shard=train_rows_per_shard,
+        seed=seed,
+        force=force,
+    )
+
+
+def curate_distill_dataset(
+    inputs: Sequence[Path],
+    *,
+    work_dir: Path,
+    out_dir: Path,
+    source_name: str = "openproteinset",
+    ccd_index_path: Path | None = None,
+    plddt_scale: float = 100.0,
+    workers: int = 1,
+    rows_per_part: int = 2048,
+    max_chains: int = 64,
+    parse_max_tokens: int = 5120,
+    eval_screen_db: Path | None = None,
+    skip_eval_screen: bool = False,
+    extra_monomer_eval_dirs: Sequence[Path] = (),
+    min_tokens: int = 200,
+    max_tokens: int = 1024,
+    min_mean_plddt: float = 0.70,
+    min_plddt70_frac: float = 0.50,
+    min_chain_resolved_frac: float = 0.70,
+    min_long_range_contacts: int = 10,
+    min_interface_contacts: int = 0,
+    cluster_protein_seq_id: float = 0.40,
+    cluster_na_seq_id: float = 0.80,
+    mmseqs: str = "mmseqs",
+    threads: int = 8,
+    n_buckets: int = 256,
+    train_row_group_size: int = 512,
+    train_rows_per_shard: int = 8192,
+    seed: int = 42,
+    max_train_rows_check: int = 128,
+    crop_size: int = 64,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Run ``parse-distill -> build-distill -> verify`` while keeping cached ``work_dir/parsed``.
+
+    Separates ``parse_max_tokens`` (forwarded to :func:`run_parse_distill` so cached parsed
+    assemblies are not prematurely truncated) from ``max_tokens`` (forwarded to
+    :func:`build_distill_dataset` as a fast re-filterable upper bound).
+    """
+    validate_plddt_scale(plddt_scale)
+    _validate_build_distill_args(
+        eval_screen_db=eval_screen_db,
+        skip_eval_screen=skip_eval_screen,
+        extra_monomer_eval_dirs=extra_monomer_eval_dirs,
+        ccd_index_path=ccd_index_path,
+        min_tokens=min_tokens,
+        max_tokens=max_tokens,
+        min_mean_plddt=min_mean_plddt,
+        min_plddt70_frac=min_plddt70_frac,
+        min_chain_resolved_frac=min_chain_resolved_frac,
+        min_long_range_contacts=min_long_range_contacts,
+        min_interface_contacts=min_interface_contacts,
+        cluster_protein_seq_id=cluster_protein_seq_id,
+        cluster_na_seq_id=cluster_na_seq_id,
+        threads=threads,
+        n_buckets=n_buckets,
+        train_row_group_size=train_row_group_size,
+        train_rows_per_shard=train_rows_per_shard,
+        seed=seed,
+    )
+
+    parsed_dir = work_dir / "parsed"
+    parse_res = run_parse_distill(
+        inputs,
+        parsed_dir,
+        source_name=source_name,
+        ccd_index_path=ccd_index_path,
+        plddt_scale=plddt_scale,
+        workers=workers,
+        rows_per_part=rows_per_part,
+        max_chains=max_chains,
+        max_tokens=parse_max_tokens,
+        force=force,
+    )
+    build_res = _build_distill_dataset_impl(
+        parsed_dir,
+        out_dir,
+        eval_screen_db=eval_screen_db,
+        skip_eval_screen=skip_eval_screen,
+        extra_monomer_eval_dirs=extra_monomer_eval_dirs,
+        ccd_index_path=ccd_index_path,
+        min_tokens=min_tokens,
+        max_tokens=max_tokens,
+        min_mean_plddt=min_mean_plddt,
+        min_plddt70_frac=min_plddt70_frac,
+        min_chain_resolved_frac=min_chain_resolved_frac,
+        min_long_range_contacts=min_long_range_contacts,
+        min_interface_contacts=min_interface_contacts,
+        cluster_protein_seq_id=cluster_protein_seq_id,
+        cluster_na_seq_id=cluster_na_seq_id,
+        mmseqs=mmseqs,
+        threads=threads,
+        n_buckets=n_buckets,
+        train_row_group_size=train_row_group_size,
+        train_rows_per_shard=train_rows_per_shard,
+        seed=seed,
+        force=force,
+        max_train_rows_check=max_train_rows_check,
+        crop_size=crop_size,
+    )
+    if build_res.get("resumed_skip") or "verify" not in build_res:
+        verify_res = verify_dataset_dir(
+            out_dir,
+            max_train_rows_check=max_train_rows_check,
+            crop_size=crop_size,
+        )
+    else:
+        verify_res = build_res["verify"]
+    return {"parse": parse_res, "build": build_res, "verify": verify_res}

@@ -368,11 +368,33 @@ def _invert_hits(hits: Mapping[str, set[str]]) -> dict[str, set[str]]:
     return inverted
 
 
+def _read_extra_monomer_eval_seqs(extra_path: Path, idx: int) -> dict[str, str]:
+    if not extra_path.exists():
+        raise FileNotFoundError(f"Extra monomer eval path not found: {extra_path}")
+    shards = [extra_path] if extra_path.is_file() else sorted(extra_path.glob("*.parquet"))
+    records: dict[str, str] = {}
+    for shard in shards:
+        pf = pq.ParquetFile(shard)
+        missing = [col for col in ("id", "protein_sequences") if col not in pf.schema_arrow.names]
+        if missing:
+            raise ValueError(f"{shard}: missing required monomer eval columns: {missing}")
+        table = pf.read(columns=["id", "protein_sequences"])
+        ids = table.column("id").to_pylist()
+        seqs_col = table.column("protein_sequences").to_pylist()
+        for row_id, seqs in zip(ids, seqs_col, strict=True):
+            for c_idx, raw_seq in enumerate(seqs or ()):
+                seq = _clean_seq(str(raw_seq or ""))
+                if seq:
+                    records[f"extra{idx}:{row_id}:{c_idx}"] = seq
+    return records
+
+
 def screen_against_eval_db(
     meta_paths: Sequence[Path],
     eval_screen_db_dir: Path,
     workdir: Path,
     *,
+    extra_monomer_eval_dirs: Sequence[Path] = (),
     ccd_index_path: Path | None = None,
     mmseqs: str = "mmseqs",
     threads: int = 8,
@@ -381,7 +403,9 @@ def screen_against_eval_db(
 
     Applies cohort-specific screening so unrelated antibody frameworks on unseen antigens are not
     falsely excluded, and protein–ligand entries are excluded only when both protein identity
-    ``>= 40%`` and ligand fingerprint Tanimoto ``>= 0.85`` (or identical CCD code) hold.
+    ``>= 40%`` and ligand fingerprint Tanimoto ``>= 0.85`` (or identical CCD code) hold. Also
+    screens proteins at ``>= 40%`` against ``eval_screen_db_dir / "casp15_16_40.fasta"`` (when
+    present) and any ``STRUCTURE_SCHEMA`` v2 shards in ``extra_monomer_eval_dirs``.
     """
     if not meta_paths:
         return set()
@@ -421,6 +445,13 @@ def screen_against_eval_db(
 
     # 1. Monomer >= 40% (eval target as query so predicate matches forward screening)
     mono_targets = _read_fasta(eval_screen_db_dir / "monomer_40.fasta")
+    casp_targets = _read_fasta(eval_screen_db_dir / "casp15_16_40.fasta")
+    for header, seq in casp_targets.items():
+        clean = _clean_seq(seq)
+        if clean:
+            mono_targets[f"casp:{header}"] = clean
+    for idx, extra_dir in enumerate(extra_monomer_eval_dirs):
+        mono_targets.update(_read_extra_monomer_eval_seqs(extra_dir, idx))
     if mono_targets and cand_prot_seqs:
         hits = _invert_hits(
             find_homologous_hits(
