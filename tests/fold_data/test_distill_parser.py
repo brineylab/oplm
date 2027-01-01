@@ -243,6 +243,7 @@ def _assert_distill_roundtrip(entry: ParsedDistillEntry) -> None:
     assert set(entry.meta.keys()) == set(DISTILL_META_SCHEMA.names)
     assert entry.meta["part_file"] == ""
     assert entry.meta["part_row"] == -1
+    assert entry.meta["method"] == "PREDICTED"
 
     ex = featurize_complex(rt)
     assert ex.features.num_tokens == entry.complex.num_tokens
@@ -688,38 +689,60 @@ def test_plddt_scale_validation_low_bfactors_and_token_center_averaging(tmp_path
     assert res_tg.meta["plddt70_frac"] == pytest.approx(0.50, abs=1e-5)
     assert res_tg.meta["chain_mean_plddt"] == pytest.approx([0.70], abs=1e-5)
     assert res_tg.meta["chain_plddt70_frac"] == pytest.approx([0.50], abs=1e-5)
+    assert res_tg.meta["method"] == "PREDICTED"
 
-    # Out-of-range b_iso (90.0 with plddt_scale=1.0) -> "invalid_plddt"
-    assert (
-        parse_predicted_structure_bytes(
-            trp_gly_cif, "cif", entry_id="bad_scale", conformers=conformers, plddt_scale=1.0
-        )
-        == "invalid_plddt"
+    # Finite out-of-range b_iso values clip to [0.0, 1.0] (100.5 -> 1.0, -5.0 -> 0.0 at scale 100;
+    # 1.05 -> 1.0 at scale 1.0).
+    clip_cif = _build_chain_cif(
+        conformers,
+        [("TRP", 90.0, 1.0), ("GLY", 50.0, 1.0), ("TRP", 90.0, 1.0), ("GLY", 50.0, 1.0)],
+        atom_overrides={(1, "CA"): (1.0, 100.5), (2, "CA"): (1.0, -5.0)},
     )
+    res_clip = parse_predicted_structure_bytes(
+        clip_cif, "cif", entry_id="clip_100", conformers=conformers, plddt_scale=100.0
+    )
+    assert isinstance(res_clip, ParsedDistillEntry)
+    assert res_clip.complex.atom_plddt[int(res_clip.complex.token_center_atom[0])] == pytest.approx(
+        1.0
+    )
+    assert res_clip.complex.atom_plddt[int(res_clip.complex.token_center_atom[1])] == pytest.approx(
+        0.0
+    )
+    assert bool(np.all((res_clip.complex.atom_plddt >= 0.0) & (res_clip.complex.atom_plddt <= 1.0)))
 
-    # 4. NaN B-factor on a resolved atom -> "invalid_plddt"
+    clip_scale1_cif = _build_chain_cif(
+        conformers,
+        [("ALA", 1.05, 1.0), ("GLY", -0.20, 1.0), ("SER", 0.80, 1.0), ("VAL", 0.60, 1.0)],
+    )
+    res_clip1 = parse_predicted_structure_bytes(
+        clip_scale1_cif, "cif", entry_id="clip_1", conformers=conformers, plddt_scale=1.0
+    )
+    assert isinstance(res_clip1, ParsedDistillEntry)
+    assert res_clip1.complex.atom_plddt[
+        int(res_clip1.complex.token_center_atom[0])
+    ] == pytest.approx(1.0)
+    assert res_clip1.complex.atom_plddt[
+        int(res_clip1.complex.token_center_atom[1])
+    ] == pytest.approx(0.0)
+
+    # 4. Non-finite B-factors (nan, inf, -inf) on a resolved atom -> "invalid_plddt"
     nan_resolved_cif = _build_chain_cif(
         conformers,
         [("TRP", 90.0, 1.0), ("GLY", 50.0, 1.0), ("TRP", 90.0, 1.0), ("GLY", 50.0, 1.0)],
         atom_overrides={(1, "CA"): (1.0, "nan")},
     )
-    assert (
-        parse_predicted_structure_bytes(
-            nan_resolved_cif, "cif", entry_id="nan_atom", conformers=conformers
+    for bad_token in ("nan", "inf", "-inf", "1e40", "-1e40"):
+        bad_cif = _build_chain_cif(
+            conformers,
+            [("TRP", 90.0, 1.0), ("GLY", 50.0, 1.0), ("TRP", 90.0, 1.0), ("GLY", 50.0, 1.0)],
+            atom_overrides={(1, "CA"): (1.0, bad_token)},
         )
-        == "invalid_plddt"
-    )
-
-    # Negative B-factor on a resolved atom -> "invalid_plddt"
-    neg_b_cif = _build_chain_cif(
-        conformers,
-        [("TRP", 90.0, 1.0), ("GLY", 50.0, 1.0), ("TRP", 90.0, 1.0), ("GLY", 50.0, 1.0)],
-        atom_overrides={(2, "CA"): (1.0, -5.0)},
-    )
-    assert (
-        parse_predicted_structure_bytes(neg_b_cif, "cif", entry_id="neg_b", conformers=conformers)
-        == "invalid_plddt"
-    )
+        assert (
+            parse_predicted_structure_bytes(
+                bad_cif, "cif", entry_id=f"nonfinite_{bad_token}", conformers=conformers
+            )
+            == "invalid_plddt"
+        )
 
     # 5. occ=0.0 unresolved atom gets atom_plddt == 0.0 and is excluded from token-center averages
     # Residue 5 (ALA) has CA occ=0.0 with NaN B-factor (and CB occ=1.0 b=90.0).

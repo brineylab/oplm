@@ -211,7 +211,7 @@ def parse_predicted_structure_bytes(
             pdb_id=entry_id,
             release_date=None,
             resolution=None,
-            method=None,
+            method="PREDICTED",
             is_distillation=True,
             plddt_scale=scale,
             use_assembly_gen=False,

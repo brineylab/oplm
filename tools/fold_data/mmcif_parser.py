@@ -2134,9 +2134,7 @@ def _build_assembly_from_block(
         if resolved_b.size > 0:
             if not bool(np.all(np.isfinite(resolved_b))):
                 return "invalid_plddt"
-            scaled = resolved_b.astype(np.float64) / float(plddt_scale)
-            if bool(np.any((scaled < 0.0) | (scaled > 1.0))):
-                return "invalid_plddt"
+            scaled = np.clip(resolved_b.astype(np.float64) / float(plddt_scale), 0.0, 1.0)
             atom_plddt[atom_resolved] = scaled.astype(np.float32)
     else:
         atom_plddt = atom_resolved.astype(np.float32)
