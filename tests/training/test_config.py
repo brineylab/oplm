@@ -1009,6 +1009,49 @@ def test_fold_run_config_m2_crop_and_loss_weight_defaults_and_validation() -> No
     assert proof.fold.interface_prob == 0.4
 
 
+def test_fold_run_config_clash_defaults_roundtrip_and_validation(tmp_path: Path) -> None:
+    """FoldRunConfig clash knobs default safely, round-trip YAML, and validate bounds."""
+    from oplm.config import FoldRunConfig
+
+    defaults = FoldRunConfig()
+    assert defaults.loss_clash == 0.0
+    assert defaults.clash_sigma_threshold == 1.5
+    assert defaults.clash_overlap_tolerance == 1.2
+
+    zero_ok = FoldRunConfig(loss_clash=0.0, clash_overlap_tolerance=0.0, clash_sigma_threshold=0.1)
+    assert (zero_ok.loss_clash, zero_ok.clash_overlap_tolerance, zero_ok.clash_sigma_threshold) == (
+        0.0,
+        0.0,
+        0.1,
+    )
+
+    cfg = load_config(
+        [
+            "fold.loss_clash=0.5",
+            "fold.clash_sigma_threshold=2.0",
+            "fold.clash_overlap_tolerance=1.0",
+        ]
+    )
+    assert cfg.fold is not None
+    assert cfg.fold.loss_clash == 0.5
+    assert cfg.fold.clash_sigma_threshold == 2.0
+    assert cfg.fold.clash_overlap_tolerance == 1.0
+
+    path = tmp_path / "fold_clash.yaml"
+    path.write_text(serialize_config(cfg))
+    reloaded = load_config(["--config", str(path)])
+    assert reloaded.fold == cfg.fold
+
+    for field_name in ("loss_clash", "clash_overlap_tolerance"):
+        for bad in (True, False, float("nan"), float("inf"), float("-inf"), -0.1):
+            with pytest.raises(ValueError, match=field_name):
+                FoldRunConfig(**{field_name: bad})  # type: ignore[arg-type]
+
+    for bad in (True, False, float("nan"), float("inf"), float("-inf"), 0.0, -0.5):
+        with pytest.raises(ValueError, match="clash_sigma_threshold"):
+            FoldRunConfig(clash_sigma_threshold=bad)  # type: ignore[arg-type]
+
+
 # --- token mode (train.tokens_per_step / train.batch_tokens) ---------------------
 
 

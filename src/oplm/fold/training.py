@@ -359,6 +359,7 @@ class FoldTask:
                 dna_mse=run.dna_mse_weight,
                 rna_mse=run.rna_mse_weight,
                 ligand_mse=run.ligand_mse_weight,
+                clash=run.loss_clash,
             ),
             min_distillation_plddt=run.min_distillation_plddt,
             freeze_trunk=run.freeze_trunk,
@@ -366,6 +367,8 @@ class FoldTask:
             interaction_single_site_prob=run.interaction_single_site_prob,
             interaction_random_site_prob=run.interaction_random_site_prob,
             interaction_contact_prob=run.interaction_contact_prob,
+            clash_sigma_threshold=run.clash_sigma_threshold,
+            clash_overlap_tolerance=run.clash_overlap_tolerance,
         )
         self._seed = cfg.train.seed
         self._accum = cfg.train.gradient_accumulation_steps

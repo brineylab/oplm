@@ -1323,3 +1323,56 @@ def test_trainer_all_atom_multimer_overfit_and_resume(
     resumed.train()
     assert first_task.ids + second_task.ids == full_task.ids
     assert int(resumed._ema.n_averaged) == 4
+
+
+def test_fold_task_wires_clash_settings_and_stage2_init_from(
+    tmp_path: Path, fixture_dataset: Path, lm_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FoldTask propagates clash knobs and Stage-2 init_from loads a Stage-1 head cleanly."""
+    from accelerate import PartialState
+
+    configure_accelerator_device("cpu", monkeypatch)
+    PartialState(cpu=True)
+
+    stage1_cfg = tiny_fold_run_cfg(tmp_path / "stage1", fixture_dataset, lm_dir, batch_size=1)
+    assert stage1_cfg.fold is not None
+    assert stage1_cfg.fold.loss_clash == 0.0
+    assert stage1_cfg.fold.clash_sigma_threshold == 1.5
+    assert stage1_cfg.fold.clash_overlap_tolerance == 1.2
+
+    stage1_task = FoldTask()
+    stage1_model = stage1_task.build_model(stage1_cfg, None)
+    assert stage1_task.settings.weights.clash == 0.0
+    assert stage1_task.settings.clash_sigma_threshold == 1.5
+    assert stage1_task.settings.clash_overlap_tolerance == 1.2
+
+    stage1_dir = tmp_path / "stage1_hf"
+    stage1_model.save_pretrained(stage1_dir)
+
+    stage2_cfg = tiny_fold_run_cfg(tmp_path / "stage2", fixture_dataset, lm_dir, batch_size=1)
+    assert stage2_cfg.fold is not None
+    stage2_cfg.fold.loss_clash = 1.0
+    stage2_cfg.fold.clash_sigma_threshold = 2.0
+    stage2_cfg.fold.clash_overlap_tolerance = 1.2
+    stage2_cfg.fold.diffusion_samples = 2
+    stage2_cfg.fold.confidence_rollout_steps = 1
+
+    stage2_task = FoldTask()
+    stage2_model = stage2_task.build_model(stage2_cfg, stage1_dir)
+    assert stage2_task.settings.weights.clash == 1.0
+    assert stage2_task.settings.clash_sigma_threshold == 2.0
+    assert stage2_task.settings.clash_overlap_tolerance == 1.2
+    for key, tensor in stage1_model.state_dict().items():
+        assert torch.equal(tensor, stage2_model.state_dict()[key]), key
+
+    batch = next(iter(stage2_task.build_dataloader(stage2_cfg)))
+    result = stage2_task.step(stage2_model, batch)
+    assert torch.isfinite(result.loss)
+    assert "clash" in result.metrics
+    assert math.isfinite(result.metrics["clash"]) and result.metrics["clash"] >= 0.0
+    result.loss.backward()
+    assert all(
+        p.grad is not None and torch.isfinite(p.grad).all()
+        for p in stage2_model.parameters()
+        if p.requires_grad
+    )
