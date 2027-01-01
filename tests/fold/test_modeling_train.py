@@ -954,6 +954,9 @@ def _make_two_chain_complex(
     entry_id: str,
     shift: tuple[float, float, float],
     unresolved_b_slice: slice | None = None,
+    is_distillation: bool = False,
+    plddt_a: float | None = None,
+    plddt_b: float | None = None,
 ) -> MolecularComplex:
     """Duplicate a real protein fragment into two distinct protein chains A and B."""
     L = prot.num_tokens
@@ -962,12 +965,22 @@ def _make_two_chain_complex(
     res_b = prot.atom_resolved.copy()
     if unresolved_b_slice is not None:
         res_b[unresolved_b_slice] = False
+    atom_plddt_a = (
+        prot.atom_plddt
+        if plddt_a is None
+        else np.full(prot.atom_plddt.shape, plddt_a, dtype=np.float32)
+    )
+    atom_plddt_b = (
+        prot.atom_plddt
+        if plddt_b is None
+        else np.full(prot.atom_plddt.shape, plddt_b, dtype=np.float32)
+    )
     offset = np.asarray(shift, dtype=np.float32)
     seq = prot.chains[0].protein_sequence
     empty_i32 = np.zeros(0, dtype=np.int32)
     return MolecularComplex(
         id=entry_id,
-        is_distillation=False,
+        is_distillation=is_distillation,
         token_res_type=np.concatenate([prot.token_res_type, prot.token_res_type]),
         token_mol_type=np.concatenate([prot.token_mol_type, prot.token_mol_type]),
         token_asym_id=np.concatenate([np.zeros(L, dtype=np.int32), np.ones(L, dtype=np.int32)]),
@@ -985,7 +998,7 @@ def _make_two_chain_complex(
         token_lm_pos=np.concatenate([prot.token_lm_pos, prot.token_lm_pos]),
         atom_coords=np.concatenate([prot.atom_coords, prot.atom_coords + offset], axis=0),
         atom_resolved=np.concatenate([prot.atom_resolved, res_b]),
-        atom_plddt=np.concatenate([prot.atom_plddt, prot.atom_plddt]),
+        atom_plddt=np.concatenate([atom_plddt_a, atom_plddt_b]),
         atom_element=np.concatenate([prot.atom_element, prot.atom_element]),
         atom_charge=np.concatenate([prot.atom_charge, prot.atom_charge]),
         atom_name_chars=np.concatenate([prot.atom_name_chars, prot.atom_name_chars], axis=0),
@@ -1019,10 +1032,10 @@ def test_train_settings_clash_defaults_positional_and_validation() -> None:
             TrainSettings(clash_overlap_tolerance=bad)  # type: ignore[arg-type]
 
 
-def test_clash_loss_low_sigma_gating_unresolved_atoms_and_weight_scaling(
+def test_clash_loss_low_sigma_gating_coord_mask_and_weight_scaling(
     parsed: Callable[[str], MolecularComplex], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Low-sigma gating, unresolved atom_mask inclusion, weight scaling, and freeze/zero skip."""
+    """Low-sigma gating, coord_mask filtering (unresolved + distillation pLDDT), weight scaling."""
     import oplm.fold.modeling_fold as modeling
 
     prot4 = parsed("1crn").select_tokens(np.arange(4))
@@ -1030,7 +1043,6 @@ def test_clash_loss_low_sigma_gating_unresolved_atoms_and_weight_scaling(
         prot4, entry_id="clash_overlap", shift=(0.1, 0.0, 0.0), unresolved_b_slice=slice(0, 2)
     )
     ex_overlap = featurize_complex(overlap_cplx)
-    # Confirm batch contains at least one resolved=False, atom_mask=True heavy atom.
     unres_heavy = (
         ~ex_overlap.targets.resolved
         & ex_overlap.features.atom_mask
@@ -1053,19 +1065,21 @@ def test_clash_loss_low_sigma_gating_unresolved_atoms_and_weight_scaling(
         confidence=0.0,
         clash=clash_weight,
     )
+    clash_settings = TrainSettings(
+        diffusion_samples=2,
+        diffusion_microbatch=2,
+        confidence_rollout_steps=1,
+        weights=only_clash_weights,
+        clash_sigma_threshold=1.5,
+        clash_overlap_tolerance=1.2,
+    )
 
+    # Resolved overlapping chains incur positive clash, exact weight scaling, and finite grads.
     torch.manual_seed(0)
     out = model(
         ex_overlap.features,
         targets=ex_overlap.targets,
-        train=TrainSettings(
-            diffusion_samples=2,
-            diffusion_microbatch=2,
-            confidence_rollout_steps=1,
-            weights=only_clash_weights,
-            clash_sigma_threshold=1.5,
-            clash_overlap_tolerance=1.2,
-        ),
+        train=clash_settings,
         num_loops=1,
     )
     assert out.metrics["clash"] > 0.0
@@ -1091,20 +1105,13 @@ def test_clash_loss_low_sigma_gating_unresolved_atoms_and_weight_scaling(
     out_tight = model(
         ex_overlap.features,
         targets=ex_overlap.targets,
-        train=TrainSettings(
-            diffusion_samples=2,
-            diffusion_microbatch=2,
-            confidence_rollout_steps=1,
-            weights=only_clash_weights,
-            clash_sigma_threshold=1.5,
-            clash_overlap_tolerance=0.0,
-        ),
+        train=dataclasses.replace(clash_settings, clash_overlap_tolerance=0.0),
         num_loops=1,
     )
     assert out_tight.metrics["clash"] > out.metrics["clash"]
 
-    # Review Focus 5: unresolved heavy atoms (resolved=False, atom_mask=True) still incur clash
-    # loss when they overlap another chain at low sigma (would be 0 if res_s/coord_mask were used).
+    # Unresolved Chain B shifted 50 Å away: mask_unresolved_coords teleports its atoms to Chain A's
+    # centroid, so coord_mask must exclude them to avoid synthetic centroid clashes.
     prot2 = parsed("1crn").select_tokens(np.arange(2))
     unres_cplx = _make_two_chain_complex(
         prot2,
@@ -1118,24 +1125,68 @@ def test_clash_loss_low_sigma_gating_unresolved_atoms_and_weight_scaling(
     out_unres = model(
         ex_unres.features,
         targets=ex_unres.targets,
-        train=TrainSettings(
-            diffusion_samples=2,
-            diffusion_microbatch=2,
-            confidence_rollout_steps=1,
-            weights=only_clash_weights,
-            clash_sigma_threshold=1.5,
-            clash_overlap_tolerance=1.2,
-        ),
+        train=clash_settings,
         num_loops=1,
     )
-    assert out_unres.metrics["clash"] > 0.0
+    assert out_unres.metrics["clash"] == 0.0
+    assert out_unres.loss.item() == 0.0
+    out_unres.loss.backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+
+    # Distillation complex: low-pLDDT Chain B (< min_distillation_plddt) is also collapsed onto the
+    # centroid by mask_unresolved_coords and must yield clash == 0.0, whereas raising Chain B pLDDT
+    # >= min_distillation_plddt on the same overlapping chains yields clash > 0.0.
+    distill_low = featurize_complex(
+        _make_two_chain_complex(
+            prot2,
+            entry_id="clash_distill_low_plddt",
+            shift=(0.1, 0.0, 0.0),
+            is_distillation=True,
+            plddt_a=0.95,
+            plddt_b=0.30,
+        )
+    )
+    model.zero_grad(set_to_none=True)
+    torch.manual_seed(0)
+    out_distill_low = model(
+        distill_low.features,
+        targets=distill_low.targets,
+        train=clash_settings,
+        num_loops=1,
+    )
+    assert out_distill_low.metrics["clash"] == 0.0
+    assert out_distill_low.loss.item() == 0.0
+    out_distill_low.loss.backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+
+    distill_high = featurize_complex(
+        _make_two_chain_complex(
+            prot2,
+            entry_id="clash_distill_high_plddt",
+            shift=(0.1, 0.0, 0.0),
+            is_distillation=True,
+            plddt_a=0.95,
+            plddt_b=0.95,
+        )
+    )
+    model.zero_grad(set_to_none=True)
+    torch.manual_seed(0)
+    out_distill_high = model(
+        distill_high.features,
+        targets=distill_high.targets,
+        train=clash_settings,
+        num_loops=1,
+    )
+    assert out_distill_high.metrics["clash"] > 0.0
     torch.testing.assert_close(
-        out_unres.loss,
-        torch.tensor(clash_weight * out_unres.metrics["clash"], dtype=out_unres.loss.dtype),
+        out_distill_high.loss,
+        torch.tensor(
+            clash_weight * out_distill_high.metrics["clash"], dtype=out_distill_high.loss.dtype
+        ),
         atol=1e-5,
         rtol=1e-5,
     )
-    out_unres.loss.backward()
+    out_distill_high.loss.backward()
     assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
 
     # Threshold below sigma (0.293 > 0.1) gates clash to exact 0.0 while keeping backward() intact.
@@ -1144,14 +1195,7 @@ def test_clash_loss_low_sigma_gating_unresolved_atoms_and_weight_scaling(
     out_gated = model(
         ex_overlap.features,
         targets=ex_overlap.targets,
-        train=TrainSettings(
-            diffusion_samples=2,
-            diffusion_microbatch=2,
-            confidence_rollout_steps=1,
-            weights=only_clash_weights,
-            clash_sigma_threshold=0.1,
-            clash_overlap_tolerance=1.2,
-        ),
+        train=dataclasses.replace(clash_settings, clash_sigma_threshold=0.1),
         num_loops=1,
     )
     assert out_gated.metrics["clash"] == 0.0
@@ -1191,3 +1235,39 @@ def test_clash_loss_low_sigma_gating_unresolved_atoms_and_weight_scaling(
         num_loops=1,
     )
     assert out_freeze.metrics["clash"] == 0.0
+
+
+def test_clash_loss_with_edr_and_microbatch_checkpointing(
+    parsed: Callable[[str], MolecularComplex],
+) -> None:
+    """w.clash > 0 works under EDR sigma sorting and diffusion_microbatch < diffusion_samples."""
+    prot4 = parsed("1crn").select_tokens(np.arange(4))
+    ex_overlap = featurize_complex(
+        _make_two_chain_complex(prot4, entry_id="clash_edr_overlap", shift=(0.1, 0.0, 0.0))
+    )
+    ex_mono = featurize_complex(prot4)
+    mixed = collate_examples([ex_overlap, ex_mono], crop_size=32)
+
+    model = _model(
+        edr_enabled=True,
+        edr_sigma_threshold=1.5,
+        edr_eval_passes=2,
+        train_noise_log_mean=-2.5,
+        train_noise_log_std=1.5,
+    )
+    settings = TrainSettings(
+        diffusion_samples=4,
+        diffusion_microbatch=2,
+        confidence_rollout_steps=1,
+        weights=LossWeights(clash=1.0, confidence=1e-4),
+        clash_sigma_threshold=1.5,
+        clash_overlap_tolerance=1.2,
+    )
+    torch.manual_seed(0)
+    out = model(mixed.features, targets=mixed.targets, train=settings, num_loops=1)
+    assert torch.isfinite(out.loss)
+    assert math.isfinite(out.metrics["clash"]) and out.metrics["clash"] >= 0.0
+    out.loss.backward()
+    missing = [n for n, p in model.named_parameters() if p.grad is None]
+    assert not missing, missing
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters())

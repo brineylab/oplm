@@ -1353,7 +1353,7 @@ def test_fold_task_wires_clash_settings_and_stage2_init_from(
     assert stage2_cfg.fold is not None
     stage2_cfg.fold.loss_clash = 1.0
     stage2_cfg.fold.clash_sigma_threshold = 2.0
-    stage2_cfg.fold.clash_overlap_tolerance = 1.2
+    stage2_cfg.fold.clash_overlap_tolerance = 1.0
     stage2_cfg.fold.diffusion_samples = 2
     stage2_cfg.fold.confidence_rollout_steps = 1
 
@@ -1361,7 +1361,7 @@ def test_fold_task_wires_clash_settings_and_stage2_init_from(
     stage2_model = stage2_task.build_model(stage2_cfg, stage1_dir)
     assert stage2_task.settings.weights.clash == 1.0
     assert stage2_task.settings.clash_sigma_threshold == 2.0
-    assert stage2_task.settings.clash_overlap_tolerance == 1.2
+    assert stage2_task.settings.clash_overlap_tolerance == 1.0
     for key, tensor in stage1_model.state_dict().items():
         assert torch.equal(tensor, stage2_model.state_dict()[key]), key
 

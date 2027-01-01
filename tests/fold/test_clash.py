@@ -339,6 +339,26 @@ def test_clash_loss_exact_hinge_and_monotonic_heavy_atom_normalization() -> None
     torch.testing.assert_close(loss_3_far, torch.tensor([0.80 / 3.0]), atol=1e-5, rtol=1e-5)
     assert float(loss_3_far.item()) < float(loss_3_near.item())
 
+    # Adding a hydrogen (ref_element == 1) or masked-out (atom_mask == False) heavy atom near
+    # chain 0 leaves both the numerator and N_heavy=2 unchanged (loss stays exact 0.40).
+    coords_extra = torch.tensor([[[0.0, 0.0, 0.0], [1.40, 0.0, 0.0], [0.50, 0.0, 0.0]]])
+    loss_with_h = clash_loss(coords_extra, asym_3, a2t_3, mask_3, torch.tensor([[6, 6, 1]]))
+    torch.testing.assert_close(loss_with_h, torch.tensor([0.40]), atol=1e-5, rtol=1e-5)
+
+    loss_with_masked_heavy = clash_loss(
+        coords_extra, asym_3, a2t_3, torch.tensor([[True, True, False]]), elem_3
+    )
+    torch.testing.assert_close(loss_with_masked_heavy, torch.tensor([0.40]), atol=1e-5, rtol=1e-5)
+
+    loss_with_both = clash_loss(
+        torch.tensor([[[0.0, 0.0, 0.0], [1.40, 0.0, 0.0], [0.50, 0.0, 0.0], [0.40, 0.0, 0.0]]]),
+        torch.tensor([[0, 1, 1, 1]]),
+        torch.tensor([[0, 1, 2, 3]]),
+        torch.tensor([[True, True, True, False]]),
+        torch.tensor([[6, 6, 1, 6]]),
+    )
+    torch.testing.assert_close(loss_with_both, torch.tensor([0.40]), atol=1e-5, rtol=1e-5)
+
 
 def test_clash_loss_thresholds_bonds_hydrogens_and_tile_parity() -> None:
     asym = torch.tensor([[0, 1]])
@@ -515,38 +535,42 @@ def test_clash_loss_coincident_atoms_sample_mask_broadcast_and_empty_autograd() 
     loss_coinc.sum().backward()
     assert coinc.grad is not None and torch.isfinite(coinc.grad).all()
 
-    # Review Focus 2: broadcast (B=2, ...) features to (N=6, A, 3) coords with sample_mask.
+    # Review Focus 2: broadcast (B=2, ...) distinct chain/element layouts to (N=6, A=3, 3) coords
+    # with active sample_mask rows in BOTH b=0 (rows 0, 1) and b=1 (row 4). Active rows 1 and 4
+    # distinguish repeat_interleave ([b0, b0, b0, b1, b1, b1]) from repeat ([b0, b1, ...]):
+    # - b=0: asym=[0, 1, 1], elem=[6, 6, 8] -> pair (0, 1) is inter-chain C-C (thresh=2.20), N=3
+    # - b=1: asym=[0, 0, 1], elem=[7, 8, 8] -> pair (1, 2) is inter-chain O-O (thresh=1.84), N=3
     B, S = 2, 3
     N = B * S
     base_coords = torch.tensor(
         [
-            [[0.0, 0.0, 0.0], [1.40, 0.0, 0.0]],  # b=0, s=0 (masked in)  -> 0.40
-            [[0.0, 0.0, 0.0], [1.00, 0.0, 0.0]],  # b=0, s=1 (masked out) -> 0.0
-            [[0.0, 0.0, 0.0], [1.80, 0.0, 0.0]],  # b=0, s=2 (masked in)  -> 0.20
-            [[0.0, 0.0, 0.0], [1.20, 0.0, 0.0]],  # b=1, s=0 (masked out) -> 0.0
-            [[0.0, 0.0, 0.0], [1.20, 0.0, 0.0]],  # b=1, s=1 (masked out) -> 0.0
-            [[float("nan"), 0.0, 0.0], [float("inf"), 0.0, 0.0]],  # b=1, s=2 (masked out) -> 0.0
+            [[0.0, 0.0, 0.0], [1.40, 0.0, 0.0], [10.0, 0.0, 0.0]],  # b=0, s=0 (on):  0.80 / 3
+            [[0.0, 0.0, 0.0], [1.00, 0.0, 0.0], [10.0, 0.0, 0.0]],  # b=0, s=1 (on):  1.20 / 3
+            [[0.0, 0.0, 0.0], [1.00, 0.0, 0.0], [1.00, 0.0, 0.0]],  # b=0, s=2 (off): 0.0
+            [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [1.00, 0.0, 0.0]],  # b=1, s=0 (off): 0.0
+            [[10.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.24, 0.0, 0.0]],  # b=1, s=1 (on):  0.60 / 3
+            [[float("nan"), 0.0, 0.0], [float("inf"), 0.0, 0.0], [0.0, 0.0, 0.0]],  # b=1, s=2 off
         ],
         dtype=torch.float32,
         requires_grad=True,
     )
-    asym_b2 = torch.tensor([[0, 1], [0, 1]])
-    a2t_b2 = torch.tensor([[0, 1], [0, 1]])
-    mask_b2 = torch.tensor([[True, True], [True, True]])
-    elem_b2 = torch.tensor([[6, 6], [6, 6]])
-    sample_mask = torch.tensor([True, False, True, False, False, False])
+    asym_b2 = torch.tensor([[0, 1, 1], [0, 0, 1]])
+    a2t_b2 = torch.tensor([[0, 1, 2], [0, 1, 2]])
+    mask_b2 = torch.ones(B, 3, dtype=torch.bool)
+    elem_b2 = torch.tensor([[6, 6, 8], [7, 8, 8]])
+    sample_mask = torch.tensor([True, True, False, False, True, False])
 
     loss_sm = clash_loss(base_coords, asym_b2, a2t_b2, mask_b2, elem_b2, sample_mask=sample_mask)
     assert loss_sm.shape == (N,) and loss_sm.dtype == torch.float32
-    expected_sm = torch.tensor([0.40, 0.0, 0.20, 0.0, 0.0, 0.0])
+    expected_sm = torch.tensor([0.80 / 3.0, 0.40, 0.0, 0.0, 0.20, 0.0])
     torch.testing.assert_close(loss_sm, expected_sm, atol=1e-5, rtol=1e-5)
-    for idx_off in (1, 3, 4, 5):
+    for idx_off in (2, 3, 5):
         assert loss_sm[idx_off].item() == 0.0
     loss_sm.sum().backward()
     assert base_coords.grad is not None and torch.isfinite(base_coords.grad).all()
-    for idx_on in (0, 2):
+    for idx_on in (0, 1, 4):
         assert float(base_coords.grad[idx_on].abs().sum()) > 0.0
-    for idx_off in (1, 3, 4, 5):
+    for idx_off in (2, 3, 5):
         assert torch.equal(base_coords.grad[idx_off], torch.zeros_like(base_coords.grad[idx_off]))
 
     # Review Focus 3: all-False sample_mask, monomers, and A=0 stay attached with finite zero grad.

@@ -1023,11 +1023,12 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     bond_val = 0.0
                 if w.clash > 0.0:
                     low_sigma = sigma <= s.clash_sigma_threshold
+                    # Use coord_mask: mask_unresolved_coords collapses ~coord_mask to centroid.
                     clash_per_sample = clash_loss(
                         x_den,
                         f.asym_id,
                         f.atom_to_token,
-                        f.atom_mask,
+                        coord_mask,
                         f.ref_element,
                         token_bonds_src=f.token_bonds_src,
                         token_bonds_dst=f.token_bonds_dst,
