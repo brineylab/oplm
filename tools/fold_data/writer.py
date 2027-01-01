@@ -245,6 +245,25 @@ def _reset_dir(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def _extract_protein_fasta_records(eval_cohort_dir: Path) -> list[tuple[str, str]]:
+    records: list[tuple[str, str]] = []
+    if not eval_cohort_dir.is_dir():
+        return records
+    for shard in sorted(eval_cohort_dir.glob("*.parquet")):
+        table = pq.read_table(shard, columns=["id", "chain_ids", "protein_sequences"])
+        ids = table.column("id").to_pylist()
+        chain_ids_col = table.column("chain_ids").to_pylist()
+        seqs_col = table.column("protein_sequences").to_pylist()
+        for aid, cids, seqs in zip(ids, chain_ids_col, seqs_col, strict=True):
+            for c_idx, raw_seq in enumerate(seqs or ()):
+                seq = "".join(str(raw_seq or "").upper().split())
+                if not seq:
+                    continue
+                cid = str(cids[c_idx]) if cids and c_idx < len(cids) else str(c_idx)
+                records.append((f"{aid}:{cid}", seq))
+    return records
+
+
 def write_final_shards(
     parsed_dir: Path,
     split_dir: Path,
@@ -445,6 +464,16 @@ def write_final_shards(
         )
         eval_screen_db_copied = True
 
+    casp_screen_fasta_written = False
+    screen_dst = eval_dir / "eval_screen_db"
+    if casp_dir is not None and screen_dst.is_dir():
+        casp_records = _extract_protein_fasta_records(eval_dir / "casp15_16")
+        _write_text_atomic(
+            screen_dst / "casp15_16_40.fasta",
+            "".join(f">{header}\n{seq}\n" for header, seq in casp_records),
+        )
+        casp_screen_fasta_written = True
+
     completed_utc = datetime.datetime.now(datetime.UTC).isoformat()
     summary: dict[str, Any] = {
         "completed_utc": completed_utc,
@@ -458,6 +487,7 @@ def write_final_shards(
         "eval_cohorts": eval_counts,
         "casp_summary": casp_summary,
         "eval_screen_db_copied": eval_screen_db_copied,
+        "casp_screen_fasta_written": casp_screen_fasta_written,
     }
     _write_text_atomic(summary_path, json.dumps(summary, indent=2, sort_keys=True) + "\n")
     write_manifest(out_dir)

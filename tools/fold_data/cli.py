@@ -274,6 +274,13 @@ def screen_distill(
     workdir: Annotated[
         Path | None, typer.Option("--workdir", help="Optional scratch directory for MMseqs2")
     ] = None,
+    extra_monomer_eval_dir: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--extra-monomer-eval-dir",
+            help="Optional repeatable monomer eval shard dir screened at >= 40% identity",
+        ),
+    ] = None,
     ccd_index: Annotated[
         Path | None, typer.Option("--ccd-index", help="Optional Parquet CCD index for fingerprints")
     ] = None,
@@ -284,11 +291,13 @@ def screen_distill(
     from tools.fold_data.splits import screen_against_eval_db
 
     expanded = _expand_meta_paths(meta_paths)
+    extra_dirs = extra_monomer_eval_dir or []
     if workdir is not None:
         excluded = screen_against_eval_db(
             expanded,
             eval_screen_db,
             workdir,
+            extra_monomer_eval_dirs=extra_dirs,
             ccd_index_path=ccd_index,
             mmseqs=mmseqs,
             threads=threads,
@@ -299,6 +308,7 @@ def screen_distill(
                 expanded,
                 eval_screen_db,
                 Path(tmp_dir),
+                extra_monomer_eval_dirs=extra_dirs,
                 ccd_index_path=ccd_index,
                 mmseqs=mmseqs,
                 threads=threads,
@@ -309,9 +319,335 @@ def screen_distill(
         "excluded_ids": excluded_sorted,
         "meta_files": [str(p) for p in expanded],
         "eval_screen_db": str(eval_screen_db),
+        "extra_monomer_eval_dirs": [str(p) for p in extra_dirs],
     }
     _write_text_atomic(out_json, json.dumps(report, indent=2, sort_keys=True) + "\n")
     typer.echo(json.dumps(report, sort_keys=True))
+
+
+@app.command("download-openproteinset")
+def download_openproteinset_cmd(
+    raw_dir: Annotated[
+        Path, typer.Argument(help="Destination directory for OpenProteinSet predicted structures")
+    ],
+    s3_uri: Annotated[
+        str, typer.Option("--s3-uri", help="Public OpenProteinSet S3 URI prefix")
+    ] = "s3://openfold/uniclust30/",
+    aws: Annotated[str, typer.Option("--aws", help="AWS CLI executable")] = "aws",
+    force: Annotated[bool, typer.Option("--force", help="Re-run even if _SUCCESS exists")] = False,
+) -> None:
+    """Sync only predicted PDB/mmCIF structure files from OpenProteinSet S3."""
+    from tools.fold_data.distill import download_openproteinset
+
+    res = download_openproteinset(raw_dir, s3_uri=s3_uri, aws=aws, force=force)
+    _echo_stage_result("download-openproteinset", res)
+
+
+@app.command("parse-distill")
+def parse_distill(
+    inputs: Annotated[
+        list[Path],
+        typer.Argument(
+            help="Input structure files, directories, or .tar/.tar.gz/.tgz/.zip archives"
+        ),
+    ],
+    parsed_dir: Annotated[
+        Path, typer.Argument(help="Output directory for part-*.parquet & meta-*.parquet")
+    ],
+    source_name: Annotated[
+        str, typer.Option("--source-name", help="Provenance dataset label")
+    ] = "openproteinset",
+    ccd_index: Annotated[
+        Path | None,
+        typer.Option("--ccd-index", help="Optional Parquet CCD index for ligands/modres"),
+    ] = None,
+    plddt_scale: Annotated[
+        float, typer.Option("--plddt-scale", help="Explicit B-factor pLDDT scale (100.0 or 1.0)")
+    ] = 100.0,
+    workers: Annotated[int, typer.Option("--workers", min=1, help="Worker processes")] = 1,
+    num_chunks: Annotated[int, typer.Option("--num-chunks", min=1, help="Total array chunks")] = 1,
+    chunk_index: Annotated[
+        int, typer.Option("--chunk-index", min=0, help="0-based chunk index")
+    ] = 0,
+    rows_per_part: Annotated[
+        int, typer.Option("--rows-per-part", min=1, help="Structures per part shard")
+    ] = 2048,
+    max_chains: Annotated[int, typer.Option("--max-chains", min=1, help="Max chains")] = 64,
+    max_tokens: Annotated[int, typer.Option("--max-tokens", min=1, help="Max tokens")] = 5120,
+    force: Annotated[bool, typer.Option("--force", help="Re-run even if _SUCCESS exists")] = False,
+) -> None:
+    """Parse predicted PDB/mmCIF structures and archives into STRUCTURE_SCHEMA v2 parts."""
+    from tools.fold_data.distill import run_parse_distill
+
+    res = run_parse_distill(
+        inputs,
+        parsed_dir,
+        source_name=source_name,
+        ccd_index_path=ccd_index,
+        plddt_scale=plddt_scale,
+        workers=workers,
+        num_chunks=num_chunks,
+        chunk_index=chunk_index,
+        rows_per_part=rows_per_part,
+        max_chains=max_chains,
+        max_tokens=max_tokens,
+        force=force,
+    )
+    _echo_stage_result("parse-distill", res)
+
+
+@app.command("build-distill")
+def build_distill(
+    parsed_dir: Annotated[
+        Path, typer.Argument(help="Directory containing parse-distill part-* and meta-* shards")
+    ],
+    out_dir: Annotated[Path, typer.Argument(help="Output distillation dataset directory")],
+    eval_screen_db: Annotated[
+        Path | None,
+        typer.Option("--eval-screen-db", help="Path to wwPDB eval/eval_screen_db directory"),
+    ] = None,
+    skip_eval_screen: Annotated[
+        bool,
+        typer.Option("--skip-eval-screen", help="Explicitly skip eval anti-leakage screening"),
+    ] = False,
+    extra_monomer_eval_dir: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--extra-monomer-eval-dir",
+            help="Optional repeatable monomer eval shard dir screened at >= 40% identity",
+        ),
+    ] = None,
+    ccd_index: Annotated[
+        Path | None,
+        typer.Option("--ccd-index", help="Optional Parquet CCD index for ligand Tanimoto screen"),
+    ] = None,
+    min_tokens: Annotated[int, typer.Option("--min-tokens", min=1, help="Minimum tokens")] = 200,
+    max_tokens: Annotated[int, typer.Option("--max-tokens", min=1, help="Maximum tokens")] = 1024,
+    min_mean_plddt: Annotated[
+        float, typer.Option("--min-mean-plddt", min=0.0, max=1.0, help="Minimum mean pLDDT")
+    ] = 0.70,
+    min_plddt70_frac: Annotated[
+        float,
+        typer.Option("--min-plddt70-frac", min=0.0, max=1.0, help="Min fraction with pLDDT >= 0.7"),
+    ] = 0.50,
+    min_chain_resolved_frac: Annotated[
+        float,
+        typer.Option(
+            "--min-chain-resolved-frac", min=0.0, max=1.0, help="Min resolved fraction per chain"
+        ),
+    ] = 0.70,
+    min_long_range_contacts: Annotated[
+        int,
+        typer.Option(
+            "--min-long-range-contacts",
+            min=0,
+            help="Min max-chain long-range contacts for protein entries (0 disables)",
+        ),
+    ] = 10,
+    min_interface_contacts: Annotated[
+        int,
+        typer.Option(
+            "--min-interface-contacts",
+            min=0,
+            help="Min inter-chain contacts (requires >= 2 chains when > 0)",
+        ),
+    ] = 0,
+    cluster_protein_seq_id: Annotated[
+        float, typer.Option("--cluster-protein-seq-id", help="Protein clustering seq ID")
+    ] = 0.40,
+    cluster_na_seq_id: Annotated[
+        float, typer.Option("--cluster-na-seq-id", help="Nucleic-acid clustering seq ID")
+    ] = 0.80,
+    mmseqs: Annotated[str, typer.Option("--mmseqs", help="MMseqs2 executable")] = "mmseqs",
+    threads: Annotated[int, typer.Option("--threads", min=1, help="MMseqs2 threads")] = 8,
+    n_buckets: Annotated[int, typer.Option("--n-buckets", min=1, help="Shuffle buckets")] = 256,
+    train_row_group_size: Annotated[
+        int, typer.Option("--train-row-group-size", min=1, help="Rows per train row group")
+    ] = 512,
+    train_rows_per_shard: Annotated[
+        int, typer.Option("--train-rows-per-shard", min=1, help="Rows per train shard")
+    ] = 8192,
+    seed: Annotated[int, typer.Option("--seed", min=0, help="Deterministic shuffle seed")] = 42,
+    force: Annotated[bool, typer.Option("--force", help="Re-run even if _SUCCESS exists")] = False,
+) -> None:
+    """Filter, decontaminate, cluster-weight, and write verified distillation train shards."""
+    from tools.fold_data.distill import build_distill_dataset
+
+    res = build_distill_dataset(
+        parsed_dir,
+        out_dir,
+        eval_screen_db=eval_screen_db,
+        skip_eval_screen=skip_eval_screen,
+        extra_monomer_eval_dirs=extra_monomer_eval_dir or (),
+        ccd_index_path=ccd_index,
+        min_tokens=min_tokens,
+        max_tokens=max_tokens,
+        min_mean_plddt=min_mean_plddt,
+        min_plddt70_frac=min_plddt70_frac,
+        min_chain_resolved_frac=min_chain_resolved_frac,
+        min_long_range_contacts=min_long_range_contacts,
+        min_interface_contacts=min_interface_contacts,
+        cluster_protein_seq_id=cluster_protein_seq_id,
+        cluster_na_seq_id=cluster_na_seq_id,
+        mmseqs=mmseqs,
+        threads=threads,
+        n_buckets=n_buckets,
+        train_row_group_size=train_row_group_size,
+        train_rows_per_shard=train_rows_per_shard,
+        seed=seed,
+        force=force,
+    )
+    _echo_stage_result("build-distill", res)
+
+
+@app.command("curate-distill")
+def curate_distill(
+    inputs: Annotated[
+        list[Path],
+        typer.Argument(
+            help="Input structure files, directories, or .tar/.tar.gz/.tgz/.zip archives"
+        ),
+    ],
+    work_dir: Annotated[
+        Path, typer.Option("--work-dir", help="Working directory for cached parsed/ shards")
+    ],
+    out_dir: Annotated[
+        Path, typer.Option("--out-dir", help="Final distillation dataset output directory")
+    ],
+    source_name: Annotated[
+        str, typer.Option("--source-name", help="Provenance dataset label")
+    ] = "openproteinset",
+    ccd_index: Annotated[
+        Path | None,
+        typer.Option("--ccd-index", help="Optional Parquet CCD index for ligands/modres/Tanimoto"),
+    ] = None,
+    plddt_scale: Annotated[
+        float, typer.Option("--plddt-scale", help="Explicit B-factor pLDDT scale (100.0 or 1.0)")
+    ] = 100.0,
+    workers: Annotated[int, typer.Option("--workers", min=1, help="Parse worker processes")] = 1,
+    rows_per_part: Annotated[
+        int, typer.Option("--rows-per-part", min=1, help="Structures per parsed part shard")
+    ] = 2048,
+    max_chains: Annotated[int, typer.Option("--max-chains", min=1, help="Max parse chains")] = 64,
+    parse_max_tokens: Annotated[
+        int,
+        typer.Option(
+            "--parse-max-tokens",
+            min=1,
+            help="Max tokens cap during parse-distill (kept separate from build --max-tokens)",
+        ),
+    ] = 5120,
+    eval_screen_db: Annotated[
+        Path | None,
+        typer.Option("--eval-screen-db", help="Path to wwPDB eval/eval_screen_db directory"),
+    ] = None,
+    skip_eval_screen: Annotated[
+        bool,
+        typer.Option("--skip-eval-screen", help="Explicitly skip eval anti-leakage screening"),
+    ] = False,
+    extra_monomer_eval_dir: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--extra-monomer-eval-dir",
+            help="Optional repeatable monomer eval shard dir screened at >= 40% identity",
+        ),
+    ] = None,
+    min_tokens: Annotated[int, typer.Option("--min-tokens", min=1, help="Minimum tokens")] = 200,
+    max_tokens: Annotated[int, typer.Option("--max-tokens", min=1, help="Maximum tokens")] = 1024,
+    min_mean_plddt: Annotated[
+        float, typer.Option("--min-mean-plddt", min=0.0, max=1.0, help="Minimum mean pLDDT")
+    ] = 0.70,
+    min_plddt70_frac: Annotated[
+        float,
+        typer.Option("--min-plddt70-frac", min=0.0, max=1.0, help="Min fraction with pLDDT >= 0.7"),
+    ] = 0.50,
+    min_chain_resolved_frac: Annotated[
+        float,
+        typer.Option(
+            "--min-chain-resolved-frac", min=0.0, max=1.0, help="Min resolved fraction per chain"
+        ),
+    ] = 0.70,
+    min_long_range_contacts: Annotated[
+        int,
+        typer.Option(
+            "--min-long-range-contacts",
+            min=0,
+            help="Min max-chain long-range contacts for protein entries (0 disables)",
+        ),
+    ] = 10,
+    min_interface_contacts: Annotated[
+        int,
+        typer.Option(
+            "--min-interface-contacts",
+            min=0,
+            help="Min inter-chain contacts (requires >= 2 chains when > 0)",
+        ),
+    ] = 0,
+    cluster_protein_seq_id: Annotated[
+        float, typer.Option("--cluster-protein-seq-id", help="Protein clustering seq ID")
+    ] = 0.40,
+    cluster_na_seq_id: Annotated[
+        float, typer.Option("--cluster-na-seq-id", help="Nucleic-acid clustering seq ID")
+    ] = 0.80,
+    mmseqs: Annotated[str, typer.Option("--mmseqs", help="MMseqs2 executable")] = "mmseqs",
+    threads: Annotated[int, typer.Option("--threads", min=1, help="MMseqs2 threads")] = 8,
+    n_buckets: Annotated[int, typer.Option("--n-buckets", min=1, help="Shuffle buckets")] = 256,
+    train_row_group_size: Annotated[
+        int, typer.Option("--train-row-group-size", min=1, help="Rows per train row group")
+    ] = 512,
+    train_rows_per_shard: Annotated[
+        int, typer.Option("--train-rows-per-shard", min=1, help="Rows per train shard")
+    ] = 8192,
+    seed: Annotated[int, typer.Option("--seed", min=0, help="Deterministic shuffle seed")] = 42,
+    max_train_rows_check: Annotated[
+        int, typer.Option("--max-train-rows-check", min=0, help="Max train rows to verify")
+    ] = 128,
+    crop_size: Annotated[
+        int, typer.Option("--crop-size", min=1, help="Crop size for live StructureDataset test")
+    ] = 64,
+    force: Annotated[
+        bool, typer.Option("--force", help="Re-run all stages ignoring _SUCCESS")
+    ] = False,
+) -> None:
+    """Run parse-distill -> build-distill -> verify with cached work_dir/parsed shards."""
+    from tools.fold_data.distill import curate_distill_dataset
+
+    res = curate_distill_dataset(
+        inputs,
+        work_dir=work_dir,
+        out_dir=out_dir,
+        source_name=source_name,
+        ccd_index_path=ccd_index,
+        plddt_scale=plddt_scale,
+        workers=workers,
+        rows_per_part=rows_per_part,
+        max_chains=max_chains,
+        parse_max_tokens=parse_max_tokens,
+        eval_screen_db=eval_screen_db,
+        skip_eval_screen=skip_eval_screen,
+        extra_monomer_eval_dirs=extra_monomer_eval_dir or (),
+        min_tokens=min_tokens,
+        max_tokens=max_tokens,
+        min_mean_plddt=min_mean_plddt,
+        min_plddt70_frac=min_plddt70_frac,
+        min_chain_resolved_frac=min_chain_resolved_frac,
+        min_long_range_contacts=min_long_range_contacts,
+        min_interface_contacts=min_interface_contacts,
+        cluster_protein_seq_id=cluster_protein_seq_id,
+        cluster_na_seq_id=cluster_na_seq_id,
+        mmseqs=mmseqs,
+        threads=threads,
+        n_buckets=n_buckets,
+        train_row_group_size=train_row_group_size,
+        train_rows_per_shard=train_rows_per_shard,
+        seed=seed,
+        max_train_rows_check=max_train_rows_check,
+        crop_size=crop_size,
+        force=force,
+    )
+    _echo_stage_result("parse-distill", res["parse"])
+    _echo_stage_result("build-distill", res["build"])
+    typer.echo(json.dumps({"verify": res["verify"]}, sort_keys=True))
 
 
 @app.command("run-all")
