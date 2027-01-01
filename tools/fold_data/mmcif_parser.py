@@ -82,6 +82,7 @@ class _ResolvedAtom:
     occ: float
     resolved: bool
     altloc: str
+    b_iso: float = 100.0
 
 
 @dataclass(slots=True)
@@ -157,6 +158,7 @@ class _Component:
     atom_charges: list[int] = field(default_factory=list)
     atom_coords: np.ndarray = field(default_factory=lambda: np.zeros((0, 3), dtype=np.float32))
     atom_resolved: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.bool_))
+    atom_b_iso: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     atom_ref_pos: np.ndarray = field(default_factory=lambda: np.zeros((0, 3), dtype=np.float32))
     internal_bonds: list[tuple[int, int, int]] = field(default_factory=list)
     dropped_raw: bool = False
@@ -333,6 +335,10 @@ def _parse_entity_maps(
     for aid, eid in _read_table_cols(block, "_struct_asym", ("id", "entity_id")):
         if aid and eid:
             asym_to_entity[aid] = eid
+    for ent in st.entities:
+        for sid in ent.subchains:
+            if sid and sid not in asym_to_entity:
+                asym_to_entity[sid] = ent.name
     return entity_types, poly_types, poly_seq, asym_to_entity
 
 
@@ -547,6 +553,7 @@ def _resolve_residue_atoms(res: gemmi.Residue) -> dict[str, _ResolvedAtom]:
                 occ=occ if occ_ok else 0.0,
                 resolved=resolved,
                 altloc=alt,
+                b_iso=float(atom.b_iso),
             )
     return chosen
 
@@ -612,6 +619,7 @@ def _transform_residue(
             occ=atom.occ,
             resolved=resolved,
             altloc=atom.altloc,
+            b_iso=atom.b_iso,
         )
     return _AsuResidue(
         comp_id=res.comp_id,
@@ -725,6 +733,7 @@ def _build_standard_component_arrays(comp: _Component) -> None:
     n = tmpl.num_atoms
     coords = np.zeros((n, 3), dtype=np.float32)
     resolved = np.zeros(n, dtype=np.bool_)
+    b_iso = np.zeros(n, dtype=np.float32)
     name_to_local: dict[str, int] = {}
     for i, name in enumerate(tmpl.atoms):
         upper = name.upper()
@@ -733,11 +742,13 @@ def _build_standard_component_arrays(comp: _Component) -> None:
         if obs is not None and obs.resolved:
             coords[i] = obs.coords
             resolved[i] = True
+            b_iso[i] = obs.b_iso
     comp.atom_names = list(tmpl.atoms)
     comp.atom_elements = list(tmpl.elements)
     comp.atom_charges = list(tmpl.charges)
     comp.atom_coords = coords
     comp.atom_resolved = resolved
+    comp.atom_b_iso = b_iso
     comp.atom_ref_pos = tmpl.positions.numpy().astype(np.float32)
     comp.atom_name_to_local = name_to_local
 
@@ -1525,6 +1536,7 @@ def _finalize_atom_tokenized_component(
     charges: list[int] = []
     coords = np.zeros((len(kept_raw), 3), dtype=np.float32)
     resolved = np.zeros(len(kept_raw), dtype=np.bool_)
+    b_iso = np.zeros(len(kept_raw), dtype=np.float32)
     name_to_local: dict[str, int] = {}
     for local_i, raw_i in enumerate(kept_raw):
         name = entry.atom_names[raw_i]
@@ -1537,6 +1549,7 @@ def _finalize_atom_tokenized_component(
         if obs is not None and obs.resolved:
             coords[local_i] = obs.coords
             resolved[local_i] = True
+            b_iso[local_i] = obs.b_iso
 
     bonds: list[tuple[int, int, int]] = []
     for u_raw, v_raw, order in zip(
@@ -1553,6 +1566,7 @@ def _finalize_atom_tokenized_component(
     comp.atom_charges = charges
     comp.atom_coords = coords
     comp.atom_resolved = resolved
+    comp.atom_b_iso = b_iso
     comp.atom_ref_pos = ref_kept
     comp.internal_bonds = bonds
     comp.dropped_raw = dropped
@@ -1751,39 +1765,26 @@ def _pair_sabdab_records(
     return tuple(h_out), tuple(l_out), tuple(ag_out), tuple(cdrh3_out)
 
 
-def parse_mmcif_entry(
-    path: Path,
+def _build_assembly_from_block(
+    block: gemmi.cif.Block,
+    st: gemmi.Structure,
     ccd_lookup: Mapping[str, CCDEntry],
     *,
     conformers: ReferenceConformers | None = None,
     sabdab_index: Mapping[str, list[SabdabRecord]] | None = None,
-    max_resolution: float = 4.5,
+    entry_id: str | None = None,
+    pdb_id: str = "",
+    release_date: str | None = None,
+    resolution: float | None = None,
+    method: str | None = None,
+    is_distillation: bool = False,
+    plddt_scale: float = 100.0,
+    use_assembly_gen: bool = True,
     max_chains: int = 64,
     max_tokens: int = 5120,
     crystallization_aids: AbstractSet[str] = AF3_CRYSTALLIZATION_AIDS,
 ) -> ParsedAssembly | str:
-    """Parse one wwPDB mmCIF entry into its biological assembly and curation metadata.
-
-    Returns a short skip-reason string (such as ``"missing_release_date"``, ``"method_nmr"``,
-    ``"method_unsupported"``, ``"missing_resolution"``, ``"resolution_gt_max"``,
-    ``"clash_artifact"``, or ``"empty"``) when the entry is filtered out.
-    """
-    doc = gemmi.cif.read(str(path))
-    if len(doc) == 0:
-        return "empty"
-    block = doc[0]
-
-    pdb_id = (_clean_cif(block.find_value("_entry.id")) or path.name.split(".")[0]).lower()
-    release_date = _parse_release_date(block)
-    if release_date is None:
-        return "missing_release_date"
-
-    method_res = _parse_method_and_resolution(block, max_resolution)
-    if isinstance(method_res, str):
-        return method_res
-    method, resolution = method_res
-
-    st = gemmi.make_structure_from_block(block)
+    """Build a ``ParsedAssembly`` from a parsed ``gemmi.cif.Block`` and ``gemmi.Structure``."""
     if len(st) == 0 or len(st[0]) == 0:
         return "empty"
 
@@ -1794,7 +1795,13 @@ def parse_mmcif_entry(
     if not asu_subchains:
         return "empty"
 
-    assembly_id, generators = _select_assembly(block, st, asu_subchains)
+    if use_assembly_gen:
+        assembly_id, generators = _select_assembly(block, st, asu_subchains)
+    else:
+        assembly_id = "0"
+        generators = [
+            (list(asu_subchains), [(np.eye(3, dtype=np.float64), np.zeros(3, dtype=np.float64))])
+        ]
     expanded = _expand_assembly(asu_subchains, generators)
     chains = _build_initial_chains(
         expanded, entity_types, poly_types, poly_seq, ccd_lookup, table, crystallization_aids
@@ -1855,6 +1862,7 @@ def parse_mmcif_entry(
 
     atom_coords_chunks: list[np.ndarray] = []
     atom_resolved_chunks: list[np.ndarray] = []
+    atom_b_iso_chunks: list[np.ndarray] = []
     atom_element_list: list[int] = []
     atom_charge_list: list[int] = []
     atom_name_chars: list[tuple[int, int, int, int]] = []
@@ -2042,6 +2050,7 @@ def parse_mmcif_entry(
 
             atom_coords_chunks.append(comp.atom_coords)
             atom_resolved_chunks.append(comp.atom_resolved)
+            atom_b_iso_chunks.append(comp.atom_b_iso)
             atom_element_list.extend(comp.atom_elements)
             atom_charge_list.extend(comp.atom_charges)
             atom_name_chars.extend(encode_atom_name(n.upper()) for n in comp.atom_names)
@@ -2110,7 +2119,28 @@ def parse_mmcif_entry(
 
     atom_coords = np.concatenate(atom_coords_chunks, axis=0).astype(np.float32)
     atom_resolved = np.concatenate(atom_resolved_chunks, axis=0).astype(np.bool_)
+    atom_b_iso = np.concatenate(atom_b_iso_chunks, axis=0).astype(np.float32)
     atom_ref_pos = np.concatenate(atom_ref_pos_chunks, axis=0).astype(np.float32)
+
+    if is_distillation:
+        if (
+            isinstance(plddt_scale, (bool, np.bool_))
+            or not math.isfinite(float(plddt_scale))
+            or float(plddt_scale) <= 0.0
+        ):
+            raise ValueError(f"plddt_scale must be positive and finite; got {plddt_scale!r}")
+        atom_plddt = np.zeros(atom_resolved.shape, dtype=np.float32)
+        resolved_b = atom_b_iso[atom_resolved]
+        if resolved_b.size > 0:
+            if not bool(np.all(np.isfinite(resolved_b))):
+                return "invalid_plddt"
+            scaled = resolved_b.astype(np.float64) / float(plddt_scale)
+            if bool(np.any((scaled < 0.0) | (scaled > 1.0))):
+                return "invalid_plddt"
+            atom_plddt[atom_resolved] = scaled.astype(np.float32)
+    else:
+        atom_plddt = atom_resolved.astype(np.float32)
+
     sorted_tok_bonds = sorted(tok_bonds)
     sorted_atom_bonds = sorted(atom_bonds)
     sym_atom_groups = (
@@ -2118,7 +2148,11 @@ def parse_mmcif_entry(
     )
     sym_group_offsets = np.asarray(sym_offsets, dtype=np.int32) if sym_offsets else None
 
-    complex_id = f"{pdb_id}_asm{assembly_id}"
+    if is_distillation:
+        complex_id = entry_id if entry_id is not None else pdb_id
+    else:
+        complex_id = f"{pdb_id}_asm{assembly_id}"
+
     chain_infos = [
         ChainInfo(
             chain_id=ch.chain_id,
@@ -2129,7 +2163,7 @@ def parse_mmcif_entry(
     ]
     mol_complex = MolecularComplex(
         id=complex_id,
-        is_distillation=False,
+        is_distillation=is_distillation,
         token_res_type=np.asarray(tok_res_type, dtype=np.int8),
         token_mol_type=np.asarray(tok_mol_type, dtype=np.int8),
         token_asym_id=np.asarray(tok_asym_id, dtype=np.int32),
@@ -2145,7 +2179,7 @@ def parse_mmcif_entry(
         token_lm_pos=np.asarray(tok_lm_pos, dtype=np.int32),
         atom_coords=atom_coords,
         atom_resolved=atom_resolved,
-        atom_plddt=atom_resolved.astype(np.float32),
+        atom_plddt=atom_plddt,
         atom_element=np.asarray(atom_element_list, dtype=np.uint8),
         atom_charge=np.asarray(atom_charge_list, dtype=np.int8),
         atom_name_chars=np.asarray(atom_name_chars, dtype=np.uint8),
@@ -2225,3 +2259,56 @@ def parse_mmcif_entry(
         cdrh3_seqs=cdrh3_seqs,
     )
     return ParsedAssembly(complex=mol_complex, meta=meta)
+
+
+def parse_mmcif_entry(
+    path: Path,
+    ccd_lookup: Mapping[str, CCDEntry],
+    *,
+    conformers: ReferenceConformers | None = None,
+    sabdab_index: Mapping[str, list[SabdabRecord]] | None = None,
+    max_resolution: float = 4.5,
+    max_chains: int = 64,
+    max_tokens: int = 5120,
+    crystallization_aids: AbstractSet[str] = AF3_CRYSTALLIZATION_AIDS,
+) -> ParsedAssembly | str:
+    """Parse one wwPDB mmCIF entry into its biological assembly and curation metadata.
+
+    Returns a short skip-reason string (such as ``"missing_release_date"``, ``"method_nmr"``,
+    ``"method_unsupported"``, ``"missing_resolution"``, ``"resolution_gt_max"``,
+    ``"clash_artifact"``, or ``"empty"``) when the entry is filtered out.
+    """
+    doc = gemmi.cif.read(str(path))
+    if len(doc) == 0:
+        return "empty"
+    block = doc[0]
+
+    pdb_id = (_clean_cif(block.find_value("_entry.id")) or path.name.split(".")[0]).lower()
+    release_date = _parse_release_date(block)
+    if release_date is None:
+        return "missing_release_date"
+
+    method_res = _parse_method_and_resolution(block, max_resolution)
+    if isinstance(method_res, str):
+        return method_res
+    method, resolution = method_res
+
+    st = gemmi.make_structure_from_block(block)
+    return _build_assembly_from_block(
+        block,
+        st,
+        ccd_lookup,
+        conformers=conformers,
+        sabdab_index=sabdab_index,
+        entry_id=None,
+        pdb_id=pdb_id,
+        release_date=release_date,
+        resolution=resolution,
+        method=method,
+        is_distillation=False,
+        plddt_scale=100.0,
+        use_assembly_gen=True,
+        max_chains=max_chains,
+        max_tokens=max_tokens,
+        crystallization_aids=crystallization_aids,
+    )

@@ -128,6 +128,16 @@ ASSEMBLY_META_SCHEMA: pa.Schema = pa.schema(
     ]
 )
 
+DISTILL_EXTRA_META_FIELDS: tuple[pa.Field, ...] = (
+    pa.field("source_dataset", pa.string(), nullable=False),
+    pa.field("mean_plddt", pa.float32(), nullable=False),
+    pa.field("plddt70_frac", pa.float32(), nullable=False),
+    pa.field("chain_mean_plddt", pa.list_(pa.float32()), nullable=False),
+    pa.field("chain_plddt70_frac", pa.list_(pa.float32()), nullable=False),
+)
+
+DISTILL_META_SCHEMA: pa.Schema = pa.schema([*ASSEMBLY_META_SCHEMA, *DISTILL_EXTRA_META_FIELDS])
+
 ASSIGNMENT_SCHEMA: pa.Schema = pa.schema(
     [
         pa.field("id", pa.string(), nullable=False),
