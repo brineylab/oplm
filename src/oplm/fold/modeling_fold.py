@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import math
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -68,6 +69,7 @@ from oplm.fold.lm_shim import (
 from oplm.fold.losses import (
     LossWeights,
     bond_loss,
+    clash_loss,
     diffusion_mse,
     distogram_loss,
     edm_weight,
@@ -178,6 +180,8 @@ class TrainSettings:
     interaction_single_site_prob: float = 0.2
     interaction_random_site_prob: float = 0.2
     interaction_contact_prob: float = 0.1
+    clash_sigma_threshold: float = 1.5
+    clash_overlap_tolerance: float = 1.2
 
     def __post_init__(self) -> None:
         if self.diffusion_samples < 1 or self.confidence_rollout_steps < 1:
@@ -197,6 +201,23 @@ class TrainSettings:
             self.interaction_random_site_prob,
             self.interaction_contact_prob,
         )
+        if (
+            isinstance(self.clash_sigma_threshold, bool)
+            or not math.isfinite(self.clash_sigma_threshold)
+            or self.clash_sigma_threshold <= 0.0
+        ):
+            raise ValueError(
+                f"clash_sigma_threshold must be finite and > 0, got {self.clash_sigma_threshold!r}"
+            )
+        if (
+            isinstance(self.clash_overlap_tolerance, bool)
+            or not math.isfinite(self.clash_overlap_tolerance)
+            or self.clash_overlap_tolerance < 0.0
+        ):
+            raise ValueError(
+                "clash_overlap_tolerance must be finite and >= 0, "
+                f"got {self.clash_overlap_tolerance!r}"
+            )
 
 
 @dataclass
@@ -855,6 +876,8 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 lddt_term = z.new_zeros(())
                 bond_term = z.new_zeros(())
                 bond_val = 0.0
+                clash_term = z.new_zeros(())
+                clash_val = 0.0
                 site_term = z.new_zeros(())
                 contact_term = z.new_zeros(())
                 site_val = 0.0
@@ -998,6 +1021,29 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                 else:
                     bond_term = z.new_zeros(())
                     bond_val = 0.0
+                if w.clash > 0.0:
+                    low_sigma = sigma <= s.clash_sigma_threshold
+                    # Use coord_mask: mask_unresolved_coords collapses ~coord_mask to centroid.
+                    clash_per_sample = clash_loss(
+                        x_den,
+                        f.asym_id,
+                        f.atom_to_token,
+                        coord_mask,
+                        f.ref_element,
+                        token_bonds_src=f.token_bonds_src,
+                        token_bonds_dst=f.token_bonds_dst,
+                        token_bonds_mask=f.token_bonds_mask,
+                        atom_bonds_src=t.atom_bonds_src,
+                        atom_bonds_dst=t.atom_bonds_dst,
+                        atom_bonds_mask=t.atom_bonds_mask,
+                        overlap_tolerance=s.clash_overlap_tolerance,
+                        sample_mask=low_sigma,
+                    )
+                    clash_term = (clash_per_sample * low_sigma.float()).mean()
+                    clash_val = clash_term.item()
+                else:
+                    clash_term = z.new_zeros(())
+                    clash_val = 0.0
                 if (
                     cfg.interaction_constraints_enabled
                     or w.interaction_site > 0.0
@@ -1145,6 +1191,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
                     + w.smooth_lddt * lddt_term
                     + w.distogram * disto.mean()
                     + w.bond * bond_term
+                    + w.clash * clash_term
                     + w.interaction_site * site_term
                     + w.interaction_contact * contact_term
                     + (w.confidence * confidence if run_conf else 0.0)
@@ -1159,6 +1206,7 @@ class OplmForFolding(OplmFoldPreTrainedModel):
             "pae": pae_val,
             "resolved": res_val,
             "bond": bond_val,
+            "clash": clash_val,
             "interaction_site": site_val,
             "interaction_contact": contact_val,
             "loops": float(loops),

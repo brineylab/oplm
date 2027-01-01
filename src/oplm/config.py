@@ -660,6 +660,9 @@ class FoldRunConfig:
     loss_confidence: float = 1e-4
     loss_pae: float = 1.0
     loss_bond: float = 0.0
+    loss_clash: float = 0.0
+    clash_sigma_threshold: float = 1.5
+    clash_overlap_tolerance: float = 1.2
     loss_interaction_site: float = 0.0
     loss_interaction_contact: float = 0.0
     interaction_none_prob: float = 0.5
@@ -723,6 +726,8 @@ class FoldRunConfig:
             "loss_confidence",
             "loss_pae",
             "loss_bond",
+            "loss_clash",
+            "clash_overlap_tolerance",
             "loss_interaction_site",
             "loss_interaction_contact",
             "interface_mse_weight",
@@ -734,6 +739,15 @@ class FoldRunConfig:
             value = getattr(self, name)
             if isinstance(value, bool) or not math.isfinite(value) or value < 0:
                 raise ValueError(f"fold.{name} must be finite and >= 0, got {value!r}")
+        if (
+            isinstance(self.clash_sigma_threshold, bool)
+            or not math.isfinite(self.clash_sigma_threshold)
+            or self.clash_sigma_threshold <= 0
+        ):
+            raise ValueError(
+                "fold.clash_sigma_threshold must be finite and > 0, "
+                f"got {self.clash_sigma_threshold!r}"
+            )
         if (
             isinstance(self.min_distillation_plddt, bool)
             or not math.isfinite(self.min_distillation_plddt)

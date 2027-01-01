@@ -39,6 +39,7 @@ import torch
 from torch.nn import functional as F
 
 from oplm.fold.atoms import intra_token_index
+from oplm.fold.clash import clash_loss
 from oplm.fold.data.ccd import NUM_RES_TYPES, PROTEIN_RES_TYPES, SYMMETRIC_SWAP_PAIRS
 from oplm.fold.data.vocab import MolType
 from oplm.fold.diffusion import weighted_rigid_align
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
 __all__ = [
     "LossWeights",
     "bond_loss",
+    "clash_loss",
     "diffusion_mse",
     "distogram_loss",
     "edm_weight",
@@ -109,9 +111,10 @@ class LossWeights:
     dna_mse: float = 5.0
     rna_mse: float = 5.0
     ligand_mse: float = 10.0
+    clash: float = 0.0
 
     def __post_init__(self) -> None:
-        for name in ("interaction_site", "interaction_contact"):
+        for name in ("interaction_site", "interaction_contact", "clash"):
             value = getattr(self, name)
             if isinstance(value, bool) or not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"LossWeights.{name} must be finite and >= 0; got {value!r}")

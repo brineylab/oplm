@@ -609,6 +609,9 @@ top-level `model.*` block (the MLM architecture) is not used.
 | `fold.loss_confidence` | `float` | `1e-4` | Weight of the confidence composite (pLDDT + PDE + resolved + `loss_pae` × PAE); `0.0` skips the no-grad rollout and confidence head forward during training; `≥ 0`. |
 | `fold.loss_pae` | `float` | `1.0` | Weight of the PAE sub-term inside the confidence composite; `≥ 0`. |
 | `fold.loss_bond` | `float` | `0.0` | Weight of the sparse $O(E_{\text{atom}})$ covalent bond-length MSE over resolved `atom_bonds_{src,dst}` edges; finite and `≥ 0`. |
+| `fold.loss_clash` | `float` | `0.0` | Weight of the low-σ-gated inter-chain heavy-atom steric clash hinge loss (`clash_loss`); `0.0` skips clash scanning during training; finite and `≥ 0`. |
+| `fold.clash_sigma_threshold` | `float` | `1.5` | Maximum diffusion noise level `σ` (Å) at which `fold.loss_clash` is evaluated (`σ ≤ fold.clash_sigma_threshold`); higher-noise samples skip clash scanning and contribute `0.0`; finite and `> 0`. |
+| `fold.clash_overlap_tolerance` | `float` | `1.2` | Van der Waals overlap tolerance (Å) for `fold.loss_clash` (`max(r_vdw_i + r_vdw_j - tolerance, 0)`), tighter than the eval clash detector's `1.5` Å; finite and `≥ 0`. |
 | `fold.loss_interaction_site` | `float` | `0.0` | Weight of the fp32 trunk `SITE` hinge loss (`mean_g relu(d_min(g) - 4.5) / 4.5`); finite and `≥ 0`. |
 | `fold.loss_interaction_contact` | `float` | `0.0` | Weight of the fp32 trunk `CONTACT` hinge loss (`mean_(a,b) relu(d_min(a, b) - 4.5)`); finite and `≥ 0`. |
 | `fold.interaction_none_prob` | `float` | `0.5` | Probability of sampling no trunk interaction constraints; finite, in `[0, 1]`. The four `fold.interaction_*_prob` fields must sum to `1.0`. |

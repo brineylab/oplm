@@ -1411,3 +1411,35 @@ def test_enantiomer_reflection_penalized_by_chiral_losses_and_invariant_for_dist
         f.distogram_atom_idx,
     )
     assert (plddt < 1e-4).all()
+
+
+def test_clash_and_losses_import_order_and_loss_weights_clash_validation() -> None:
+    import subprocess
+    import sys
+
+    from oplm.fold import clash as clash_mod
+    from oplm.fold import losses as losses_mod
+    from oplm.fold.losses import LossWeights, clash_loss
+
+    assert clash_loss is clash_mod.clash_loss
+    assert "clash_loss" in clash_mod.__all__
+    assert "clash_loss" in losses_mod.__all__
+
+    # Verify both fresh-interpreter import orders succeed without circular import errors.
+    for stmt in (
+        "from oplm.fold.losses import LossWeights, clash_loss; import oplm.fold.clash",
+        "from oplm.fold.clash import clash_loss, compute_complex_iplddt; import oplm.fold.losses",
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-c", stmt],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Import failed for {stmt!r}: {proc.stderr}"
+
+    assert LossWeights().clash == 0.0
+    assert LossWeights(clash=0.25).clash == 0.25
+    for bad in (-0.1, float("nan"), float("inf"), True, False):
+        with pytest.raises(ValueError, match="clash"):
+            LossWeights(clash=bad)

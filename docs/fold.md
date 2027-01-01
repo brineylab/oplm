@@ -470,7 +470,7 @@ experimental examples (`~is_distillation`). Setting `fold.freeze_trunk=true` (re
 `.eval()` mode, runs the trunk under `torch.no_grad()`, skips the noisy diffusion training loop, and
 optimizes only `confidence_head`. `FoldTrainOutput` returns the weighted loss, detached per-term
 metrics (`diffusion_mse`, `smooth_lddt`, `distogram`, `confidence`, `plddt`, `pde`, `pae`,
-`resolved`, `bond`, `interaction_site`, `interaction_contact`, `loops`, `sigma_mean`, plus MoE
+`resolved`, `bond`, `clash`, `interaction_site`, `interaction_contact`, `loops`, `sigma_mean`, plus MoE
 `moe_max_bias_abs`, `moe_min_eff_experts`, `moe_mean_eff_experts` when active), valid token count,
 and example count.
 
@@ -482,6 +482,7 @@ empty masks):
 | Diffusion MSE | Reference aligned onto detached prediction, modality-weighted `Σ w ‖Δ‖² / (3 Σ w)` (`modality_atom_weights`: `fold.protein_mse_weight` `1.0`, `fold.dna_mse_weight` `5.0`, `fold.rna_mse_weight` `5.0`, `fold.ligand_mse_weight` `10.0`) × EDM weight `(σ² + σ_d²) / (σ σ_d)²` (`σ_d = 16`), plus optional `fold.interface_mse_weight` (`0.0`) × inter-chain `< 10 Å` interface MSE under the same global alignment (`interface_atom_mask`, row-tiled `no_grad`; zero on monomers or separated crops) | `fold.loss_diffusion_mse` (`4.0`) |
 | Smooth lDDT | Pairs `< 30 Å` for DNA/RNA row atoms and `< 15 Å` otherwise (discovered in `no_grad` row tiles into a sparse 1-D neighbor list), both atoms resolved, `i ≠ j`; `1 − mean ¼ Σ_t sigmoid(t − \|Δd\|)` for `t ∈ {0.5, 1, 2, 4}` Å | `fold.loss_smooth_lddt` (`1.0`) |
 | Bond | Sparse $O(E_{\text{atom}})$ MSE between predicted and reference covalent bond lengths over resolved `atom_bonds_{src,dst}` edges | `fold.loss_bond` (`0.0`) |
+| Clash | Differentiable tiled inter-chain heavy-atom steric hinge over non-bonded pairs (`clash_loss`, `clash.py`: same vdW / S–S / metal / bond rules as `compute_has_clash` with `fold.clash_overlap_tolerance` `1.2` Å). Single-step training evaluates `clash_loss` on `coord_mask` heavy atoms (resolved atoms meeting `fold.min_distillation_plddt`, avoiding centroid-masked unresolved placeholders), gated to low-noise diffusion samples `σ ≤ fold.clash_sigma_threshold` (`1.5` Å) and skipped when `fold.loss_clash == 0`; inference/evaluation `compute_has_clash` checks all valid `atom_mask` heavy atoms | `fold.loss_clash` (`0.0`) |
 | Interaction `SITE` | Normalized hinge `mean_g relu(d_min(g) - 4.5) / 4.5` over sampled or specified `SITE` obligations (fp32, zero-hooked when empty) | `fold.loss_interaction_site` (`0.0`) |
 | Interaction `CONTACT` | Hinge `mean_(a,b) relu(d_min(a, b) - 4.5)` over sampled or specified `CONTACT` token pairs (fp32, zero-hooked when empty) | `fold.loss_interaction_contact` (`0.0`) |
 | Distogram | Representative-atom distances (`CB`/`CA` protein, `C4`/`C2` NA, self for atom-token) in 64 bins over 2–22 Å (`distogram_{min,max}_dist`), masked mean cross-entropy | `fold.loss_distogram` (`0.03`) |
