@@ -12,6 +12,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from tools.fold_data import clustering
 from tools.fold_data.clustering import cluster_sequences, find_homologous_hits
 from tools.fold_data.schemas import (
     ASSEMBLY_META_SCHEMA,
@@ -1231,6 +1232,156 @@ def test_masked_ambiguous_sequences_do_not_match(tmp_path: Path, fake_mmseqs: st
         mmseqs=fake_mmseqs,
     )
     assert indel_hits.get("q16") == {"t10_del"}
+
+
+def test_short_sequence_ambiguity_and_coverage_short_circuits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    aas = "ACDEFGHIKLMNPQRSTVWY"
+    prot_targets = [f"{'X' * 12}FG{aas[i]}MM" for i in range(20)]
+    nuc_targets = [f"{'N' * 12}NNNA{'ACGT'[i // 4]}{'ACGT'[i % 4]}A" for i in range(16)] + [
+        f"{'N' * 12}UUUA{'ACGT'[i]}G" for i in range(4)
+    ]
+
+    orig_short_match = clustering._short_query_matches_target
+    short_match_calls: list[tuple[str, str]] = []
+
+    def spy_short_match(
+        q: str,
+        t: str,
+        *,
+        min_seq_id: float,
+        ambig: str,
+        seed_positions: Any = (),
+    ) -> bool:
+        short_match_calls.append((q, t))
+        return orig_short_match(
+            q,
+            t,
+            min_seq_id=min_seq_id,
+            ambig=ambig,
+            seed_positions=seed_positions,
+        )
+
+    orig_build_kmer = clustering._build_kmer_index
+    built_ks: list[int] = []
+
+    def spy_build_kmer(targets: Any, k: int) -> dict[str, list[tuple[int, int]]]:
+        built_ks.append(k)
+        return orig_build_kmer(targets, k)
+
+    orig_ungapped = clustering._ungapped_matches
+    ungapped_calls: list[tuple[str, str]] = []
+
+    def spy_ungapped(q: str, t: str, t_start: int, ambig: str) -> int:
+        ungapped_calls.append((q, t))
+        return orig_ungapped(q, t, t_start, ambig)
+
+    monkeypatch.setattr(clustering, "_short_query_matches_target", spy_short_match)
+    monkeypatch.setattr(clustering, "_build_kmer_index", spy_build_kmer)
+    monkeypatch.setattr(clustering, "_ungapped_matches", spy_ungapped)
+
+    # 1. Impossible queries (non_ambig < min_matches) never invoke _short_query_matches_target.
+    assert (
+        clustering._search_short_queries_python(
+            ["XXXXXX", "XXAXX"], prot_targets, min_seq_id=0.40, dbtype=1
+        )
+        == []
+    )
+    assert (
+        clustering._search_short_queries_python(
+            ["XXXXXX", "XXAXX"], prot_targets[:4], min_seq_id=0.40, dbtype=1
+        )
+        == []
+    )
+    assert (
+        clustering._search_short_queries_python(
+            ["AXBXCXDXFG"], prot_targets, min_seq_id=0.70, dbtype=1
+        )
+        == []
+    )
+    assert (
+        clustering._search_short_queries_python(
+            ["NNNNNNNA"], nuc_targets, min_seq_id=0.80, dbtype=2
+        )
+        == []
+    )
+    assert short_match_calls == []
+    assert built_ks == []
+
+    # 2. Boundary queries (non_ambig == min_matches) match identically across <16 and >=16
+    # targets for both ungapped (10-aa substring) and semi-global (8-aa gapped substring), and
+    # kmer_indices is never built/queried for chunks containing 'X'.
+    ungapped_target = "MMAYBYCYDEFGMM"
+    gapped_target = "MMACBCDEFGMM"
+    decoy_x_chunk_target = "MMMMMAXBXCXMMMM"
+    fillers = [f"WWWW{aas[i]}WWWW" for i in range(18)]
+
+    small_70 = [ungapped_target, gapped_target, decoy_x_chunk_target, *fillers[:2]]
+    large_70 = [ungapped_target, gapped_target, decoy_x_chunk_target, *fillers]
+    expected_70 = {("AXBXCXDEFG", ungapped_target), ("AXBXCXDEFG", gapped_target)}
+
+    short_match_calls.clear()
+    built_ks.clear()
+    hits_small_70 = clustering._search_short_queries_python(
+        ["AXBXCXDEFG"], small_70, min_seq_id=0.70, dbtype=1
+    )
+    assert set(hits_small_70) == expected_70
+    assert built_ks == []
+
+    short_match_calls.clear()
+    built_ks.clear()
+    hits_large_70 = clustering._search_short_queries_python(
+        ["AXBXCXDEFG"], large_70, min_seq_id=0.70, dbtype=1
+    )
+    assert set(hits_large_70) == expected_70
+    assert built_ks == [2]
+    assert all(t != decoy_x_chunk_target for _, t in short_match_calls)
+
+    small_40 = ["MMACDFMM", *fillers[:2]]
+    large_40 = ["MMACDFMM", *fillers]
+    assert clustering._search_short_queries_python(
+        ["XXACDX"], small_40, min_seq_id=0.40, dbtype=1
+    ) == [("XXACDX", "MMACDFMM")]
+    assert clustering._search_short_queries_python(
+        ["XXACDX"], large_40, min_seq_id=0.40, dbtype=1
+    ) == [("XXACDX", "MMACDFMM")]
+
+    # 3. _search_short_targets_python skips X-heavy short targets and over-long queries
+    # (ceil(len(q) * 0.5 - 1e-9) > max_valid_lt) without calling _ungapped_matches, while still
+    # matching the boundary 8-aa short target "ACDEFXXX" inside 15-aa "WWWWACDEFGGWWWW".
+    ungapped_calls.clear()
+    assert (
+        clustering._search_short_targets_python(
+            ["WWWWXXXXXXWWWWW", "WWWWXXAXXWWWWWW"],
+            ["XXXXXX", "XXAXX"],
+            min_seq_id=0.40,
+            dbtype=1,
+        )
+        == []
+    )
+    assert ungapped_calls == []
+
+    assert (
+        clustering._search_short_targets_python(
+            ["W" * 17],
+            ["XXXXXX", "XXAXX", "ACDEFXXX"],
+            min_seq_id=0.40,
+            dbtype=1,
+        )
+        == []
+    )
+    assert ungapped_calls == []
+
+    target_hits = clustering._search_short_targets_python(
+        ["WWWWACDEFGGWWWW", "W" * 17],
+        ["XXXXXX", "XXAXX", "ACDEFXXX"],
+        min_seq_id=0.40,
+        dbtype=1,
+    )
+    assert target_hits == [("WWWWACDEFGGWWWW", "ACDEFXXX")]
+    assert ungapped_calls
+    assert all(q == "ACDEFXXX" and t == "WWWWACDEFGGWWWW" for q, t in ungapped_calls)
 
 
 def test_symmetric_reverse_screen_and_short_eval_targets_caught(
