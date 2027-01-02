@@ -12,7 +12,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from tools.fold_data import clustering
+from tools.fold_data import clustering, splits
 from tools.fold_data.clustering import cluster_sequences, find_homologous_hits
 from tools.fold_data.schemas import (
     ASSEMBLY_META_SCHEMA,
@@ -20,7 +20,11 @@ from tools.fold_data.schemas import (
     CCD_INDEX_SCHEMA,
     CCDEntry,
 )
-from tools.fold_data.splits import run_cluster_and_split, screen_against_eval_db
+from tools.fold_data.splits import (
+    _PROT_LIGAND_SCREEN_SCHEMA,
+    run_cluster_and_split,
+    screen_against_eval_db,
+)
 from tools.fold_data.weights import compute_af3_sampling_weights
 
 from oplm.fold.data.vocab import MolType
@@ -1764,3 +1768,270 @@ def test_na_u_to_t_normalization_and_search_type_3(
         min_len_mmseqs=15,
     )
     assert "--search-type" not in calls[-1][0]
+
+
+def test_screen_against_eval_db_short_circuits_and_exact_parity(
+    tmp_path: Path, fake_mmseqs: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ccd_path = tmp_path / "ccd_index.parquet"
+    fp_dr1 = _fp_from_bits(list(range(20)))
+    _write_ccd_index(
+        ccd_path,
+        [
+            ("DR1", False, list(range(20))),
+            ("DR2", False, list(range(19)) + [100]),
+            ("DR3", False, list(range(500, 520))),
+            ("NAG", True, list(range(1200, 1210))),
+            ("SO4", False, [1500, 1501]),
+        ],
+    )
+
+    s_mono_eval = _make_seq(901, 60)
+    s_ag_eval = _make_seq(902, 60)
+    s_vh_eval = _make_seq(903, 90)
+    s_d1_a = _make_seq(904, 60)
+    s_d1_b = _make_seq(905, 60)
+    s_t1_x = _make_seq(906, 60)
+    s_t1_y = _make_seq(907, 60)
+    s_t1_z = _make_seq(908, 60)
+    s_pl_eval = _make_seq(909, 80)
+
+    db_dir = tmp_path / "eval_screen_db"
+    db_dir.mkdir(parents=True, exist_ok=True)
+    (db_dir / "monomer_40.fasta").write_text(f">mono1:A\n{s_mono_eval}\n", encoding="utf-8")
+    (db_dir / "abag_antigens_70.fasta").write_text(f">abag1:G\n{s_ag_eval}\n", encoding="utf-8")
+    (db_dir / "abag_cdrh3_85.tsv").write_text(
+        f"eval_id\tkind\tsequence\nabag1\tvh\t{s_vh_eval}\n", encoding="utf-8"
+    )
+    (db_dir / "prot_prot_interfaces.json").write_text(
+        json.dumps(
+            {
+                "chains": {
+                    "d1:A": s_d1_a,
+                    "d1:B": s_d1_b,
+                    "t1:X": s_t1_x,
+                    "t1:Y": s_t1_y,
+                    "t1:Z": s_t1_z,
+                },
+                "unseen_chain_ids": ["d1:A", "t1:X"],
+                "interfaces": [["d1:A", "d1:B"], ["t1:X", "t1:Y"], ["t1:Y", "t1:Z"]],
+            }
+        ),
+        encoding="utf-8",
+    )
+    pl_table = pa.Table.from_pylist(
+        [
+            {
+                "eval_id": "pl1",
+                "chain_id": "A",
+                "protein_seq": s_pl_eval,
+                "ligand_ccd": "DR1",
+                "fp_bytes": fp_dr1,
+            }
+        ],
+        schema=_PROT_LIGAND_SCREEN_SCHEMA,
+    )
+    pq.write_table(pl_table, db_dir / "prot_ligand_pairs.parquet")
+
+    calls: list[tuple[str, set[str], set[str]]] = []
+    orig_find = splits.find_homologous_hits
+
+    def spy_find(
+        query_seqs: Any,
+        target_seqs: Any,
+        workdir: Path,
+        **kwargs: Any,
+    ) -> dict[str, set[str]]:
+        calls.append((workdir.name, set(query_seqs), set(target_seqs)))
+        return orig_find(query_seqs, target_seqs, workdir, **kwargs)
+
+    monkeypatch.setattr(splits, "find_homologous_hits", spy_find)
+
+    # Case A: monomers + saccharide/SO4/<5-contact ligands + non-contacting dimer + disconnected
+    # trimer chain + dimer with only "d1:B".
+    cand_a_path = tmp_path / "cand_a.parquet"
+    cand_a_rows = [
+        _make_meta(
+            "a_mono",
+            release_date="2023-01-01",
+            chains=[{"id": "A", "mol_type": MolType.PROTEIN, "seq": _make_seq(920, 60)}],
+        ),
+        _make_meta(
+            "a_mono_excl",
+            release_date="2023-01-01",
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": s_mono_eval},
+                {"id": "L", "mol_type": MolType.LIGAND, "ccd": "DR2", "heavy_atoms": 20},
+            ],
+            contacts=[("A", "L", 12)],
+        ),
+        _make_meta(
+            "a_nag",
+            release_date="2023-01-01",
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": _make_seq(921, 60)},
+                {
+                    "id": "S",
+                    "mol_type": MolType.LIGAND,
+                    "ccd": "NAG",
+                    "heavy_atoms": 14,
+                    "is_saccharide": True,
+                },
+            ],
+            contacts=[("A", "S", 12)],
+        ),
+        _make_meta(
+            "a_so4",
+            release_date="2023-01-01",
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": _make_seq(922, 60)},
+                {"id": "Q", "mol_type": MolType.LIGAND, "ccd": "SO4", "heavy_atoms": 5},
+            ],
+            contacts=[("A", "Q", 12)],
+        ),
+        _make_meta(
+            "a_low_lig",
+            release_date="2023-01-01",
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": _make_seq(923, 60)},
+                {"id": "L", "mol_type": MolType.LIGAND, "ccd": "DR2", "heavy_atoms": 20},
+            ],
+            contacts=[("A", "L", 4)],
+        ),
+        _make_meta(
+            "a_noncontact_dimer",
+            release_date="2023-01-01",
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": _make_seq(924, 60)},
+                {"id": "B", "mol_type": MolType.PROTEIN, "seq": _make_seq(925, 60)},
+            ],
+            contacts=[("A", "B", 4)],
+        ),
+        _make_meta(
+            "a_trimer_disc",
+            release_date="2023-01-01",
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": _make_seq(926, 60)},
+                {"id": "B", "mol_type": MolType.PROTEIN, "seq": _make_seq(927, 60)},
+                {"id": "C", "mol_type": MolType.PROTEIN, "seq": _make_seq(928, 60)},
+            ],
+            contacts=[("A", "B", 10), ("A", "C", 2)],
+        ),
+        _make_meta(
+            "a_d1b_dimer",
+            release_date="2023-01-01",
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": s_d1_b},
+                {"id": "B", "mol_type": MolType.PROTEIN, "seq": _make_seq(929, 60)},
+            ],
+            contacts=[("A", "B", 10)],
+        ),
+    ]
+    _write_meta_parquet(cand_a_path, cand_a_rows)
+
+    excluded_a = screen_against_eval_db(
+        [cand_a_path],
+        db_dir,
+        tmp_path / "screen_a",
+        ccd_index_path=ccd_path,
+        mmseqs=fake_mmseqs,
+    )
+    assert excluded_a == {"a_mono_excl"}
+
+    calls_a = {name: (q, t) for name, q, t in calls}
+    assert "prot_ligand_40" not in calls_a
+    assert "prot_prot_iface_40" in calls_a
+    iface_q, iface_t = calls_a["prot_prot_iface_40"]
+    assert iface_q == {"t1:Y", "t1:Z"}
+    assert "d1:B" not in iface_q
+    assert iface_t == {
+        "a_trimer_disc\x1fA",
+        "a_trimer_disc\x1fB",
+        "a_d1b_dimer\x1fA",
+        "a_d1b_dimer\x1fB",
+    }
+    for stage_name in ("abag_ag_70", "abag_vh_85", "prot_prot_unseen_40"):
+        assert stage_name in calls_a
+        assert "a_mono_excl\x1fA" not in calls_a[stage_name][1]
+
+    # Case B: full mixed batch parity checks.
+    calls.clear()
+    cand_b_path = tmp_path / "cand_b.parquet"
+    cand_b_rows = [
+        _make_meta(
+            "b_mono_d1a",
+            release_date="2023-01-01",
+            chains=[{"id": "A", "mol_type": MolType.PROTEIN, "seq": s_d1_a}],
+        ),
+        _make_meta(
+            "b_mono_d1b",
+            release_date="2023-01-01",
+            chains=[{"id": "A", "mol_type": MolType.PROTEIN, "seq": s_d1_b}],
+        ),
+        _make_meta(
+            "b_dimer_ty_tz_contact",
+            release_date="2023-01-01",
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": s_t1_y},
+                {"id": "B", "mol_type": MolType.PROTEIN, "seq": s_t1_z},
+            ],
+            contacts=[("A", "B", 10)],
+        ),
+        _make_meta(
+            "b_dimer_ty_tz_nocontact",
+            release_date="2023-01-01",
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": s_t1_y},
+                {"id": "B", "mol_type": MolType.PROTEIN, "seq": s_t1_z},
+            ],
+            contacts=[("A", "B", 4)],
+        ),
+        _make_meta(
+            "b_pl_dr2",
+            release_date="2023-01-01",
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": s_pl_eval},
+                {"id": "L", "mol_type": MolType.LIGAND, "ccd": "DR2", "heavy_atoms": 20},
+            ],
+            contacts=[("A", "L", 10)],
+        ),
+        _make_meta(
+            "b_pl_dr3",
+            release_date="2023-01-01",
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": s_pl_eval},
+                {"id": "L", "mol_type": MolType.LIGAND, "ccd": "DR3", "heavy_atoms": 20},
+            ],
+            contacts=[("A", "L", 10)],
+        ),
+        _make_meta(
+            "b_pl_dr2_low",
+            release_date="2023-01-01",
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": s_pl_eval},
+                {"id": "L", "mol_type": MolType.LIGAND, "ccd": "DR2", "heavy_atoms": 20},
+            ],
+            contacts=[("A", "L", 4)],
+        ),
+        _make_meta(
+            "b_pl_so4",
+            release_date="2023-01-01",
+            chains=[
+                {"id": "A", "mol_type": MolType.PROTEIN, "seq": s_pl_eval},
+                {"id": "Q", "mol_type": MolType.LIGAND, "ccd": "SO4", "heavy_atoms": 5},
+            ],
+            contacts=[("A", "Q", 12)],
+        ),
+    ]
+    _write_meta_parquet(cand_b_path, cand_b_rows)
+
+    excluded_b = screen_against_eval_db(
+        [cand_b_path],
+        db_dir,
+        tmp_path / "screen_b",
+        ccd_index_path=ccd_path,
+        mmseqs=fake_mmseqs,
+    )
+    assert excluded_b == {"b_mono_d1a", "b_dimer_ty_tz_contact", "b_pl_dr2"}
+    calls_b = {name: (q, t) for name, q, t in calls}
+    assert calls_b["prot_ligand_40"][1] == {"b_pl_dr2\x1fA", "b_pl_dr3\x1fA"}

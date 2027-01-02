@@ -445,6 +445,9 @@ def screen_against_eval_db(
 
     excluded: set[str] = set()
 
+    def _active_prot_seqs() -> dict[str, str]:
+        return {k: v for k, v in cand_prot_seqs.items() if key_to_aid[k] not in excluded}
+
     # 1. Monomer >= 40% (eval target as query so predicate matches forward screening)
     mono_targets = _read_fasta(eval_screen_db_dir / "monomer_40.fasta")
     casp_targets = _read_fasta(eval_screen_db_dir / "casp15_16_40.fasta")
@@ -490,21 +493,23 @@ def screen_against_eval_db(
 
     # 3. Ab-Ag antigen >= 70%
     ag_targets = _read_fasta(eval_screen_db_dir / "abag_antigens_70.fasta")
-    if ag_targets and cand_prot_seqs:
-        hits = _invert_hits(
-            find_homologous_hits(
-                ag_targets,
-                cand_prot_seqs,
-                workdir / "abag_ag_70",
-                min_seq_id=_ANTIGEN_ID_CUTOFF,
-                dbtype=1,
-                min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
-                mmseqs=mmseqs,
-                threads=threads,
+    if ag_targets:
+        active_prot = _active_prot_seqs()
+        if active_prot:
+            hits = _invert_hits(
+                find_homologous_hits(
+                    ag_targets,
+                    active_prot,
+                    workdir / "abag_ag_70",
+                    min_seq_id=_ANTIGEN_ID_CUTOFF,
+                    dbtype=1,
+                    min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
+                    mmseqs=mmseqs,
+                    threads=threads,
+                )
             )
-        )
-        for cand_key in hits:
-            excluded.add(key_to_aid[cand_key])
+            for cand_key in hits:
+                excluded.add(key_to_aid[cand_key])
 
     # 4. Ab-Ag CDR-H3 / VH fallback >= 85%
     cdrh3_path = eval_screen_db_dir / "abag_cdrh3_85.tsv"
@@ -540,21 +545,23 @@ def screen_against_eval_db(
                     if aid in excluded:
                         break
 
-        if vh_targets and cand_prot_seqs:
-            hits = _invert_hits(
-                find_homologous_hits(
-                    vh_targets,
-                    cand_prot_seqs,
-                    workdir / "abag_vh_85",
-                    min_seq_id=_VH_ID_CUTOFF,
-                    dbtype=1,
-                    min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
-                    mmseqs=mmseqs,
-                    threads=threads,
+        if vh_targets:
+            active_prot = _active_prot_seqs()
+            if active_prot:
+                hits = _invert_hits(
+                    find_homologous_hits(
+                        vh_targets,
+                        active_prot,
+                        workdir / "abag_vh_85",
+                        min_seq_id=_VH_ID_CUTOFF,
+                        dbtype=1,
+                        min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
+                        mmseqs=mmseqs,
+                        threads=threads,
+                    )
                 )
-            )
-            for cand_key in hits:
-                excluded.add(key_to_aid[cand_key])
+                for cand_key in hits:
+                    excluded.add(key_to_aid[cand_key])
 
     # 5. Prot-Prot unseen chains & interfaces (>= 40%)
     ppi_path = eval_screen_db_dir / "prot_prot_interfaces.json"
@@ -568,118 +575,171 @@ def screen_against_eval_db(
             if len(pair) == 2
         }
         if ppi_chains:
-            hits = _invert_hits(
-                find_homologous_hits(
-                    ppi_chains,
-                    cand_prot_seqs,
-                    workdir / "prot_prot_40",
-                    min_seq_id=_PROT_ID_CUTOFF,
-                    dbtype=1,
-                    min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
-                    mmseqs=mmseqs,
-                    threads=threads,
-                )
-            )
-            chain_hits_by_aid: dict[str, dict[str, set[str]]] = defaultdict(dict)
-            for cand_key, t_set in hits.items():
-                aid = key_to_aid[cand_key]
-                if t_set & unseen_chain_ids:
-                    excluded.add(aid)
-                chain_hits_by_aid[aid][key_to_cid[cand_key]] = t_set
+            unseen_ppi_chains = {k: v for k, v in ppi_chains.items() if k in unseen_chain_ids}
+            if unseen_ppi_chains:
+                active_prot = _active_prot_seqs()
+                if active_prot:
+                    hits = _invert_hits(
+                        find_homologous_hits(
+                            unseen_ppi_chains,
+                            active_prot,
+                            workdir / "prot_prot_unseen_40",
+                            min_seq_id=_PROT_ID_CUTOFF,
+                            dbtype=1,
+                            min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
+                            mmseqs=mmseqs,
+                            threads=threads,
+                        )
+                    )
+                    for cand_key in hits:
+                        excluded.add(key_to_aid[cand_key])
 
-            for aid, cid_hits in chain_hits_by_aid.items():
-                if aid in excluded or not eval_ifaces:
-                    continue
-                contacts = contacts_by_aid[aid]
-                matched_cids = sorted(cid_hits)
-                found = False
-                for i in range(len(matched_cids)):
-                    ca = matched_cids[i]
-                    for j in range(i + 1, len(matched_cids)):
-                        cb = matched_cids[j]
-                        if _pair_contacts(contacts, ca, cb) < _MIN_CONTACTS:
+            seen_eval_ifaces = {
+                (ta, tb)
+                for ta, tb in eval_ifaces
+                if ta not in unseen_chain_ids and tb not in unseen_chain_ids
+            }
+            seen_iface_ids = {t for pair in seen_eval_ifaces for t in pair}
+            seen_ppi_chains = {k: v for k, v in ppi_chains.items() if k in seen_iface_ids}
+            if seen_ppi_chains:
+                prot_keys_by_aid: dict[str, list[tuple[str, str]]] = defaultdict(list)
+                for cand_key in cand_prot_seqs:
+                    aid = key_to_aid[cand_key]
+                    if aid not in excluded:
+                        prot_keys_by_aid[aid].append((cand_key, key_to_cid[cand_key]))
+                iface_cand_prot: dict[str, str] = {}
+                for aid, key_cids in prot_keys_by_aid.items():
+                    if len(key_cids) < 2:
+                        continue
+                    contacts = contacts_by_aid[aid]
+                    for cand_key, cid in key_cids:
+                        if any(
+                            other_cid != cid
+                            and _pair_contacts(contacts, cid, other_cid) >= _MIN_CONTACTS
+                            for _, other_cid in key_cids
+                        ):
+                            iface_cand_prot[cand_key] = cand_prot_seqs[cand_key]
+
+                if iface_cand_prot:
+                    hits = _invert_hits(
+                        find_homologous_hits(
+                            seen_ppi_chains,
+                            iface_cand_prot,
+                            workdir / "prot_prot_iface_40",
+                            min_seq_id=_PROT_ID_CUTOFF,
+                            dbtype=1,
+                            min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
+                            mmseqs=mmseqs,
+                            threads=threads,
+                        )
+                    )
+                    chain_hits_by_aid: dict[str, dict[str, set[str]]] = defaultdict(dict)
+                    for cand_key, t_set in hits.items():
+                        chain_hits_by_aid[key_to_aid[cand_key]][key_to_cid[cand_key]] = t_set
+
+                    for aid, cid_hits in chain_hits_by_aid.items():
+                        if aid in excluded:
                             continue
-                        for ta in cid_hits[ca]:
-                            for tb in cid_hits[cb]:
-                                key = (ta, tb) if ta < tb else (tb, ta)
-                                if key in eval_ifaces:
-                                    excluded.add(aid)
-                                    found = True
+                        contacts = contacts_by_aid[aid]
+                        matched_cids = sorted(cid_hits)
+                        found = False
+                        for i in range(len(matched_cids)):
+                            ca = matched_cids[i]
+                            for j in range(i + 1, len(matched_cids)):
+                                cb = matched_cids[j]
+                                if _pair_contacts(contacts, ca, cb) < _MIN_CONTACTS:
+                                    continue
+                                for ta in cid_hits[ca]:
+                                    for tb in cid_hits[cb]:
+                                        key = (ta, tb) if ta < tb else (tb, ta)
+                                        if key in seen_eval_ifaces:
+                                            excluded.add(aid)
+                                            found = True
+                                            break
+                                    if found:
+                                        break
+                                if found:
                                     break
                             if found:
                                 break
-                        if found:
-                            break
-                    if found:
-                        break
 
     # 6. Prot-Ligand: protein >= 40% AND ligand Tanimoto >= 0.85 (or same CCD)
     pl_path = eval_screen_db_dir / "prot_ligand_pairs.parquet"
     if pl_path.is_file() and cand_prot_seqs:
-        pl_rows = pq.read_table(pl_path).to_pylist()
-        if pl_rows:
-            pl_targets: dict[str, str] = {}
-            pl_ligands_by_tid: dict[str, list[tuple[str, bytes]]] = defaultdict(list)
-            seq_to_tid: dict[str, str] = {}
-            for row in pl_rows:
-                seq = _clean_seq(str(row["protein_seq"]))
-                if not seq:
-                    continue
-                tid = seq_to_tid.get(seq)
-                if tid is None:
-                    tid = f"pl{len(seq_to_tid)}"
-                    seq_to_tid[seq] = tid
-                    pl_targets[tid] = seq
-                pl_ligands_by_tid[tid].append(
-                    (str(row["ligand_ccd"]).upper(), bytes(row["fp_bytes"]))
-                )
+        contacting_lig_ccds_by_key: dict[str, list[str]] = {}
+        for cand_key in cand_prot_seqs:
+            aid = key_to_aid[cand_key]
+            if aid in excluded:
+                continue
+            ligs = ligands_by_aid[aid]
+            if not ligs:
+                continue
+            cid = key_to_cid[cand_key]
+            contacts = contacts_by_aid[aid]
+            contacting_lig_ccds = [
+                ccd
+                for lig_cid, (ccd, _, is_sacc) in ligs.items()
+                if not is_sacc
+                and ccd not in AF3_CRYSTALLIZATION_AIDS
+                and _pair_contacts(contacts, cid, lig_cid) >= _MIN_CONTACTS
+            ]
+            if contacting_lig_ccds:
+                contacting_lig_ccds_by_key[cand_key] = contacting_lig_ccds
 
-            if pl_targets:
-                hits = _invert_hits(
-                    find_homologous_hits(
-                        pl_targets,
-                        cand_prot_seqs,
-                        workdir / "prot_ligand_40",
-                        min_seq_id=_PROT_ID_CUTOFF,
-                        dbtype=1,
-                        min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
-                        mmseqs=mmseqs,
-                        threads=threads,
+        if contacting_lig_ccds_by_key:
+            pl_rows = pq.read_table(pl_path).to_pylist()
+            if pl_rows:
+                pl_targets: dict[str, str] = {}
+                pl_ligands_by_tid: dict[str, list[tuple[str, bytes]]] = defaultdict(list)
+                seq_to_tid: dict[str, str] = {}
+                for row in pl_rows:
+                    seq = _clean_seq(str(row["protein_seq"]))
+                    if not seq:
+                        continue
+                    tid = seq_to_tid.get(seq)
+                    if tid is None:
+                        tid = f"pl{len(seq_to_tid)}"
+                        seq_to_tid[seq] = tid
+                        pl_targets[tid] = seq
+                    pl_ligands_by_tid[tid].append(
+                        (str(row["ligand_ccd"]).upper(), bytes(row["fp_bytes"]))
                     )
-                )
-                for cand_key, t_set in hits.items():
-                    aid = key_to_aid[cand_key]
-                    if aid in excluded:
-                        continue
-                    cid = key_to_cid[cand_key]
-                    contacts = contacts_by_aid[aid]
-                    ligs = ligands_by_aid[aid]
-                    contacting_lig_ccds = [
-                        ccd
-                        for lig_cid, (ccd, _, is_sacc) in ligs.items()
-                        if not is_sacc
-                        and ccd not in AF3_CRYSTALLIZATION_AIDS
-                        and _pair_contacts(contacts, cid, lig_cid) >= _MIN_CONTACTS
-                    ]
-                    if not contacting_lig_ccds:
-                        continue
-                    leaked = False
-                    for tid in t_set:
-                        for eval_ccd, eval_fp in pl_ligands_by_tid[tid]:
-                            for cand_ccd in contacting_lig_ccds:
-                                if _ligands_similar(
-                                    cand_ccd,
-                                    eval_ccd,
-                                    ccd_index,
-                                    fp_b=eval_fp if eval_fp else None,
-                                ):
-                                    excluded.add(aid)
-                                    leaked = True
+
+                if pl_targets:
+                    hits = _invert_hits(
+                        find_homologous_hits(
+                            pl_targets,
+                            {k: cand_prot_seqs[k] for k in contacting_lig_ccds_by_key},
+                            workdir / "prot_ligand_40",
+                            min_seq_id=_PROT_ID_CUTOFF,
+                            dbtype=1,
+                            min_len_mmseqs=_MIN_LEN_PROTEIN_SEARCH,
+                            mmseqs=mmseqs,
+                            threads=threads,
+                        )
+                    )
+                    for cand_key, t_set in hits.items():
+                        aid = key_to_aid[cand_key]
+                        if aid in excluded:
+                            continue
+                        contacting_lig_ccds = contacting_lig_ccds_by_key[cand_key]
+                        leaked = False
+                        for tid in t_set:
+                            for eval_ccd, eval_fp in pl_ligands_by_tid[tid]:
+                                for cand_ccd in contacting_lig_ccds:
+                                    if _ligands_similar(
+                                        cand_ccd,
+                                        eval_ccd,
+                                        ccd_index,
+                                        fp_b=eval_fp if eval_fp else None,
+                                    ):
+                                        excluded.add(aid)
+                                        leaked = True
+                                        break
+                                if leaked:
                                     break
                             if leaked:
                                 break
-                        if leaked:
-                            break
 
     return excluded
 
