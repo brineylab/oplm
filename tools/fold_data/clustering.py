@@ -323,12 +323,16 @@ def _search_short_queries_python(
         if lq == 0:
             continue
         min_matches = math.ceil((min_seq_id - 1e-9) * lq)
+        if lq - q.count(ambig) < min_matches:
+            continue
         max_edits = lq - min_matches
         chunks = _pigeonhole_chunks(q, max_edits)
         # Only use pigeonhole k-mer seeding when chunks are long enough to prune effectively.
         if chunks and min(len(sub) for _, sub in chunks) >= 2 and len(norm_targets) >= 16:
             cand_positions: dict[int, list[tuple[int, int]]] = defaultdict(list)
             for q_off, chunk in chunks:
+                if ambig in chunk:
+                    continue
                 k = len(chunk)
                 idx = kmer_indices.get(k)
                 if idx is None:
@@ -364,18 +368,29 @@ def _search_short_targets_python(
     if not long_queries or not short_targets:
         return []
     ambig = _ambig_char(dbtype)
-    norm_targets = [_norm_for_cmp(t, dbtype) for t in short_targets]
+    valid_targets: list[tuple[str, str, int, int, int]] = []
+    for t_raw in short_targets:
+        t_norm = _norm_for_cmp(t_raw, dbtype)
+        lt = len(t_norm)
+        if lt == 0:
+            continue
+        min_matches = math.ceil((min_seq_id - 1e-9) * lt)
+        if lt - t_norm.count(ambig) < min_matches:
+            continue
+        valid_targets.append((t_raw, t_norm, lt, min_matches, lt - min_matches))
+    if not valid_targets:
+        return []
+    max_lt = max(item[2] for item in valid_targets)
     matches: list[tuple[str, str]] = []
     for q_raw in long_queries:
         q = _norm_for_cmp(q_raw, dbtype)
         lq = len(q)
         min_len_for_cov = math.ceil(lq * _QUERY_COV_THRESHOLD - 1e-9)
-        for t_raw, t_norm in zip(short_targets, norm_targets, strict=True):
-            lt = len(t_norm)
+        if min_len_for_cov > max_lt:
+            continue
+        for t_raw, t_norm, lt, min_matches, max_edits in valid_targets:
             if lt < min_len_for_cov:
                 continue
-            min_matches = math.ceil((min_seq_id - 1e-9) * lt)
-            max_edits = lt - min_matches
             if ambig not in t_norm and t_norm in q:
                 matches.append((q_raw, t_raw))
                 continue
